@@ -1,0 +1,246 @@
+use anyhow::{bail, Context, Result};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::io::{self, Read};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct Engine {
+    context: Option<String>,
+    label: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        let config_dir = std::env::var_os("DOCKER_CONFIG")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|dir| dir.join(".docker")));
+        let context = std::env::var("DOCKER_CONTEXT")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let host = std::env::var("DOCKER_HOST")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let configured = || {
+            config_dir
+                .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
+                .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                .and_then(|json| json["currentContext"].as_str().map(str::to_owned))
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "default".into())
+        };
+        let (context, label) = match (context, host) {
+            (Some(context), _) => (Some(context.clone()), context),
+            (None, Some(_)) => (None, "DOCKER_HOST".into()),
+            (None, None) => {
+                let context = configured();
+                (Some(context.clone()), context)
+            }
+        };
+        Self {
+            context,
+            label,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn command(&self, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
+        let mut command = Command::new("docker");
+        if let Some(context) = &self.context {
+            command.args(["--context", context]);
+        }
+        command.args(args);
+        command
+    }
+
+    pub fn read(&self, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String> {
+        self.capture(self.command(args), READ_TIMEOUT, false, false)
+    }
+
+    pub fn logs(&self, args: &[String]) -> Result<String> {
+        self.capture(self.command(args), READ_TIMEOUT, true, false)
+    }
+
+    pub fn perform(&self, args: &[String]) -> Result<String> {
+        self.capture(self.command(args), Duration::from_secs(900), true, false)
+    }
+
+    pub fn start_probe(&self, args: &[&str]) -> Result<String> {
+        self.capture(self.command(args), Duration::from_secs(60), false, false)
+    }
+
+    pub fn probe(&self, args: &[&str]) -> Result<String> {
+        self.capture(self.command(args), Duration::from_secs(4), false, false)
+    }
+
+    pub fn cleanup(&self, name: &str) {
+        let _ = self.capture(
+            self.command(&["rm", "-f", name]),
+            Duration::from_secs(2),
+            false,
+            true,
+        );
+    }
+
+    fn capture(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        merge: bool,
+        cleanup: bool,
+    ) -> Result<String> {
+        if self.stopped() && !cleanup {
+            bail!("Docker command cancelled");
+        }
+        command.stdin(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+
+        let (reader, writer) = io::pipe()?;
+        let stderr = if merge {
+            Stdio::from(writer.try_clone()?)
+        } else {
+            Stdio::piped()
+        };
+        command.stdout(writer).stderr(stderr);
+        let mut child = command.spawn().context("Could not start the Docker CLI")?;
+        drop(command);
+        let stdout = std::thread::spawn(move || read_output(reader));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| std::thread::spawn(move || read_output(pipe)));
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                if stdout.is_finished() && stderr.as_ref().is_none_or(|thread| thread.is_finished())
+                {
+                    break status;
+                }
+            }
+            if started.elapsed() >= timeout || (self.stopped() && !cleanup) {
+                #[cfg(unix)]
+                // The CLI can start subprocesses (Compose, SSH) that inherit its output pipes.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Docker command timed out or was cancelled");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let output = stdout
+            .join()
+            .map_err(|_| anyhow::anyhow!("Docker output reader failed"))??;
+        let error = stderr
+            .map(|thread| {
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Docker error reader failed"))?
+            })
+            .transpose()?
+            .unwrap_or_default();
+        if !status.success() {
+            let message = if error.trim().is_empty() {
+                output.trim()
+            } else {
+                error.trim()
+            };
+            bail!(
+                "{}",
+                if message.is_empty() {
+                    status.to_string()
+                } else {
+                    message
+                        .chars()
+                        .rev()
+                        .take(2400)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect()
+                }
+            );
+        }
+        Ok(output)
+    }
+}
+
+fn read_output(mut reader: impl Read) -> Result<String> {
+    let mut buffer = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_OUTPUT + 1)
+        .read_to_end(&mut buffer)?;
+    if buffer.len() as u64 > MAX_OUTPUT {
+        io::copy(&mut reader, &mut io::sink())?;
+        bail!("Docker returned more than 32 MiB of output");
+    }
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+pub(super) fn json_lines<T: DeserializeOwned>(output: &str) -> Result<Vec<T>> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).context("Could not parse Docker output"))
+        .collect()
+}
+
+pub(super) fn display_text(value: &str) -> String {
+    let mut clean = String::new();
+    let mut input = value.chars();
+    while let Some(c) = input.next() {
+        match c {
+            '\x1b' => match input.next() {
+                Some('[') => {
+                    // CSI sequences end with an ASCII character in the range @ through ~.
+                    for end in input.by_ref() {
+                        if ('@'..='~').contains(&end) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | '^' | '_') => {
+                    // OSC, DCS and related strings end with BEL or ESC backslash.
+                    let mut escaped = false;
+                    for end in input.by_ref() {
+                        if end == '\x07' || (escaped && end == '\\') {
+                            break;
+                        }
+                        escaped = end == '\x1b';
+                    }
+                }
+                _ => {}
+            },
+            '\n' => clean.push(c),
+            '\t' => clean.push_str("    "),
+            c if !c.is_control() => clean.push(c),
+            _ => {}
+        }
+    }
+    clean
+}
