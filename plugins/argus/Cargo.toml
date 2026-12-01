@@ -1,0 +1,18 @@
+[package]
+name = "argus"
+version = "0.3.0"
+edition = "2021"
+description = "Docker workspace, packaged as a herdr plugin"
+publish = false
+
+# Standalone crate: keep it out of herdr's root workspace.
+[workspace]
+
+[dependencies]
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+anyhow = "1"
+libc = "0.2"

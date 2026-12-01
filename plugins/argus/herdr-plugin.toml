@@ -1,0 +1,23 @@
+id = "argus"
+name = "Argus"
+version = "0.3.0"
+min_herdr_version = "0.9.5"
+description = "Docker workspace: containers, Compose, images, volumes, networks and a live network map"
+platforms = ["linux", "macos"]
+
+[[build]]
+command = ["cargo", "build", "--release", "--locked"]
+
+# ── Panes ────────────────────────────────────────────────────────────────
+[[panes]]
+id = "docker"
+title = "argus"
+placement = "tab"
+command = ["sh", "run.sh", "docker"]
+
+# ── Actions (bindable to keys; each opens the matching pane) ─────────────
+[[actions]]
+id = "docker"
+title = "Open Docker"
+contexts = ["workspace"]
+command = ["sh", "open-pane.sh", "docker"]
