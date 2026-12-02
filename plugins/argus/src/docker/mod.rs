@@ -33,6 +33,8 @@ enum Step {
     Shell(String),
 }
 
+const CONFIRM_GUARD: Duration = Duration::from_millis(400);
+
 pub struct Operation {
     label: String,
     steps: Vec<Step>,
@@ -289,6 +291,9 @@ pub struct App {
     notice: String,
     /// Container to select once the container list arrives (from the board).
     pending_focus: Option<String>,
+    /// When the confirm dialog opened. Enter is ignored for a moment after,
+    /// so the Enter that opened it, held down, can't also accept it.
+    confirm_opened: Instant,
     stats: Stats,
     stats_loading: bool,
     next_stats: Instant,
@@ -334,6 +339,7 @@ impl App {
             operation_worker: None,
             notice: String::new(),
             pending_focus: None,
+            confirm_opened: now,
             stats: Stats::default(),
             stats_loading: false,
             next_stats: now,
@@ -401,6 +407,11 @@ impl App {
     /// Nothing left for Esc to close: no modal, filter, map or open list.
     pub fn at_top(&self) -> bool {
         !self.is_editing() && self.map_scope.is_none() && self.category_focus
+    }
+
+    fn ask(&mut self, operation: Operation) {
+        self.confirm_opened = Instant::now();
+        self.modal = Modal::Confirm(operation);
     }
 
     pub fn is_editing(&self) -> bool {
@@ -710,8 +721,11 @@ impl App {
 
         match &mut self.modal {
             Modal::Confirm(_) => {
-                // A held Enter that opened this dialog must not also accept it.
-                if key.kind == KeyEventKind::Repeat {
+                // A held Enter that opened this dialog must not also accept
+                // it. Terminals without key-event reporting send repeats as
+                // plain presses, so time is the only reliable signal.
+                let fresh = self.confirm_opened.elapsed() < CONFIRM_GUARD;
+                if key.kind == KeyEventKind::Repeat || (fresh && key.code == KeyCode::Enter) {
                     return None;
                 }
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('y')) {
@@ -788,7 +802,7 @@ impl App {
                         std::mem::replace(&mut self.modal, Modal::None)
                     {
                         if index < choices.len() {
-                            self.modal = Modal::Confirm(choices.swap_remove(index).operation);
+                            self.ask(choices.swap_remove(index).operation);
                         }
                     }
                 }
@@ -1256,7 +1270,7 @@ impl App {
                 command.attach,
             );
             if command.confirm {
-                self.modal = Modal::Confirm(operation);
+                self.ask(operation);
             } else {
                 self.run(operation);
             }
@@ -1282,7 +1296,7 @@ impl App {
         };
         let operation = Operation::new(label, args);
         if action.confirm() {
-            self.modal = Modal::Confirm(operation);
+            self.ask(operation);
         } else {
             self.run(operation);
         }
