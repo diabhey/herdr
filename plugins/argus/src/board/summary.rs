@@ -19,8 +19,8 @@ pub fn print(
     };
     let from = now - hours * 3600;
     let transitions = journal.load();
-    let agents = host::agents().ok();
-    let labels = host::labels().unwrap_or_default();
+    let agents = host::agents(None).ok();
+    let labels = host::labels(None).unwrap_or_default();
     let observed = agents
         .iter()
         .flatten()

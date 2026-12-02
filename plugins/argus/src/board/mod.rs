@@ -10,11 +10,11 @@ pub mod summary;
 
 use crate::theme;
 use containers::{Container, Verb};
-use host::{Agent, AgentTarget, Labels};
+use host::{Agent, AgentTarget, Labels, Machine};
 use model::{Change, Observed, PaneKey, Segment, Status, Transition};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Paragraph};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Timeline windows, narrowest first. `+` zooms in, `-` zooms out.
 pub const WINDOWS: [i64; 7] = [300, 900, 1800, 3600, 3 * 3600, 8 * 3600, 24 * 3600];
@@ -23,6 +23,79 @@ const DEFAULT_WINDOW: usize = 2;
 /// Session key for container histories. Herdr sessions are socket paths, so
 /// this never collides with one.
 const DOCKER: &str = "docker";
+/// A line of the lane list: a lane by index, or a section title.
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    Lane(usize),
+    Section(String),
+}
+
+/// Session key prefix for agents on a saved SSH machine: `machine:<id>`.
+const MACHINE: &str = "machine:";
+
+fn machine_session(id: &str) -> String {
+    format!("{MACHINE}{id}")
+}
+
+/// Agents on a saved SSH machine. No hook journals them here, so their
+/// history is what this board saw while open.
+#[derive(Default)]
+struct Remote {
+    label: String,
+    agents: Option<Vec<Agent>>,
+    /// Why the last poll failed. The last agents stay listed meanwhile.
+    error: Option<String>,
+    labels: Labels,
+    observed: HashMap<String, Observed>,
+    memory: Vec<Transition>,
+}
+
+/// Record every status change and closed pane in `agents` against `observed`.
+fn observe(
+    agents: &[Agent],
+    session: &str,
+    observed: &mut HashMap<String, Observed>,
+    memory: &mut Vec<Transition>,
+    now: i64,
+) {
+    let live: HashSet<&str> = agents.iter().map(|a| a.target.pane_id.as_str()).collect();
+    observed.retain(|pane, _| {
+        let keep = live.contains(pane.as_str());
+        if !keep {
+            memory.push(Transition {
+                at: now,
+                session: session.to_owned(),
+                pane_id: pane.clone(),
+                workspace_id: None,
+                agent: None,
+                change: Change::Closed,
+            });
+        }
+        keep
+    });
+    for agent in agents {
+        let keep = observed
+            .get(&agent.target.pane_id)
+            .is_some_and(|seen| seen.status == agent.status);
+        if !keep {
+            memory.push(Transition {
+                at: now,
+                session: session.to_owned(),
+                pane_id: agent.target.pane_id.clone(),
+                workspace_id: Some(agent.workspace_id.clone()),
+                agent: agent.agent.clone(),
+                change: Change::Status(agent.status),
+            });
+            observed.insert(
+                agent.target.pane_id.clone(),
+                Observed {
+                    status: agent.status,
+                    since: now,
+                },
+            );
+        }
+    }
+}
 
 /// Everything one herdr poll learned. `agents: None` means the server did not answer.
 #[derive(Default)]
@@ -296,7 +369,7 @@ pub struct ContainerRef {
 pub enum Outcome {
     Stay,
     Quit,
-    Jump(String),
+    Jump(AgentTarget),
     Pause(AgentTarget),
     Resume(AgentTarget),
     Delete(AgentTarget),
@@ -352,6 +425,8 @@ pub struct Board {
     now: i64,
     recording: bool,
     pub notice: Option<String>,
+    /// Saved SSH machines by profile id.
+    remotes: BTreeMap<String, Remote>,
 }
 
 impl Board {
@@ -378,6 +453,7 @@ impl Board {
             now: 0,
             recording,
             notice: None,
+            remotes: BTreeMap::new(),
         }
     }
 
@@ -393,46 +469,13 @@ impl Board {
 
     pub fn ingest(&mut self, feed: Feed, now: i64) {
         if let Some(agents) = &feed.agents {
-            let live: HashSet<&str> = agents.iter().map(|a| a.target.pane_id.as_str()).collect();
-            let memory = &mut self.memory;
-            let session = &self.session;
-            self.observed.retain(|pane, _| {
-                let keep = live.contains(pane.as_str());
-                if !keep {
-                    memory.push(Transition {
-                        at: now,
-                        session: session.clone(),
-                        pane_id: pane.clone(),
-                        workspace_id: None,
-                        agent: None,
-                        change: Change::Closed,
-                    });
-                }
-                keep
-            });
-            for agent in agents {
-                let keep = self
-                    .observed
-                    .get(&agent.target.pane_id)
-                    .is_some_and(|seen| seen.status == agent.status);
-                if !keep {
-                    self.memory.push(Transition {
-                        at: now,
-                        session: self.session.clone(),
-                        pane_id: agent.target.pane_id.clone(),
-                        workspace_id: Some(agent.workspace_id.clone()),
-                        agent: agent.agent.clone(),
-                        change: Change::Status(agent.status),
-                    });
-                    self.observed.insert(
-                        agent.target.pane_id.clone(),
-                        Observed {
-                            status: agent.status,
-                            since: now,
-                        },
-                    );
-                }
-            }
+            observe(
+                agents,
+                &self.session,
+                &mut self.observed,
+                &mut self.memory,
+                now,
+            );
         }
         if let Some(labels) = &feed.labels {
             self.labels = labels.clone();
@@ -444,6 +487,54 @@ impl Board {
         // Stable: at equal times the journal stays ahead of what we observed.
         history.sort_by_key(|transition| transition.at);
         self.history = history;
+        self.tick(now);
+    }
+
+    /// The saved machines to watch. Dropped machines lose their lanes.
+    pub fn set_machines(&mut self, machines: Vec<Machine>, now: i64) {
+        self.remotes
+            .retain(|id, _| machines.iter().any(|machine| &machine.id == id));
+        for machine in machines {
+            self.remotes.entry(machine.id).or_default().label = machine.label;
+        }
+        self.tick(now);
+    }
+
+    /// The saved machine's label, or its id when it isn't known.
+    pub fn machine_label(&self, id: &str) -> String {
+        self.remotes
+            .get(id)
+            .map_or_else(|| id.to_owned(), |remote| remote.label.clone())
+    }
+
+    /// One poll of a saved machine: its agents and, now and then, its labels.
+    pub fn ingest_remote(
+        &mut self,
+        id: &str,
+        result: Result<(Vec<Agent>, Option<Labels>), String>,
+        now: i64,
+    ) {
+        let Some(remote) = self.remotes.get_mut(id) else {
+            return;
+        };
+        match result {
+            Ok((agents, labels)) => {
+                observe(
+                    &agents,
+                    &machine_session(id),
+                    &mut remote.observed,
+                    &mut remote.memory,
+                    now,
+                );
+                remote.agents = Some(agents);
+                remote.error = None;
+                if let Some(labels) = labels {
+                    remote.labels = labels;
+                }
+            }
+            Err(error) => remote.error = Some(error),
+        }
+        model::prune(&mut remote.memory, Self::cutoff(now));
         self.tick(now);
     }
 
@@ -561,6 +652,17 @@ impl Board {
             now,
             from,
         );
+        for (id, remote) in &self.remotes {
+            lanes.extend(build_lanes(
+                &remote.memory,
+                remote.agents.as_deref(),
+                &machine_session(id),
+                &remote.observed,
+                &remote.labels,
+                now,
+                from,
+            ));
+        }
         lanes.extend(build_container_lanes(
             &self.docker_memory,
             &self.containers,
@@ -613,9 +715,11 @@ impl Board {
         if lane.kind != Kind::Agent || lane.live.is_none() {
             return None;
         }
-        self.feed
-            .agents
-            .as_ref()?
+        let agents = match lane.session.strip_prefix(MACHINE) {
+            Some(id) => self.remotes.get(id)?.agents.as_ref()?,
+            None => self.feed.agents.as_ref()?,
+        };
+        agents
             .iter()
             .find(|agent| agent.target.pane_id == lane.pane_id)
     }
@@ -719,7 +823,9 @@ impl Board {
     fn open(&self) -> Outcome {
         match self.selected_lane() {
             Some(lane) if lane.live.is_none() => Outcome::Stay,
-            Some(lane) if lane.kind == Kind::Agent => Outcome::Jump(lane.pane_id.clone()),
+            Some(lane) if lane.kind == Kind::Agent => self
+                .selected_agent()
+                .map_or(Outcome::Stay, |agent| Outcome::Jump(agent.target.clone())),
             Some(lane) => Outcome::Inspect(ContainerRef {
                 id: lane.pane_id.clone(),
                 name: lane.name.clone(),
@@ -856,6 +962,18 @@ impl Board {
         } else if !compact {
             spans.push(Span::styled("nobody waiting", muted));
         }
+        let unreachable: Vec<&str> = self
+            .remotes
+            .values()
+            .filter(|remote| remote.error.is_some())
+            .map(|remote| remote.label.as_str())
+            .collect();
+        if !unreachable.is_empty() {
+            spans.push(Span::styled(
+                format!("  {} unreachable", unreachable.join(", ")),
+                Style::new().fg(theme::WARN),
+            ));
+        }
         spans.push(Span::styled(
             if compact { "  │  " } else { "   │   " },
             muted,
@@ -963,19 +1081,49 @@ impl Board {
         }
     }
 
-    /// Display rows: every lane, with a divider before the containers when
-    /// agents are listed above them.
-    fn rows(&self) -> Vec<Option<usize>> {
-        let mut rows = Vec::with_capacity(self.lanes.len() + 1);
-        for (index, lane) in self.lanes.iter().enumerate() {
-            if index > 0
-                && lane.kind == Kind::Container
-                && self.lanes[index - 1].kind == Kind::Agent
-            {
-                rows.push(None);
-            }
-            rows.push(Some(index));
+    /// Display rows in lane order: this server's agents, then a section per
+    /// saved machine (shown even with no agents, so you can tell it's
+    /// connected), then the containers.
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.lanes.len() + self.remotes.len() + 1);
+        let in_section = |session: &str| -> Vec<Row> {
+            self.lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| lane.kind == Kind::Agent && lane.session == session)
+                .map(|(index, _)| Row::Lane(index))
+                .collect()
+        };
+        rows.extend(
+            self.lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| lane.kind == Kind::Agent && !lane.session.starts_with(MACHINE))
+                .map(|(index, _)| Row::Lane(index)),
+        );
+        for (id, remote) in &self.remotes {
+            let lanes = in_section(&machine_session(id));
+            let state = match (&remote.error, &remote.agents) {
+                (Some(_), _) if lanes.is_empty() => " · unreachable",
+                (Some(_), _) => " · unreachable, last known",
+                (None, None) => " · connecting…",
+                (None, Some(_)) if lanes.is_empty() => " · no agents",
+                (None, Some(_)) => "",
+            };
+            rows.push(Row::Section(format!(" {}{state} ", remote.label)));
+            rows.extend(lanes);
         }
+        let containers: Vec<Row> = self
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| lane.kind == Kind::Container)
+            .map(|(index, _)| Row::Lane(index))
+            .collect();
+        if !containers.is_empty() && !rows.is_empty() {
+            rows.push(Row::Section(" containers ".into()));
+        }
+        rows.extend(containers);
         rows
     }
 
@@ -985,12 +1133,12 @@ impl Board {
         let selected = self.selected_index().unwrap_or(0);
         let selected_row = rows
             .iter()
-            .position(|row| *row == Some(selected))
+            .position(|row| *row == Row::Lane(selected))
             .unwrap_or(0);
         if selected_row < self.scroll {
-            // Keep the divider in view when the first container is selected.
+            // Keep a section's title in view when its first lane is selected.
             self.scroll = selected_row.saturating_sub(usize::from(
-                selected_row > 0 && rows[selected_row - 1].is_none(),
+                selected_row > 0 && matches!(rows[selected_row - 1], Row::Section(_)),
             ));
         } else if selected_row >= self.scroll + height {
             self.scroll = selected_row + 1 - height;
@@ -999,14 +1147,17 @@ impl Board {
         let from = self.now - self.window();
         for (line, row) in rows.iter().skip(self.scroll).take(height).enumerate() {
             let rect = Rect::new(area.x, area.y + line as u16, area.width, 1);
-            let Some(index) = *row else {
-                let label = " containers ";
-                let rule = "─".repeat((area.width as usize).saturating_sub(label.len() + 2));
-                frame.render_widget(
-                    Paragraph::new(format!("──{label}{rule}")).style(Style::new().fg(MUTED)),
-                    rect,
-                );
-                continue;
+            let index = match row {
+                Row::Lane(index) => *index,
+                Row::Section(label) => {
+                    let rule =
+                        "─".repeat((area.width as usize).saturating_sub(label.chars().count() + 2));
+                    frame.render_widget(
+                        Paragraph::new(format!("──{label}{rule}")).style(Style::new().fg(MUTED)),
+                        rect,
+                    );
+                    continue;
+                }
             };
             let lane = &self.lanes[index];
             let is_selected = index == selected;
@@ -1375,6 +1526,7 @@ mod tests {
                 terminal_id: format!("term-{pane}"),
                 agent: Some("codex".into()),
                 agent_session: None,
+                machine: None,
             },
             workspace_id: "w1".into(),
             tab_id: Some("w1:t1".into()),
@@ -1523,7 +1675,10 @@ mod tests {
             board.key(KeyCode::Char('r')),
             Outcome::Resume(target.clone())
         );
-        assert_eq!(click(&mut board, Hit::Open), Outcome::Jump("a".into()));
+        assert_eq!(
+            click(&mut board, Hit::Open),
+            Outcome::Jump(agent("a", Status::Working).target)
+        );
         assert_eq!(click(&mut board, Hit::Key('d')), Outcome::Stay);
         assert_eq!(click(&mut board, Hit::Cancel), Outcome::Stay);
         assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
@@ -1621,7 +1776,105 @@ mod tests {
                 (Kind::Container, "db")
             ]
         );
-        assert_eq!(board.rows(), [Some(0), None, Some(1), Some(2)]);
+        assert_eq!(
+            board.rows(),
+            [
+                Row::Lane(0),
+                Row::Section(" containers ".into()),
+                Row::Lane(1),
+                Row::Lane(2)
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_machines_get_their_own_section_and_route_actions_there() {
+        let mut board = board();
+        board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1000);
+        board.set_machines(
+            vec![Machine {
+                id: "m1".into(),
+                label: "laptop".into(),
+                enabled: true,
+                ..Machine::default()
+            }],
+            1000,
+        );
+        let mut remote = agent("w1:p1", Status::Blocked);
+        remote.target.machine = Some("m1".into());
+        board.ingest_remote("m1", Ok((vec![remote.clone()], Some(labels()))), 1000);
+        board.ingest_containers(Ok(vec![container("db", "running", 100, None, 0)]), 1000);
+
+        let sessions: Vec<_> = board
+            .lanes
+            .iter()
+            .map(|lane| lane.session.as_str())
+            .collect();
+        assert_eq!(sessions, [SESSION, "machine:m1", DOCKER]);
+        assert_eq!(
+            board.rows(),
+            [
+                Row::Lane(0),
+                Row::Section(" laptop ".into()),
+                Row::Lane(1),
+                Row::Section(" containers ".into()),
+                Row::Lane(2)
+            ]
+        );
+
+        // The blocked remote agent is the most urgent; acting on it carries
+        // the machine so herdr routes the call there.
+        assert_eq!(
+            board.selected_lane().map(|l| l.session.as_str()),
+            Some("machine:m1")
+        );
+        assert_eq!(
+            board.key(KeyCode::Char('p')),
+            Outcome::Pause(remote.target.clone())
+        );
+        assert_eq!(
+            board.key(KeyCode::Enter),
+            Outcome::Jump(remote.target.clone())
+        );
+
+        // Unreachable keeps the last agents and says so.
+        board.ingest_remote("m1", Err("ssh: timeout".into()), 1010);
+        assert_eq!(
+            board.rows()[1],
+            Row::Section(" laptop · unreachable, last known ".into())
+        );
+
+        // Removing the machine drops its lanes.
+        board.set_machines(Vec::new(), 1020);
+        assert!(board
+            .lanes
+            .iter()
+            .all(|lane| !lane.session.starts_with(MACHINE)));
+    }
+
+    #[test]
+    fn a_machine_without_agents_still_shows_whether_it_is_connected() {
+        let mut board = board();
+        board.set_machines(
+            vec![Machine {
+                id: "m1".into(),
+                label: "laptop".into(),
+                enabled: true,
+                ..Machine::default()
+            }],
+            1000,
+        );
+        assert_eq!(
+            board.rows(),
+            [Row::Section(" laptop · connecting… ".into())]
+        );
+        board.ingest_remote("m1", Ok((Vec::new(), None)), 1000);
+        assert_eq!(board.rows(), [Row::Section(" laptop · no agents ".into())]);
+        board.ingest_remote("m1", Err("refused".into()), 1010);
+        assert_eq!(
+            board.rows(),
+            [Row::Section(" laptop · unreachable ".into())]
+        );
     }
 
     #[test]
@@ -1881,6 +2134,7 @@ mod preview {
                 terminal_id: "t".into(),
                 agent: None,
                 agent_session: None,
+                machine: None,
             },
             workspace_id: "w1".into(),
             tab_id: Some("w1:t1".into()),
@@ -1928,6 +2182,40 @@ mod preview {
                 transitions: journal,
                 error: None,
             },
+            now,
+        );
+        board.set_machines(
+            vec![Machine {
+                id: "m1".into(),
+                label: "laptop".into(),
+                enabled: true,
+                ..Machine::default()
+            }],
+            now - 600,
+        );
+        board.ingest_remote(
+            "m1",
+            Ok((
+                vec![
+                    agent("w1:p1", "builder", Status::Working),
+                    agent("w1:p2", "tests", Status::Done),
+                ],
+                Some(Labels {
+                    workspaces: [("w1".into(), "api".into())].into(),
+                    tabs: Default::default(),
+                }),
+            )),
+            now - 600,
+        );
+        board.ingest_remote(
+            "m1",
+            Ok((
+                vec![
+                    agent("w1:p1", "builder", Status::Working),
+                    agent("w1:p2", "tests", Status::Done),
+                ],
+                None,
+            )),
             now,
         );
         let c = |id: &str,
