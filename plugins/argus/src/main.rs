@@ -7,6 +7,7 @@ mod theme;
 mod workspace;
 
 use board::containers::{self, Container, Poller};
+use board::host::{Agent, Labels, Machine};
 use board::journal::{Journal, Sessions};
 use board::{host as herdr, Board, Feed, Outcome};
 use crossterm::cursor::Show;
@@ -21,10 +22,12 @@ use crossterm::terminal::{
 };
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
+use std::collections::HashMap;
 use std::io::{stdout, IsTerminal, Stdout};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use workspace::{Request, Workspace};
 
@@ -48,6 +51,12 @@ const HERDR_POLL: Duration = Duration::from_secs(1);
 /// Labels change rarely; refresh them every this many polls.
 const LABEL_EVERY: u32 = 5;
 const DOCKER_POLL: Duration = Duration::from_secs(2);
+/// Saved SSH machines: how often to re-read the list, poll each machine's
+/// agents, retry an unreachable one, and refresh its workspace labels.
+const MACHINES_EVERY: Duration = Duration::from_secs(10);
+const REMOTE_POLL: Duration = Duration::from_secs(3);
+const REMOTE_RETRY: Duration = Duration::from_secs(15);
+const REMOTE_LABEL_EVERY: u32 = 10;
 /// Back off while docker is down so a stopped daemon costs nothing.
 const DOCKER_RETRY: Duration = Duration::from_secs(10);
 
@@ -165,6 +174,81 @@ enum Update {
     Docker(Result<Vec<Container>, String>),
     /// A board action on a container finished; the text is its notice.
     Done(String),
+    /// The enabled saved SSH machines.
+    Machines(Vec<Machine>),
+    /// One poll of a saved machine, by profile id.
+    Remote(String, Result<(Vec<Agent>, Option<Labels>), String>),
+}
+
+/// Watches `herdr machine list` and runs one poller per enabled machine, so a
+/// slow SSH link holds up only its own machine.
+fn spawn_machine_pollers(updates: Sender<Update>) {
+    std::thread::spawn(move || {
+        let mut running: HashMap<String, Arc<AtomicBool>> = HashMap::new();
+        loop {
+            // An older herdr without `machine list` just means no machines.
+            let machines = herdr::machines().unwrap_or_default();
+            running.retain(|id, stop| {
+                let keep = machines.iter().any(|machine| &machine.id == id);
+                if !keep {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                keep
+            });
+            for machine in &machines {
+                running.entry(machine.id.clone()).or_insert_with(|| {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    spawn_remote_poller(machine.id.clone(), stop.clone(), updates.clone());
+                    stop
+                });
+            }
+            if updates.send(Update::Machines(machines)).is_err() {
+                for stop in running.values() {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            std::thread::sleep(MACHINES_EVERY);
+        }
+    });
+}
+
+fn spawn_remote_poller(id: String, stop: Arc<AtomicBool>, updates: Sender<Update>) {
+    std::thread::spawn(move || {
+        let mut since_labels = REMOTE_LABEL_EVERY;
+        while !stop.load(Ordering::Relaxed) {
+            let result = herdr::agents(Some(&id))
+                .map(|agents| {
+                    let labels = (since_labels >= REMOTE_LABEL_EVERY)
+                        .then(|| herdr::labels(Some(&id)).ok())
+                        .flatten();
+                    since_labels = if labels.is_some() {
+                        0
+                    } else {
+                        since_labels + 1
+                    };
+                    (agents, labels)
+                })
+                .map_err(|err| {
+                    format!("{err:#}")
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+            let pause = if result.is_ok() {
+                REMOTE_POLL
+            } else {
+                REMOTE_RETRY
+            };
+            if stop.load(Ordering::Relaxed)
+                || updates.send(Update::Remote(id.clone(), result)).is_err()
+            {
+                return;
+            }
+            std::thread::sleep(pause);
+        }
+    });
 }
 
 fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
@@ -175,12 +259,12 @@ fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
                 transitions: journal.as_ref().map(Journal::load).unwrap_or_default(),
                 ..Feed::default()
             };
-            match herdr::agents() {
+            match herdr::agents(None) {
                 Ok(agents) => feed.agents = Some(agents),
                 Err(err) => feed.error = Some(format!("{err:#}")),
             }
             if tick.is_multiple_of(LABEL_EVERY) {
-                feed.labels = herdr::labels().ok();
+                feed.labels = herdr::labels(None).ok();
             }
             tick = tick.wrapping_add(1);
             if updates.send(Update::Herdr(feed)).is_err() {
@@ -355,10 +439,22 @@ impl App {
         match outcome {
             Outcome::Stay => {}
             Outcome::Quit => return Ok(true),
-            Outcome::Jump(pane_id) => match herdr::focus(&pane_id) {
-                Ok(()) if self.popup => return Ok(true),
-                Ok(()) => {}
-                Err(err) => board.notice = Some(format!("Could not focus {pane_id}: {err:#}")),
+            Outcome::Jump(target) => match (herdr::focus(&target), &target.machine) {
+                // Focusing a pane on another machine doesn't switch this
+                // client to it, so say where it is and stay open.
+                (Ok(()), Some(machine)) => {
+                    board.notice = Some(format!(
+                        "Focused {} on {}. Pick {} in the herdr sidebar to see it.",
+                        target.pane_id,
+                        board.machine_label(machine),
+                        board.machine_label(machine)
+                    ))
+                }
+                (Ok(()), None) if self.popup => return Ok(true),
+                (Ok(()), None) => {}
+                (Err(err), _) => {
+                    board.notice = Some(format!("Could not focus {}: {err:#}", target.pane_id))
+                }
             },
             Outcome::Pause(target) => {
                 let pane_id = &target.pane_id;
@@ -414,6 +510,8 @@ impl App {
                 Update::Herdr(feed) => self.board.ingest(feed, now()),
                 Update::Docker(result) => self.board.ingest_containers(result, now()),
                 Update::Done(notice) => self.board.notice = Some(notice),
+                Update::Machines(machines) => self.board.set_machines(machines, now()),
+                Update::Remote(id, result) => self.board.ingest_remote(&id, result, now()),
             }
         }
         changed
@@ -467,6 +565,7 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         updates: sender.clone(),
     };
     spawn_herdr_poller(journal, sender.clone());
+    spawn_machine_pollers(sender.clone());
     spawn_docker_poller(sender);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

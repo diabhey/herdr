@@ -1,5 +1,6 @@
 //! Talks to the running herdr server through its CLI (`HERDR_BIN_PATH`), which
-//! is the whole plugin API and hides the socket transport.
+//! is the whole plugin API and hides the socket transport. Saved SSH machines
+//! are reached the same way, with `herdr --machine <id>` in front.
 
 use super::model::Status;
 use anyhow::{bail, Context};
@@ -15,6 +16,9 @@ pub struct AgentTarget {
     pub agent: Option<String>,
     /// Opaque provider session reference when the agent reports one.
     pub agent_session: Option<serde_json::Value>,
+    /// Saved SSH machine the pane lives on; None for this herdr server.
+    #[serde(skip)]
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,8 +59,45 @@ pub fn herdr_bin() -> String {
     std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string())
 }
 
-fn run(args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let output = Command::new(herdr_bin())
+/// A saved SSH machine from `herdr machine list`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Machine {
+    pub id: String,
+    pub label: String,
+    /// SSH target and remote session: together, which server this reaches.
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Enabled saved machines. None configured is an empty list, not an error.
+pub fn machines() -> anyhow::Result<Vec<Machine>> {
+    let output = run(None, &["machine", "list", "--json"])?;
+    let machines: Vec<Machine> =
+        serde_json::from_slice(&output).context("unexpected machine list shape")?;
+    Ok(distinct_enabled(machines))
+}
+
+/// Enabled machines, keeping the first profile for each server. Two profiles
+/// for the same SSH target and session would list the same agents twice.
+fn distinct_enabled(machines: Vec<Machine>) -> Vec<Machine> {
+    let mut seen = std::collections::HashSet::new();
+    machines
+        .into_iter()
+        .filter(|machine| machine.enabled)
+        .filter(|machine| seen.insert((machine.target.clone(), machine.session.clone())))
+        .collect()
+}
+
+fn run(machine: Option<&str>, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let mut command = Command::new(herdr_bin());
+    if let Some(machine) = machine {
+        command.args(["--machine", machine]);
+    }
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -71,8 +112,8 @@ fn run(args: &[&str]) -> anyhow::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn call(args: &[&str]) -> anyhow::Result<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_slice(&run(args)?)
+fn call(machine: Option<&str>, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+    let value: serde_json::Value = serde_json::from_slice(&run(machine, args)?)
         .with_context(|| format!("herdr {} returned non-JSON output", args.join(" ")))?;
     if let Some(error) = value.get("error") {
         bail!("herdr {}: {error}", args.join(" "));
@@ -98,8 +139,8 @@ struct RawAgent {
     terminal_title_stripped: Option<String>,
 }
 
-pub fn agents() -> anyhow::Result<Vec<Agent>> {
-    let value = call(&["agent", "list"])?;
+pub fn agents(machine: Option<&str>) -> anyhow::Result<Vec<Agent>> {
+    let value = call(machine, &["agent", "list"])?;
     let raw: Vec<RawAgent> = serde_json::from_value(value["result"]["agents"].clone())
         .context("unexpected agent list shape")?;
     Ok(raw
@@ -112,7 +153,10 @@ pub fn agents() -> anyhow::Result<Vec<Agent>> {
                 .filter(|name| !name.is_empty())
                 .or(raw.display_agent)
                 .or_else(|| raw.target.agent.clone()),
-            target: raw.target,
+            target: AgentTarget {
+                machine: machine.map(str::to_owned),
+                ..raw.target
+            },
             status: raw
                 .agent_status
                 .as_deref()
@@ -124,8 +168,13 @@ pub fn agents() -> anyhow::Result<Vec<Agent>> {
         .collect())
 }
 
-fn id_labels(args: &[&str], list: &str, id: &str) -> anyhow::Result<HashMap<String, String>> {
-    let value = call(args)?;
+fn id_labels(
+    machine: Option<&str>,
+    args: &[&str],
+    list: &str,
+    id: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let value = call(machine, args)?;
     let items = value["result"][list]
         .as_array()
         .cloned()
@@ -141,11 +190,17 @@ fn id_labels(args: &[&str], list: &str, id: &str) -> anyhow::Result<HashMap<Stri
         .collect())
 }
 
-pub fn labels() -> anyhow::Result<Labels> {
-    let workspaces = id_labels(&["workspace", "list"], "workspaces", "workspace_id")?;
+pub fn labels(machine: Option<&str>) -> anyhow::Result<Labels> {
+    let workspaces = id_labels(
+        machine,
+        &["workspace", "list"],
+        "workspaces",
+        "workspace_id",
+    )?;
     let mut tabs = HashMap::new();
     for workspace_id in workspaces.keys() {
         tabs.extend(id_labels(
+            machine,
             &["tab", "list", "--workspace", workspace_id],
             "tabs",
             "tab_id",
@@ -154,21 +209,33 @@ pub fn labels() -> anyhow::Result<Labels> {
     Ok(Labels { workspaces, tabs })
 }
 
-pub fn focus(pane_id: &str) -> anyhow::Result<()> {
-    call(&["agent", "focus", pane_id]).map(|_| ())
+pub fn focus(target: &AgentTarget) -> anyhow::Result<()> {
+    call(
+        target.machine.as_deref(),
+        &["agent", "focus", &target.pane_id],
+    )
+    .map(|_| ())
 }
 
 fn check_target(target: &AgentTarget) -> anyhow::Result<()> {
-    let response = call(&["agent", "get", &target.pane_id])?;
-    let current: AgentTarget = serde_json::from_value(response["result"]["agent"].clone())
+    let response = call(
+        target.machine.as_deref(),
+        &["agent", "get", &target.pane_id],
+    )?;
+    let mut current: AgentTarget = serde_json::from_value(response["result"]["agent"].clone())
         .context("unexpected agent get shape")?;
+    current.machine.clone_from(&target.machine);
     anyhow::ensure!(&current == target, "the selected agent pane changed");
     Ok(())
 }
 
 pub fn pause(target: &AgentTarget) -> anyhow::Result<()> {
     check_target(target)?;
-    call(&["agent", "send-keys", &target.pane_id, "ctrl+z"]).map(|_| ())
+    call(
+        target.machine.as_deref(),
+        &["agent", "send-keys", &target.pane_id, "ctrl+z"],
+    )
+    .map(|_| ())
 }
 
 fn foreground_shell(info: &serde_json::Value) -> Option<(u64, &str)> {
@@ -233,7 +300,8 @@ fn check_single_stopped_job(shell: u64) -> anyhow::Result<()> {
 
 pub fn resume(target: &AgentTarget) -> anyhow::Result<()> {
     let pane = &target.pane_id;
-    let process_info = || call(&["pane", "process-info", "--pane", pane]);
+    let machine = target.machine.as_deref();
+    let process_info = || call(machine, &["pane", "process-info", "--pane", pane]);
     check_target(target)?;
     let response = process_info()?;
     let (shell, name) = foreground_shell(&response["result"]["process_info"])
@@ -242,6 +310,11 @@ pub fn resume(target: &AgentTarget) -> anyhow::Result<()> {
         // Use the shell's own job table. Interactive zsh can have stopped
         // helper processes that are invisible to jobs and cannot be fg'd.
         "bash" | "zsh" => r#"test -n "$(jobs -sp)" && test "$(jobs -p)" = "$(jobs -sp %+)" && fg"#,
+        // The job check reads local processes, so it can't vouch for a
+        // shell on another machine.
+        _ if machine.is_some() => {
+            bail!("resume on another machine needs bash or zsh in the pane")
+        }
         _ => {
             check_single_stopped_job(shell)?;
             "fg"
@@ -249,8 +322,8 @@ pub fn resume(target: &AgentTarget) -> anyhow::Result<()> {
     };
     // Discard any partial shell command before submitting fg. Both pane
     // commands are quiet on success, unlike the JSON-returning agent calls.
-    run(&["pane", "send-keys", pane, "ctrl+c"])?;
-    run(&["pane", "run", pane, command])?;
+    run(machine, &["pane", "send-keys", pane, "ctrl+c"])?;
+    run(machine, &["pane", "run", pane, command])?;
     // pane.run acknowledges input delivery. Only the shell can confirm fg
     // succeeded by giving the terminal back to the job.
     for _ in 0..6 {
@@ -267,7 +340,11 @@ pub fn resume(target: &AgentTarget) -> anyhow::Result<()> {
 
 pub fn delete(target: &AgentTarget) -> anyhow::Result<()> {
     check_target(target)?;
-    call(&["pane", "close", &target.pane_id]).map(|_| ())
+    call(
+        target.machine.as_deref(),
+        &["pane", "close", &target.pane_id],
+    )
+    .map(|_| ())
 }
 
 /// The API socket of the server the herdr CLI talks to: `HERDR_SOCKET_PATH`
@@ -348,6 +425,33 @@ mod tests {
         info["foreground_processes"][0]["name"] = "codex".into();
         assert_eq!(foreground_shell(&info), None);
         assert_eq!(foreground_shell(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn machine_list_parses_and_keeps_only_enabled_machines() {
+        let json = r#"[
+            {"id": "m1", "label": "laptop", "target": "laptop", "session": "default", "enabled": true, "selected": false},
+            {"id": "m2", "label": "old", "target": "old", "session": "default", "enabled": false, "selected": false}
+        ]"#;
+        let machines: Vec<Machine> = serde_json::from_str(json).expect("parses");
+        let enabled = distinct_enabled(machines);
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].label, "laptop");
+    }
+
+    #[test]
+    fn duplicate_profiles_for_one_server_count_once() {
+        let json = r#"[
+            {"id": "a", "label": "hq", "target": "hq", "session": "default", "enabled": true},
+            {"id": "b", "label": "hq", "target": "hq", "session": "default", "enabled": true},
+            {"id": "c", "label": "hq/work", "target": "hq", "session": "work", "enabled": true}
+        ]"#;
+        let machines: Vec<Machine> = serde_json::from_str(json).expect("parses");
+        let ids: Vec<_> = distinct_enabled(machines)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
     }
 
     #[test]

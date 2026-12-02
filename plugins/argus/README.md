@@ -88,6 +88,16 @@ A container needs you when it is unhealthy, restarting, dead, or exited with an 
 
 Pause works with agents that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. Closing an agent's pane keeps its recorded timeline and any conversation history the agent saved.
 
+### Other machines
+
+Agents on your saved SSH machines show up too, each machine in its own section under this one's agents. Add a machine with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. No restart needed. Disabling or removing the machine drops its section.
+
+`p`, `r`, `d` and Enter work on those agents the same way, routed with `herdr --machine`. Enter focuses the pane on that machine but can't switch your herdr window to it, so argus stays open and tells you to pick the machine in the sidebar. Resume on another machine needs bash or zsh in the pane, because the job check for other shells reads local processes.
+
+A machine that stops answering keeps its last known agents, its section title says `unreachable, last known`, and the header names it. Argus retries every 15 seconds.
+
+The journal only records this machine's server, so another machine's timeline starts when argus first sees it. Install argus on that machine too (`herdr --machine <label> plugin link /absolute/path/to/argus` once it's checked out and built there) to keep its own history and see its Docker.
+
 ## The Docker screen
 
 Containers, Compose projects, images, volumes and networks sit in stacked panels on the left. The right side shows the selection: overview, logs, stats, processes, environment, config, or a live map of which containers talk to which. Press `?` there for every key. `Esc` steps back until nothing is open, then returns to the board. `1` goes straight back.
@@ -157,11 +167,11 @@ Inside a plugin pane `--journal` defaults to `$HERDR_PLUGIN_STATE_DIR/journal.js
 | `open-pane.sh` | Action that opens the pane with the same name |
 | `record.sh` | Event hook for `pane.agent_status_changed`, `pane.moved` and `pane.closed`. Appends one JSON line with a timestamp and the server socket. Rotates at 1 MiB, keeping one old file. A `mkdir` lock covers the size check, rotation and append, because hooks run concurrently |
 | `src/main.rs` | Arguments, terminal setup, the tab bar, pollers and screen switching |
-| `src/board/` | The board. `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr, `containers.rs` polls docker and maps container state to board status |
+| `src/board/` | The board. `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines, `containers.rs` polls docker and maps container state to board status |
 | `src/workspace.rs` | The Docker screen and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
-Argus polls herdr once a second and docker every two seconds, each on its own thread, so a slow docker daemon never holds up agent status. While the Docker screen is open it also runs `docker stats` every two seconds for the graphs. While docker is down it retries every ten seconds and the board says so.
+Argus polls herdr once a second and docker every two seconds, each on its own thread, so a slow docker daemon never holds up agent status. Each saved SSH machine gets its own thread too, polling every three seconds, so a slow link only delays that machine. While the Docker screen is open it also runs `docker stats` every two seconds for the graphs. While docker is down it retries every ten seconds and the board says so.
 
 Pane ids repeat across herdr sessions, so the board keys every pane by its server socket as well as its id. When `summary` finds more than one session in the journal it prefixes each row with the session name, such as `work:herdr/1`. Moving a pane to another workspace gives it a new id, and the board hands the old id's history to the new one so the move doesn't double-count work.
 
