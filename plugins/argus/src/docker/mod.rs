@@ -1,16 +1,24 @@
+mod custom;
 mod diagram;
 mod engine;
+mod logs;
+mod menus;
 mod netmap;
 mod resources;
+mod stats;
 mod view;
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 pub(crate) use engine::{json_lines, Engine};
+use logs::LogView;
+use menus::Choice;
 use netmap::{Collector, Snapshot};
 use ratatui::widgets::ListState;
-use resources::Item;
 pub(crate) use resources::Resource;
+use resources::{Item, Kind};
+use stats::{Sample, Stats};
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -19,16 +27,79 @@ use std::time::{Duration, Instant};
 pub use view::draw;
 pub(crate) use view::{accent, muted, panel_block};
 
+enum Step {
+    Docker(Vec<String>),
+    /// A custom command, run by `sh -c` against the same Docker context.
+    Shell(String),
+}
+
 pub struct Operation {
     label: String,
-    args: Vec<String>,
+    steps: Vec<Step>,
+    /// Confirming hands the terminal to this shell step instead of running it
+    /// in the background.
+    attach: bool,
 }
 
 impl Operation {
     pub fn new(label: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             label: label.into(),
-            args,
+            steps: vec![Step::Docker(args)],
+            attach: false,
+        }
+    }
+
+    /// Several docker commands in order. Later ones still run when one fails.
+    pub fn batch(label: impl Into<String>, steps: Vec<Vec<String>>) -> Self {
+        Self {
+            label: label.into(),
+            steps: steps.into_iter().map(Step::Docker).collect(),
+            attach: false,
+        }
+    }
+
+    fn shell(label: impl Into<String>, script: String, attach: bool) -> Self {
+        Self {
+            label: label.into(),
+            steps: vec![Step::Shell(script)],
+            attach,
+        }
+    }
+
+    /// What the confirm dialog shows: the label, then the commands.
+    fn describe(&self) -> String {
+        let commands: Vec<String> = self
+            .steps
+            .iter()
+            .map(|step| match step {
+                Step::Docker(args) => {
+                    let args: Vec<&str> = args.iter().map(|arg| short_id(arg)).collect();
+                    format!("docker {}", args.join(" "))
+                }
+                Step::Shell(script) => script.clone(),
+            })
+            .collect();
+        format!("{}\n\n{}", self.label, commands.join("\n"))
+    }
+
+    fn perform(&self, engine: &Engine) -> Result<String> {
+        let mut output = String::new();
+        let mut errors = Vec::new();
+        for step in &self.steps {
+            let result = match step {
+                Step::Docker(args) => engine.perform(args),
+                Step::Shell(script) => engine.shell(script),
+            };
+            match result {
+                Ok(text) => output.push_str(&text),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if errors.is_empty() {
+            Ok(output)
+        } else {
+            Err(anyhow::anyhow!(errors.join("\n")))
         }
     }
 }
@@ -38,6 +109,7 @@ enum Detail {
     Overview,
     Logs,
     Stats,
+    Top,
     Env,
     Inspect,
 }
@@ -48,6 +120,7 @@ impl Detail {
             Self::Overview => "Overview",
             Self::Logs => "Live logs",
             Self::Stats => "Live stats",
+            Self::Top => "Processes",
             Self::Env => "Environment",
             Self::Inspect => "Config",
         }
@@ -57,7 +130,8 @@ impl Detail {
 #[derive(Clone, Debug)]
 enum MapScope {
     All,
-    Container(String, String),
+    /// A container, or every replica of a service, with a display name.
+    Containers(Vec<String>, String),
     Network(String),
     Project(String),
 }
@@ -66,35 +140,79 @@ impl MapScope {
     fn name(&self) -> &str {
         match self {
             Self::All => "All containers",
-            Self::Container(_, name) | Self::Network(name) | Self::Project(name) => name,
+            Self::Containers(_, name) | Self::Network(name) | Self::Project(name) => name,
         }
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ItemAction {
-    Start,
-    Stop,
-    Restart,
-    Remove,
     Shell,
-    Pull,
+    Start,
     Up,
+    Rebuild,
+    Recreate,
+    Pull,
+    Restart,
+    Pause,
+    Unpause,
+    Stop,
+    Kill,
+    Remove,
     Down,
+    DownVolumes,
+    /// Index into the loaded custom commands.
+    Custom(usize),
 }
 
 impl ItemAction {
     fn label(self) -> &'static str {
         match self {
-            Self::Start => "Start",
-            Self::Stop => "Stop",
-            Self::Restart => "Restart",
-            Self::Remove => "Remove",
             Self::Shell => "Open shell",
-            Self::Pull => "Pull this tag",
-            Self::Up => "Up / recreate",
-            Self::Down => "Down / remove containers",
+            Self::Start => "Start",
+            Self::Up => "Up",
+            Self::Rebuild => "Rebuild and up",
+            Self::Recreate => "Force recreate",
+            Self::Pull => "Pull",
+            Self::Restart => "Restart",
+            Self::Pause => "Pause",
+            Self::Unpause => "Unpause",
+            Self::Stop => "Stop",
+            Self::Kill => "Kill",
+            Self::Remove => "Remove",
+            Self::Down => "Down, remove containers",
+            Self::DownVolumes => "Down, remove containers and volumes",
+            Self::Custom(_) => "",
         }
+    }
+
+    /// Key that runs the action straight from the Actions menu.
+    fn key(self) -> Option<char> {
+        Some(match self {
+            Self::Shell => 'e',
+            Self::Start => 's',
+            Self::Up => 'u',
+            Self::Rebuild => 'b',
+            Self::Recreate => 'c',
+            Self::Pull => 'P',
+            Self::Restart => 'r',
+            Self::Pause => 'p',
+            Self::Unpause => 'U',
+            Self::Stop => 'x',
+            Self::Kill => 'k',
+            Self::Remove => 'd',
+            Self::Down => 'D',
+            Self::DownVolumes => 'V',
+            Self::Custom(_) => return None,
+        })
+    }
+
+    /// Asks first: anything that stops, replaces or deletes something.
+    fn confirm(self) -> bool {
+        !matches!(
+            self,
+            Self::Shell | Self::Start | Self::Pull | Self::Pause | Self::Unpause | Self::Custom(_)
+        )
     }
 }
 
@@ -102,17 +220,28 @@ enum Modal {
     None,
     Actions {
         items: Vec<ItemAction>,
+        /// Menu key per item. A custom key that clashes with another item, or
+        /// with q, is dropped rather than shadowed.
+        keys: Vec<Option<char>>,
         selected: usize,
-        target: Item,
+        target: Box<Item>,
     },
     Confirm(Operation),
+    /// Prune or bulk actions.
+    Menu {
+        title: &'static str,
+        choices: Vec<Choice>,
+        selected: usize,
+    },
     Help,
 }
 
 enum Message {
     List(Resource, Result<Vec<Item>>),
     Detail(u64, Result<String>),
-    Operation(String, Result<String>),
+    Operation(String, bool, Result<String>),
+    Stats(Result<Vec<(String, Sample)>>),
+    DiskUsage(Result<HashMap<String, String>>),
 }
 
 type MapThread = (Sender<()>, Receiver<Result<Snapshot>>, JoinHandle<()>);
@@ -160,6 +289,12 @@ pub struct App {
     notice: String,
     /// Container to select once the container list arrives (from the board).
     pending_focus: Option<String>,
+    stats: Stats,
+    stats_loading: bool,
+    next_stats: Instant,
+    logs: LogView,
+    disk_usage: Option<Result<HashMap<String, String>>>,
+    custom: Vec<custom::Custom>,
 }
 
 impl App {
@@ -199,6 +334,12 @@ impl App {
             operation_worker: None,
             notice: String::new(),
             pending_focus: None,
+            stats: Stats::default(),
+            stats_loading: false,
+            next_stats: now,
+            logs: LogView::default(),
+            disk_usage: None,
+            custom: Vec::new(),
         }
     }
 
@@ -263,7 +404,7 @@ impl App {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.filtering || !matches!(self.modal, Modal::None)
+        self.filtering || self.logs.searching || !matches!(self.modal, Modal::None)
     }
 
     pub fn run(&mut self, operation: Operation) {
@@ -274,9 +415,13 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some(format!("{}…", operation.label));
         self.notice.clear();
+        let show_output = operation
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Shell(_)));
         self.operation_worker = Some(thread::spawn(move || {
-            let result = engine.perform(&operation.args);
-            let _ = tx.send(Message::Operation(operation.label, result));
+            let result = operation.perform(&engine);
+            let _ = tx.send(Message::Operation(operation.label, show_output, result));
         }));
     }
 
@@ -330,12 +475,17 @@ impl App {
                         self.next_detail = now + Duration::from_secs(2);
                     }
                 }
-                Message::Operation(label, result) => {
+                Message::Operation(label, show_output, result) => {
                     if let Some(worker) = self.operation_worker.take() {
                         let _ = worker.join();
                     }
                     self.busy = None;
                     self.notice = match result {
+                        Ok(output) if show_output && !output.trim().is_empty() => {
+                            let lines: Vec<&str> = output.trim_end().lines().collect();
+                            let tail = lines[lines.len().saturating_sub(3)..].join("\n");
+                            format!("{label} complete\n{tail}")
+                        }
                         Ok(_) => format!("{label} complete"),
                         Err(error) => format!("{label} failed\n{error}"),
                     };
@@ -343,6 +493,14 @@ impl App {
                     self.next_detail = now;
                     self.next_map = now;
                 }
+                Message::Stats(result) => {
+                    self.stats_loading = false;
+                    self.next_stats = now + Duration::from_secs(2);
+                    if let Ok(samples) = result {
+                        self.stats.record(samples, now);
+                    }
+                }
+                Message::DiskUsage(result) => self.disk_usage = Some(result),
             }
             changed = true;
         }
@@ -364,6 +522,14 @@ impl App {
 
         if !visible {
             return changed;
+        }
+        if !self.stats_loading && self.next_stats <= now {
+            self.stats_loading = true;
+            let engine = self.engine.clone();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let _ = tx.send(Message::Stats(stats::poll(&engine)));
+            });
         }
         if self.next_list <= now {
             self.next_list = now + Duration::from_secs(3);
@@ -397,25 +563,28 @@ impl App {
     }
 
     fn request_detail(&mut self) {
-        if self.detail == Detail::Overview || self.inventory().error.is_some() {
+        // Stats draw from the background poller, not a detail request.
+        if matches!(self.detail, Detail::Overview | Detail::Stats)
+            || self.inventory().error.is_some()
+        {
             return;
         }
-        if matches!(self.detail_output, Some(Ok(_)))
-            && matches!(self.detail, Detail::Inspect | Detail::Env)
-        {
+        let frozen = matches!(self.detail, Detail::Inspect | Detail::Env)
+            || (self.detail == Detail::Logs && !self.logs.follow);
+        if frozen && matches!(self.detail_output, Some(Ok(_))) {
             return;
         }
         let Some(item) = self.selected().cloned() else {
             return;
         };
         self.detail_loading = true;
-        let resource = self.resource;
         let detail = self.detail;
         let version = self.detail_version;
+        let log_args = self.logs.args();
         let engine = self.engine.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let output = detail_output(&engine, resource, &item, detail);
+            let output = detail_output(&engine, &item, detail, &log_args);
             let _ = tx.send(Message::Detail(version, output));
         });
     }
@@ -490,6 +659,29 @@ impl App {
     }
 
     pub fn handle(&mut self, key: KeyEvent) -> Option<Command> {
+        if self.logs.searching {
+            match key.code {
+                KeyCode::Enter => self.logs.searching = false,
+                KeyCode::Esc => {
+                    self.logs.searching = false;
+                    self.logs.search.clear();
+                }
+                KeyCode::Backspace => {
+                    self.logs.search.pop();
+                }
+                KeyCode::Char(c)
+                    if key.modifiers.is_empty()
+                        || key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::SHIFT) =>
+                {
+                    self.logs.search.push(c)
+                }
+                _ => return None,
+            }
+            self.scroll = u16::MAX;
+            return None;
+        }
         if self.filtering {
             match key.code {
                 KeyCode::Enter => self.filtering = false,
@@ -518,10 +710,19 @@ impl App {
 
         match &mut self.modal {
             Modal::Confirm(_) => {
+                // A held Enter that opened this dialog must not also accept it.
+                if key.kind == KeyEventKind::Repeat {
+                    return None;
+                }
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('y')) {
                     if let Modal::Confirm(operation) =
                         std::mem::replace(&mut self.modal, Modal::None)
                     {
+                        if operation.attach {
+                            if let Some(Step::Shell(script)) = operation.steps.first() {
+                                return Some(self.engine.shell_command(script));
+                            }
+                        }
                         self.run(operation);
                     }
                 } else if matches!(key.code, KeyCode::Esc | KeyCode::Char('n' | 'q')) {
@@ -531,22 +732,65 @@ impl App {
             }
             Modal::Actions {
                 items,
+                keys,
                 selected,
                 target,
             } => {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.modal = Modal::None,
-                    KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        *selected = (*selected + 1).min(items.len() - 1)
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    self.modal = Modal::None;
+                    return None;
+                }
+                let chosen = match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                        None
                     }
-                    KeyCode::Enter => {
-                        let action = items[*selected];
-                        let target = target.clone();
-                        self.modal = Modal::None;
-                        return self.act(action, Some(target));
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(items.len() - 1);
+                        None
                     }
-                    _ => {}
+                    KeyCode::Enter => Some(items[*selected]),
+                    KeyCode::Char(c) => keys
+                        .iter()
+                        .position(|key| *key == Some(c))
+                        .map(|index| items[index]),
+                    _ => None,
+                };
+                if let Some(action) = chosen {
+                    let target = (**target).clone();
+                    self.modal = Modal::None;
+                    return self.act(action, Some(target));
+                }
+                return None;
+            }
+            Modal::Menu {
+                choices, selected, ..
+            } => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    self.modal = Modal::None;
+                    return None;
+                }
+                let chosen = match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                        None
+                    }
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(choices.len().saturating_sub(1));
+                        None
+                    }
+                    KeyCode::Enter => Some(*selected),
+                    KeyCode::Char(c) => choices.iter().position(|choice| choice.key == c),
+                    _ => None,
+                };
+                if let Some(index) = chosen {
+                    if let Modal::Menu { mut choices, .. } =
+                        std::mem::replace(&mut self.modal, Modal::None)
+                    {
+                        if index < choices.len() {
+                            self.modal = Modal::Confirm(choices.swap_remove(index).operation);
+                        }
+                    }
                 }
                 return None;
             }
@@ -581,6 +825,18 @@ impl App {
             }
         }
 
+        match key.code {
+            KeyCode::Char('X') => {
+                self.open_prune();
+                return None;
+            }
+            KeyCode::Char('b') => {
+                self.open_bulk();
+                return None;
+            }
+            _ => {}
+        }
+
         if self.map_scope.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('m') => {
@@ -610,6 +866,49 @@ impl App {
                 _ => {}
             }
             return None;
+        }
+
+        if self.detail == Detail::Logs && !self.category_focus {
+            let handled = match key.code {
+                KeyCode::Char('f') => {
+                    self.logs.follow = !self.logs.follow;
+                    self.next_detail = Instant::now();
+                    if self.logs.follow {
+                        self.scroll = u16::MAX;
+                    }
+                    true
+                }
+                KeyCode::Char('T') => {
+                    self.logs.timestamps = !self.logs.timestamps;
+                    self.reset_detail();
+                    true
+                }
+                KeyCode::Char('w') => {
+                    self.logs.wrap = !self.logs.wrap;
+                    true
+                }
+                KeyCode::Char(c @ ('+' | '=' | '-')) => {
+                    self.logs.widen(if c == '-' { -1 } else { 1 });
+                    self.reset_detail();
+                    true
+                }
+                KeyCode::Char('F') => {
+                    self.logs.searching = true;
+                    true
+                }
+                KeyCode::Esc if !self.logs.search.is_empty() => {
+                    self.logs.search.clear();
+                    true
+                }
+                KeyCode::Char('S') => {
+                    self.save_logs();
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return None;
+            }
         }
 
         match key.code {
@@ -643,14 +942,23 @@ impl App {
             {
                 self.set_detail(Detail::Logs)
             }
-            KeyCode::Char('s') if self.resource == Resource::Containers => {
+            KeyCode::Char('s')
+                if matches!(self.resource, Resource::Containers | Resource::Compose) =>
+            {
                 self.set_detail(Detail::Stats)
+            }
+            KeyCode::Char('t')
+                if matches!(self.resource, Resource::Containers | Resource::Compose) =>
+            {
+                self.set_detail(Detail::Top)
             }
             KeyCode::Char('E') if self.resource == Resource::Containers => {
                 self.set_detail(Detail::Env)
             }
             KeyCode::Char('i') => self.set_detail(Detail::Inspect),
-            KeyCode::Char('e') if self.resource == Resource::Containers => {
+            KeyCode::Char('e')
+                if matches!(self.resource, Resource::Containers | Resource::Compose) =>
+            {
                 return self.act(ItemAction::Shell, None)
             }
             KeyCode::Char('r') => {
@@ -683,9 +991,17 @@ impl App {
     fn selection_scope(&self) -> Option<MapScope> {
         let item = self.selected()?;
         match self.resource {
-            Resource::Containers => Some(MapScope::Container(item.id.clone(), item.name.clone())),
+            Resource::Containers => Some(MapScope::Containers(
+                vec![item.id.clone()],
+                item.name.clone(),
+            )),
             Resource::Networks => Some(MapScope::Network(item.name.clone())),
-            Resource::Compose => Some(MapScope::Project(item.name.clone())),
+            // A service maps as its own containers, a project as all of its.
+            Resource::Compose if item.kind == Kind::Service => Some(MapScope::Containers(
+                item.containers.iter().map(|(id, _)| id.clone()).collect(),
+                format!("{}/{}", item.project, item.name),
+            )),
+            Resource::Compose => Some(MapScope::Project(item.project.clone())),
             Resource::Images | Resource::Volumes => None,
         }
     }
@@ -727,6 +1043,7 @@ impl App {
         self.detail = match view {
             'g' => Detail::Logs,
             's' => Detail::Stats,
+            't' => Detail::Top,
             'i' => Detail::Inspect,
             'E' => Detail::Env,
             _ => Detail::Overview,
@@ -735,14 +1052,72 @@ impl App {
     }
 
     pub fn select_action(&mut self, index: usize) {
-        if let Modal::Actions {
-            items, selected, ..
-        } = &mut self.modal
-        {
-            if index < items.len() {
-                *selected = index;
-            }
+        match &mut self.modal {
+            Modal::Actions {
+                items, selected, ..
+            } if index < items.len() => *selected = index,
+            Modal::Menu {
+                choices, selected, ..
+            } if index < choices.len() => *selected = index,
+            _ => {}
         }
+    }
+
+    fn open_prune(&mut self) {
+        if self.is_busy() || self.inventory().error.is_some() {
+            return;
+        }
+        self.disk_usage = None;
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(Message::DiskUsage(menus::disk_usage(&engine)));
+        });
+        self.modal = Modal::Menu {
+            title: "Prune",
+            choices: menus::prune(),
+            selected: 0,
+        };
+    }
+
+    fn open_bulk(&mut self) {
+        if self.is_busy() || self.inventory().error.is_some() {
+            return;
+        }
+        let items: Vec<&Item> = self.visible_items().collect();
+        let choices = menus::bulk(self.resource, &items, !self.filter.is_empty());
+        if choices.is_empty() {
+            self.notice = format!("Nothing listed to act on in {}", self.resource.label());
+            return;
+        }
+        self.modal = Modal::Menu {
+            title: "Bulk actions",
+            choices,
+            selected: 0,
+        };
+    }
+
+    fn save_logs(&mut self) {
+        let Some(Ok(output)) = &self.detail_output else {
+            self.notice = "No logs loaded to save".into();
+            return;
+        };
+        let lines = self.logs.filter(output);
+        let name = self
+            .selected()
+            .map(|item| item.id.clone())
+            .unwrap_or_default();
+        let name = name.replace('/', "-");
+        let mut text = lines.join("\n");
+        text.push('\n');
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or_default();
+        self.notice = match logs::save(&logs::save_dir(), &name, &text, now) {
+            Ok(path) => format!("Saved {} lines to {}", lines.len(), path.display()),
+            Err(error) => format!("Saving logs failed\n{error:#}"),
+        };
     }
 
     pub fn wheel(&mut self, resource: Option<Resource>, delta: i16) {
@@ -811,29 +1186,49 @@ impl App {
         if self.is_busy() || self.inventory().error.is_some() {
             return;
         }
-        let Some(item) = self.selected() else { return };
-        use ItemAction::*;
-        let items = match self.resource {
-            Resource::Containers if item.state == "running" => vec![Shell, Restart, Stop],
-            Resource::Containers
-                if matches!(item.state.as_str(), "created" | "exited" | "dead") =>
-            {
-                vec![Start, Remove]
-            }
-            Resource::Containers => vec![Stop],
-            Resource::Compose if item.has_compose_files() => vec![Up, Stop, Restart, Down],
-            Resource::Compose => {
-                self.notice = "Compose did not report config files for this project".into();
-                return;
-            }
-            Resource::Images if item.name != item.id => vec![Pull, Remove],
-            Resource::Images | Resource::Volumes | Resource::Networks => vec![Remove],
+        let Some(item) = self.selected().cloned() else {
+            return;
         };
+        let mut items = builtin_actions(&item);
+        if matches!(item.kind, Kind::Project | Kind::Service) && !item.has_compose_files() {
+            items.clear();
+            self.notice = "Compose did not report config files for this project".into();
+        }
+        match custom::load() {
+            Ok(commands) => self.custom = commands,
+            Err(error) => {
+                self.custom.clear();
+                self.notice = format!("Custom commands failed to load\n{error:#}");
+            }
+        }
+        items.extend(
+            self.custom
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| command.applies_to(item.kind))
+                .map(|(index, _)| ItemAction::Custom(index)),
+        );
+        if items.is_empty() {
+            return;
+        }
+        let keys = menu_keys(&self.custom, &items);
         self.modal = Modal::Actions {
             items,
+            keys,
             selected: 0,
-            target: item.clone(),
+            target: Box::new(item),
         };
+    }
+
+    fn action_label(&self, action: ItemAction) -> String {
+        match action {
+            ItemAction::Custom(index) => self
+                .custom
+                .get(index)
+                .map(|command| command.name.clone())
+                .unwrap_or_default(),
+            action => action.label().into(),
+        }
     }
 
     fn act(&mut self, action: ItemAction, target: Option<Item>) -> Option<Command> {
@@ -849,54 +1244,218 @@ impl App {
             None => self.selected()?,
         };
         use ItemAction::*;
-        if matches!(action, Shell) {
-            return (item.state == "running")
-                .then(|| self.engine.command(&["exec", "-it", &item.id, "/bin/sh"]));
+        if let Custom(index) = action {
+            let command = self.custom.get(index)?;
+            let script = command.script(item, self.engine.label());
+            if command.attach && !command.confirm {
+                return Some(self.engine.shell_command(&script));
+            }
+            let operation = Operation::shell(
+                format!("{} {}", command.name, item.name),
+                script,
+                command.attach,
+            );
+            if command.confirm {
+                self.modal = Modal::Confirm(operation);
+            } else {
+                self.run(operation);
+            }
+            return None;
         }
-        let args: Vec<String> = match (self.resource, action) {
-            (Resource::Compose, action) => {
-                let mut args = item.compose_args();
-                args.extend(
-                    match action {
-                        Up => &["up", "-d"][..],
-                        Down => &["down"],
-                        Stop => &["stop"],
-                        Restart => &["restart"],
-                        _ => return None,
-                    }
-                    .iter()
-                    .map(|arg| (*arg).into()),
-                );
-                args
-            }
-            (Resource::Containers, action) => vec![
-                "container".into(),
-                match action {
-                    Start => "start",
-                    Stop => "stop",
-                    Restart => "restart",
-                    Remove => "rm",
-                    _ => return None,
+        if action == Shell {
+            return match item.kind {
+                Kind::Container if item.is_running() => {
+                    Some(self.engine.command(&["exec", "-it", &item.id, "/bin/sh"]))
                 }
-                .into(),
-                item.id.clone(),
-            ],
-            (Resource::Images, Pull) => vec!["image".into(), "pull".into(), item.name.clone()],
-            (Resource::Images, Remove) => {
-                vec!["image".into(), "rm".into(), item.image_ref().into()]
-            }
-            (Resource::Volumes, Remove) => vec!["volume".into(), "rm".into(), item.id.clone()],
-            (Resource::Networks, Remove) => vec!["network".into(), "rm".into(), item.id.clone()],
-            _ => return None,
+                Kind::Service if item.is_running() => {
+                    let mut args = item.compose_args();
+                    args.extend(["exec".into(), item.service.clone(), "/bin/sh".into()]);
+                    Some(self.engine.command(&args))
+                }
+                _ => None,
+            };
+        }
+        let args = action_args(item, action)?;
+        let label = match item.kind {
+            Kind::Service => format!("{} {}/{}", action.label(), item.project, item.name),
+            _ => format!("{} {}", action.label(), item.name),
         };
-        let operation = Operation::new(format!("{} {}", action.label(), item.name), args);
-        if matches!(action, Remove | Down | Stop | Restart | Up) {
+        let operation = Operation::new(label, args);
+        if action.confirm() {
             self.modal = Modal::Confirm(operation);
         } else {
             self.run(operation);
         }
         None
     }
+}
+
+/// Full 64-character container ids shortened the way `docker ps` shows them.
+fn short_id(arg: &str) -> &str {
+    if arg.len() == 64 && arg.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        &arg[..12]
+    } else {
+        arg
+    }
+}
+
+/// `docker top` pads every column to 20 characters. Size them to fit, keeping
+/// the last column (the command line) whole.
+fn compact_table(output: &str) -> String {
+    let mut lines = output.lines();
+    let Some(header) = lines.next() else {
+        return String::new();
+    };
+    let columns = header.split_whitespace().count();
+    if columns < 2 {
+        return output.to_owned();
+    }
+    let rows: Vec<Vec<&str>> = std::iter::once(header)
+        .chain(lines)
+        .map(|line| {
+            let mut cells = Vec::new();
+            let mut rest = line.trim_start();
+            while cells.len() + 1 < columns {
+                let Some(end) = rest.find(char::is_whitespace) else {
+                    break;
+                };
+                cells.push(&rest[..end]);
+                rest = rest[end..].trim_start();
+            }
+            cells.push(rest.trim_end());
+            cells
+        })
+        .collect();
+    let mut widths = vec![0; columns];
+    for row in &rows {
+        for (index, cell) in row.iter().enumerate() {
+            widths[index] = widths[index].max(cell.chars().count());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let last = row.len().saturating_sub(1);
+            row.iter()
+                .enumerate()
+                .map(|(index, cell)| {
+                    if index == last {
+                        (*cell).to_owned()
+                    } else {
+                        format!("{cell:<width$}", width = widths[index])
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Menu keys for one Actions menu. Built-in keys win; a custom key that
+/// repeats one already in the menu, or is q (close), gets no key.
+fn menu_keys(custom: &[custom::Custom], items: &[ItemAction]) -> Vec<Option<char>> {
+    let mut taken: Vec<char> = vec!['q'];
+    taken.extend(items.iter().filter_map(|action| action.key()));
+    items
+        .iter()
+        .map(|action| match action {
+            ItemAction::Custom(index) => {
+                let key = custom.get(*index).and_then(|command| command.key)?;
+                if taken.contains(&key) {
+                    None
+                } else {
+                    taken.push(key);
+                    Some(key)
+                }
+            }
+            action => action.key(),
+        })
+        .collect()
+}
+
+fn builtin_actions(item: &Item) -> Vec<ItemAction> {
+    use ItemAction::*;
+    let state = item.state.as_str();
+    match item.kind {
+        Kind::Container => match state {
+            "running" => vec![Shell, Restart, Pause, Stop, Kill],
+            "paused" => vec![Unpause, Stop, Kill],
+            "restarting" => vec![Stop, Kill],
+            "created" | "exited" | "dead" => vec![Start, Remove],
+            _ => vec![Stop],
+        },
+        Kind::Service => match state {
+            "running" => vec![Shell, Restart, Rebuild, Recreate, Pull, Pause, Stop, Kill],
+            "paused" => vec![Unpause, Stop, Kill],
+            _ => vec![Start, Up, Rebuild, Recreate, Pull, Remove],
+        },
+        Kind::Project => vec![
+            Up,
+            Rebuild,
+            Recreate,
+            Pull,
+            Restart,
+            Pause,
+            Unpause,
+            Stop,
+            Down,
+            DownVolumes,
+        ],
+        Kind::Image if item.name != item.id => vec![Pull, Remove],
+        Kind::Image | Kind::Volume | Kind::Network => vec![Remove],
+    }
+}
+
+/// The docker command for a built-in action, or None when it doesn't apply.
+fn action_args(item: &Item, action: ItemAction) -> Option<Vec<String>> {
+    use ItemAction::*;
+    let owned = |args: &[&str]| -> Vec<String> { args.iter().map(|&arg| arg.into()).collect() };
+    Some(match item.kind {
+        Kind::Project | Kind::Service => {
+            let mut args = item.compose_args();
+            args.extend(owned(match action {
+                Up => &["up", "--detach"],
+                Rebuild => &["up", "--detach", "--build"],
+                Recreate => &["up", "--detach", "--force-recreate"],
+                Pull => &["pull"],
+                Start => &["start"],
+                Restart => &["restart"],
+                Pause => &["pause"],
+                Unpause => &["unpause"],
+                Stop => &["stop"],
+                Kill => &["kill"],
+                Remove if item.kind == Kind::Service => &["rm", "--stop", "--force"],
+                Down if item.kind == Kind::Project => &["down"],
+                DownVolumes if item.kind == Kind::Project => &["down", "--volumes"],
+                _ => return None,
+            }));
+            if item.kind == Kind::Service {
+                args.push(item.service.clone());
+            }
+            args
+        }
+        Kind::Container => {
+            let verb = match action {
+                Start => "start",
+                Restart => "restart",
+                Pause => "pause",
+                Unpause => "unpause",
+                Stop => "stop",
+                Kill => "kill",
+                Remove => "rm",
+                _ => return None,
+            };
+            owned(&["container", verb, &item.id])
+        }
+        Kind::Image => match action {
+            Pull => owned(&["image", "pull", &item.name]),
+            Remove => owned(&["image", "rm", item.image_ref()]),
+            _ => return None,
+        },
+        Kind::Volume if action == Remove => owned(&["volume", "rm", &item.id]),
+        Kind::Network if action == Remove => owned(&["network", "rm", &item.id]),
+        Kind::Volume | Kind::Network => return None,
+    })
 }
 
 impl Drop for App {
@@ -915,29 +1474,55 @@ impl Drop for App {
 
 fn detail_output(
     engine: &Engine,
-    resource: Resource,
     item: &Item,
     detail: Detail,
+    log_args: &[String],
 ) -> Result<String> {
     use serde_json::Value;
-    let output = match (detail, resource) {
-        (Detail::Logs, Resource::Containers) => engine.logs(&[
-            "logs".into(),
-            "--tail".into(),
-            "300".into(),
-            "--timestamps".into(),
-            item.id.clone(),
-        ])?,
-        (Detail::Logs, Resource::Compose) => {
-            anyhow::ensure!(
-                item.has_compose_files(),
-                "Compose did not report config files for this project"
-            );
-            let mut args = item.compose_args();
-            args.extend(["logs", "--no-color", "--tail", "100"].map(str::to_owned));
+    let compose = |subcommand: &[&str]| -> Result<Vec<String>> {
+        anyhow::ensure!(
+            item.has_compose_files(),
+            "Compose did not report config files for this project"
+        );
+        let mut args = item.compose_args();
+        args.extend(subcommand.iter().map(|&arg| arg.to_owned()));
+        Ok(args)
+    };
+    let output = match (detail, item.kind) {
+        (Detail::Logs, Kind::Container) => {
+            let mut args = vec!["logs".to_owned()];
+            args.extend(log_args.iter().cloned());
+            args.push(item.id.clone());
             engine.logs(&args)?
         }
-        (Detail::Env, Resource::Containers) => {
+        (Detail::Logs, Kind::Project | Kind::Service) => {
+            let mut args = compose(&["logs", "--no-color"])?;
+            args.extend(log_args.iter().cloned());
+            if item.kind == Kind::Service {
+                args.push(item.service.clone());
+            }
+            engine.logs(&args)?
+        }
+        (Detail::Top, Kind::Container | Kind::Project | Kind::Service) => {
+            let mut sections = Vec::new();
+            for (id, name) in &item.containers {
+                let section = match engine.read(&["top", id.as_str()]) {
+                    Ok(output) => compact_table(output.trim_end()),
+                    Err(error) => error.to_string(),
+                };
+                if item.containers.len() > 1 {
+                    sections.push(format!("── {name} ──\n{section}"));
+                } else {
+                    sections.push(section);
+                }
+            }
+            if sections.is_empty() {
+                "No containers".into()
+            } else {
+                sections.join("\n\n")
+            }
+        }
+        (Detail::Env, Kind::Container) => {
             let output = engine.read(&[
                 "container",
                 "inspect",
@@ -948,44 +1533,23 @@ fn detail_output(
             let values: Option<Vec<String>> = serde_json::from_str(&output)?;
             values.unwrap_or_default().join("\n")
         }
-        (Detail::Stats, Resource::Containers) => {
-            let output = engine.read(&["stats", "--no-stream", "--format", "json", &item.id])?;
-            let mut lines = Vec::new();
-            for stat in engine::json_lines::<Value>(&output)? {
-                for (field, label) in [
-                    ("CPUPerc", "CPU"),
-                    ("MemUsage", "Memory"),
-                    ("MemPerc", "Memory %"),
-                    ("NetIO", "Network I/O"),
-                    ("BlockIO", "Block I/O"),
-                    ("PIDs", "Processes"),
-                ] {
-                    if let Some(value) = stat[field].as_str() {
-                        lines.push(format!("{label:<13} {value}"));
-                    }
-                }
+        (Detail::Inspect, Kind::Project | Kind::Service) => {
+            let mut args = compose(&["ps", "--all", "--format", "json"])?;
+            if item.kind == Kind::Service {
+                args.push(item.service.clone());
             }
-            lines.join("\n")
-        }
-        (Detail::Inspect, Resource::Compose) => {
-            anyhow::ensure!(
-                item.has_compose_files(),
-                "Compose did not report config files for this project"
-            );
-            let mut args = item.compose_args();
-            args.extend(["ps", "--all", "--format", "json"].map(str::to_owned));
             let output = engine.read(&args)?;
             let records = serde_json::from_str::<Vec<Value>>(&output)
                 .or_else(|_| engine::json_lines(&output))?;
             serde_json::to_string_pretty(&records)?
         }
-        (Detail::Inspect, resource) => {
-            let noun = match resource {
-                Resource::Containers => "container",
-                Resource::Images => "image",
-                Resource::Volumes => "volume",
-                Resource::Networks => "network",
-                Resource::Compose => unreachable!(),
+        (Detail::Inspect, kind) => {
+            let noun = match kind {
+                Kind::Container => "container",
+                Kind::Image => "image",
+                Kind::Volume => "volume",
+                Kind::Network => "network",
+                Kind::Project | Kind::Service => unreachable!("handled above"),
             };
             let output = engine.read(&[noun, "inspect", "--format", "{{json .}}", &item.id])?;
             let mut value: Value = serde_json::from_str(&output)?;
@@ -997,4 +1561,130 @@ fn detail_output(
         _ => String::new(),
     };
     Ok(engine::display_text(&output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(state: &str) -> Item {
+        let mut item = resources::tests_support::container("web", "shop", "web", state);
+        item.config_files = "/src/compose.yaml".into();
+        item
+    }
+
+    #[test]
+    fn container_actions_follow_its_state() {
+        use ItemAction::*;
+        assert_eq!(
+            builtin_actions(&container("running")),
+            [Shell, Restart, Pause, Stop, Kill]
+        );
+        assert_eq!(builtin_actions(&container("paused")), [Unpause, Stop, Kill]);
+        assert_eq!(builtin_actions(&container("exited")), [Start, Remove]);
+        assert_eq!(
+            action_args(&container("running"), Kill),
+            Some(vec!["container".into(), "kill".into(), "id-web".into()])
+        );
+        assert_eq!(action_args(&container("running"), Down), None);
+    }
+
+    #[test]
+    fn service_actions_target_the_service_in_its_project() {
+        let mut service = container("running");
+        service.kind = Kind::Service;
+        service.project = "shop".into();
+        let args = action_args(&service, ItemAction::Rebuild).expect("applies");
+        assert_eq!(
+            args,
+            [
+                "compose",
+                "--project-name",
+                "shop",
+                "--file",
+                "/src/compose.yaml",
+                "up",
+                "--detach",
+                "--build",
+                "web"
+            ]
+        );
+        assert_eq!(action_args(&service, ItemAction::Down), None);
+    }
+
+    #[test]
+    fn menu_keys_are_unique_per_menu() {
+        let items = [
+            container("running"),
+            container("paused"),
+            container("exited"),
+            Item {
+                kind: Kind::Project,
+                ..container("running")
+            },
+            Item {
+                kind: Kind::Service,
+                ..container("exited")
+            },
+        ];
+        for item in &items {
+            let keys: Vec<_> = builtin_actions(item)
+                .into_iter()
+                .filter_map(ItemAction::key)
+                .collect();
+            let mut unique = keys.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(keys.len(), unique.len(), "{:?}", item.kind);
+        }
+    }
+
+    #[test]
+    fn top_output_is_compacted_without_splitting_the_command() {
+        let output = "UID                 PID                 CMD\nroot                1                   nginx: master process\nnginx               22                  nginx: worker";
+        assert_eq!(
+            compact_table(output),
+            "UID    PID  CMD\nroot   1    nginx: master process\nnginx  22   nginx: worker"
+        );
+    }
+
+    #[test]
+    fn custom_keys_never_shadow_built_ins_or_close() {
+        let command = |key| custom::Custom {
+            name: "x".into(),
+            on: "containers".into(),
+            command: "true".into(),
+            attach: false,
+            confirm: false,
+            key: Some(key),
+        };
+        let custom = [command('r'), command('q'), command('z'), command('z')];
+        let items = [
+            ItemAction::Restart,
+            ItemAction::Custom(0),
+            ItemAction::Custom(1),
+            ItemAction::Custom(2),
+            ItemAction::Custom(3),
+        ];
+        assert_eq!(
+            menu_keys(&custom, &items),
+            [Some('r'), None, None, Some('z'), None]
+        );
+    }
+
+    #[test]
+    fn confirm_shortens_container_ids() {
+        let id = "a".repeat(64);
+        let operation = Operation::new("Stop", vec!["container".into(), "stop".into(), id]);
+        assert_eq!(
+            operation.describe(),
+            "Stop\n\ndocker container stop aaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn confirm_shows_every_command_in_a_batch() {
+        let operation = Operation::batch("x", vec![vec!["a".into()], vec!["b".into()]]);
+        assert_eq!(operation.describe(), "x\n\ndocker a\ndocker b");
+    }
 }

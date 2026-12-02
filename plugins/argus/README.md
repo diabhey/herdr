@@ -90,7 +90,51 @@ Pause works with agents that support Ctrl+Z in a job-control shell. Resume runs 
 
 ## The Docker screen
 
-Containers, Compose projects, images, volumes and networks in stacked panels, with logs, stats, environment and config for the selection, and a live network map. Press `?` there for its keys. `Esc` steps back until nothing is open, then returns to the board. `1` goes straight back.
+Containers, Compose projects, images, volumes and networks sit in stacked panels on the left. The right side shows the selection: overview, logs, stats, processes, environment, config, or a live map of which containers talk to which. Press `?` there for every key. `Esc` steps back until nothing is open, then returns to the board. `1` goes straight back.
+
+Each Compose project lists its services under it. Select a service to read its logs, graph it, or act on it: restart, rebuild (`up --build`), force recreate, pull, pause, stop, kill, remove, or open a shell. These run `docker compose <verb> <service>`, so Compose rules still apply: `up` starts the services it depends on, and restarting a service also restarts dependents that set `restart: true`. A service with replicas sums them.
+
+`Enter` opens the Actions menu for the selection. Every action has a key shown next to it, so `Enter` then `r` restarts. Anything that stops, replaces or deletes something asks first and shows the exact docker command.
+
+| Key | Does |
+| --- | --- |
+| `g` `s` `t` | Logs, stats graphs, processes (`docker top`) |
+| `i` `E` | Config, environment |
+| `e` | Shell into a running container or service |
+| `b` | Bulk actions on every listed row. Filter with `/` first to narrow them, e.g. `/shop` then `b` `x` stops every running shop container |
+| `X` | Prune stopped containers, images, volumes, networks or build cache, with how much each frees |
+
+The sidebar shows live CPU next to each running container, service and project. The stats view graphs CPU and memory for the last ten minutes or so, newest on the right, with network and disk rates below. Sampling runs while the Docker screen is showing, so the graphs fill in as you watch.
+
+In logs:
+
+| Key | Does |
+| --- | --- |
+| `f` | Follow or pause |
+| `-` `+` | Read less or further back: 200 lines, 1000 lines, 15m, 1h, 6h, 24h, all |
+| `F` | Find. Keeps only matching lines and highlights the match. `Esc` clears it |
+| `T` `w` | Timestamps, wrap |
+| `S` | Save what's shown to `logs/` in the plugin state directory |
+
+### Custom commands
+
+Put your own commands in `commands.toml` in the plugin config directory (`herdr plugin config-dir argus`). They show up in the Actions menu for the kind of row they target.
+
+```toml
+[[commands]]
+name = "psql"
+on = "services"              # containers, services, projects, images, volumes or networks
+command = "docker exec -it {container} psql -U postgres"
+attach = true                # hand it the terminal; without this it runs in the background
+key = "o"                    # optional key in the Actions menu
+
+[[commands]]
+name = "Disk usage"
+on = "containers"
+command = "docker exec {id} df -h /"
+```
+
+Placeholders are `{id}`, `{name}`, `{project}`, `{service}`, `{container}` (the first container behind a service or project), `{image}` and `{context}`. Argus shell-quotes each value. Commands run with `sh -c` against the same Docker context as argus. A background command's last few lines of output show in the status line. Set `confirm = true` to ask first. A key that clashes with a built-in action in the same menu, or `q`, is ignored. The file is read each time the Actions menu opens, so edits apply straight away.
 
 ## History
 
@@ -115,9 +159,9 @@ Inside a plugin pane `--journal` defaults to `$HERDR_PLUGIN_STATE_DIR/journal.js
 | `src/main.rs` | Arguments, terminal setup, the tab bar, pollers and screen switching |
 | `src/board/` | The board. `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr, `containers.rs` polls docker and maps container state to board status |
 | `src/workspace.rs` | The Docker screen and its forms |
-| `src/docker/` | Inventory, actions, network map. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
+| `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
-Argus polls herdr once a second and docker every two seconds, each on its own thread, so a slow docker daemon never holds up agent status. While docker is down it retries every ten seconds and the board says so.
+Argus polls herdr once a second and docker every two seconds, each on its own thread, so a slow docker daemon never holds up agent status. While the Docker screen is open it also runs `docker stats` every two seconds for the graphs. While docker is down it retries every ten seconds and the board says so.
 
 Pane ids repeat across herdr sessions, so the board keys every pane by its server socket as well as its id. When `summary` finds more than one session in the journal it prefixes each row with the session name, such as `work:herdr/1`. Moving a pane to another workspace gives it a new id, and the board hands the old id's history to the new one so the move doesn't double-count work.
 

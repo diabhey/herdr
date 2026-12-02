@@ -6,6 +6,8 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} GiB", b / GB)
     } else if b >= MB {
         format!("{:.1} MiB", b / MB)
+    } else if b >= 1024.0 {
+        format!("{:.1} KiB", b / 1024.0)
     } else {
         format!("{} B", bytes)
     }

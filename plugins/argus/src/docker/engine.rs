@@ -72,6 +72,25 @@ impl Engine {
         command
     }
 
+    /// `sh -c script` pointed at the same engine, for custom commands.
+    pub fn shell_command(&self, script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        if let Some(context) = &self.context {
+            command.env("DOCKER_CONTEXT", context);
+        }
+        command
+    }
+
+    pub fn shell(&self, script: &str) -> Result<String> {
+        self.capture(
+            self.shell_command(script),
+            Duration::from_secs(900),
+            true,
+            false,
+        )
+    }
+
     pub fn read(&self, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<String> {
         self.capture(self.command(args), READ_TIMEOUT, false, false)
     }

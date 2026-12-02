@@ -54,16 +54,34 @@ pub struct Lane {
     pub state: Option<String>,
     /// Current status while the pane or container still exists.
     pub live: Option<Status>,
+    /// Containers: when docker says the current state began. A restart
+    /// between two polls never shows as a status change, so this beats the
+    /// timeline for "up 2m".
+    pub since: Option<i64>,
     pub segments: Vec<Segment>,
 }
 
 impl Lane {
     /// How long the current status has held (0 for lanes that are gone).
     pub fn current_for(&self, now: i64) -> i64 {
-        match (self.live, self.segments.last()) {
-            (Some(status), Some(last)) if last.status == status => now - last.start,
-            _ => 0,
+        let Some(status) = self.live else {
+            return 0;
+        };
+        let segment = self
+            .segments
+            .last()
+            .filter(|last| last.status == status)
+            .map(|last| last.start);
+        // The later start wins: docker's catches a restart the board missed,
+        // the board's catches a status change docker doesn't time, such as a
+        // running container turning unhealthy.
+        match (self.since, segment) {
+            (Some(since), Some(start)) => now - since.max(start),
+            (Some(since), None) => now - since,
+            (None, Some(start)) => now - start,
+            (None, None) => 0,
         }
+        .max(0)
     }
 
     fn last_activity(&self) -> i64 {
@@ -113,6 +131,7 @@ pub fn build_lanes(
             title: agent.title.clone(),
             state: None,
             live: Some(agent.status),
+            since: None,
             segments: model::segments(past, Some(live), now, horizon),
         });
     }
@@ -147,6 +166,7 @@ pub fn build_lanes(
             title: None,
             state: None,
             live: None,
+            since: None,
             segments,
         });
     }
@@ -208,6 +228,7 @@ pub fn build_container_lanes(
             title: Some(container.image.clone()),
             state: Some(label),
             live: Some(status),
+            since: container.since().filter(|at| *at <= now),
             segments: model::segments(past, Some(live), now, now),
         });
     }
@@ -232,6 +253,7 @@ pub fn build_container_lanes(
             title: None,
             state: Some("removed".into()),
             live: None,
+            since: None,
             segments,
         });
     }
@@ -1600,6 +1622,30 @@ mod tests {
             ]
         );
         assert_eq!(board.rows(), [Some(0), None, Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn a_restart_between_polls_resets_the_uptime() {
+        let mut board = board();
+        board.ingest_containers(Ok(vec![container("db", "running", 100, None, 0)]), 1000);
+        let lane = board.selected_lane().expect("db lane").clone();
+        assert_eq!(lane.current_for(1000), 900);
+        // Restarted at 1500; the board never saw it stop.
+        board.ingest_containers(Ok(vec![container("db", "running", 1500, None, 0)]), 1600);
+        let lane = board.selected_lane().expect("db lane").clone();
+        assert_eq!(lane.current_for(1600), 100);
+    }
+
+    #[test]
+    fn turning_unhealthy_is_timed_from_when_the_board_saw_it() {
+        let mut board = board();
+        board.ingest_containers(Ok(vec![container("db", "running", 100, None, 0)]), 1000);
+        let mut sick = container("db", "running", 100, None, 0);
+        sick.summary = "Up 20 minutes (unhealthy)".into();
+        board.ingest_containers(Ok(vec![sick]), 2000);
+        let lane = board.selected_lane().expect("db lane").clone();
+        assert_eq!(lane.state.as_deref(), Some("unhealthy"));
+        assert_eq!(lane.current_for(2030), 30);
     }
 
     #[test]
