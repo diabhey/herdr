@@ -22,7 +22,7 @@ until mkdir "$lock" 2>/dev/null; do
     fi
     waited=$((waited + 1))
     if [ "$waited" -ge 600 ]; then
-        echo "pulse: journal lock $lock still held after 60s" >&2
+        echo "argus: journal lock $lock still held after 60s" >&2
         exit 1
     fi
     sleep 0.1

@@ -1,14 +1,45 @@
 id = "argus"
 name = "Argus"
-version = "0.3.0"
+version = "0.4.0"
 min_herdr_version = "0.9.5"
-description = "Docker workspace: containers, Compose, images, volumes, networks and a live network map"
+description = "Everything running: agents and containers on one board, plus a full Docker workspace"
 platforms = ["linux", "macos"]
 
 [[build]]
 command = ["cargo", "build", "--release", "--locked"]
 
+# ── Agent recorder ───────────────────────────────────────────────────────
+# Every agent status change, pane move and pane close becomes one line in the
+# journal under HERDR_PLUGIN_STATE_DIR, so agent history exists even while
+# argus is shut.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["sh", "record.sh"]
+
+# A move to another workspace gives the pane a new id; the board hands the
+# old id's history to the new one so moved work is counted once.
+[[events]]
+on = "pane.moved"
+command = ["sh", "record.sh"]
+
+[[events]]
+on = "pane.closed"
+command = ["sh", "record.sh"]
+
 # ── Panes ────────────────────────────────────────────────────────────────
+# One app, two ways in. Both have the board and the Docker screen; press 1
+# or 2 to switch.
+
+# Quick look: a popup on the board that closes once you jump to an agent.
+[[panes]]
+id = "board"
+title = "argus"
+placement = "popup"
+width = "90%"
+height = "80%"
+command = ["sh", "run.sh", "board"]
+
+# Workbench: its own tab, opened on the Docker screen.
 [[panes]]
 id = "docker"
 title = "argus"
@@ -17,7 +48,13 @@ command = ["sh", "run.sh", "docker"]
 
 # ── Actions (bindable to keys; each opens the matching pane) ─────────────
 [[actions]]
+id = "board"
+title = "Open the argus board"
+contexts = ["workspace"]
+command = ["sh", "open-pane.sh", "board"]
+
+[[actions]]
 id = "docker"
-title = "Open Docker"
+title = "Open Docker in argus"
 contexts = ["workspace"]
 command = ["sh", "open-pane.sh", "docker"]
