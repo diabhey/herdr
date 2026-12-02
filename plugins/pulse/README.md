@@ -35,7 +35,7 @@ Bind the board to a key in `~/.config/herdr/config.toml`:
 
 ```toml
 [[keys.command]]
-key = "prefix+p"
+key = "prefix+a"
 type = "plugin_action"
 command = "pulse.board"
 description = "agent pulse"
