@@ -1,6 +1,8 @@
 use super::diagram::{self, Card, Direction, Wire};
 use super::engine::display_text;
+use super::logs::highlight;
 use super::netmap::{Endpoint, Link, Node, EXTERNAL, HOST};
+use super::resources::{Item, Kind};
 use super::{App, Detail, MapScope, Modal, Resource};
 use crate::navigation::{row, Hits, Target};
 use crate::{host::format_bytes, theme};
@@ -28,10 +30,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     draw_sidebar(frame, app, sidebar, hits);
     let mut views = vec![('m', "Live map", "Map"), ('b', "Overview", "Info")];
     if matches!(app.resource, Resource::Containers | Resource::Compose) {
-        views.push(('g', "Logs", "Logs"));
+        views.extend([
+            ('g', "Logs", "Logs"),
+            ('s', "Stats", "Stats"),
+            ('t', "Top", "Top"),
+        ]);
     }
     if app.resource == Resource::Containers {
-        views.extend([('s', "Stats", "Stats"), ('E', "Env", "Env")]);
+        views.push(('E', "Env", "Env"));
     }
     views.push(('i', "Config", "Cfg"));
     let compact = right.width < 52;
@@ -42,6 +48,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             Detail::Overview => 'b',
             Detail::Logs => 'g',
             Detail::Stats => 's',
+            Detail::Top => 't',
             Detail::Env => 'E',
             Detail::Inspect => 'i',
         }
@@ -118,6 +125,30 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             );
         }
     } else {
+        if app.detail == Detail::Logs && app.selected().is_some() {
+            let follow = if app.logs.follow {
+                " Pause "
+            } else {
+                " Follow "
+            };
+            for (label, key) in [
+                (follow, 'f'),
+                (" - ", '-'),
+                (" + ", '+'),
+                (" Find ", 'F'),
+                (" Time ", 'T'),
+                (" Wrap ", 'w'),
+                (" Save ", 'S'),
+            ] {
+                hits.button(
+                    frame,
+                    &mut actions,
+                    label,
+                    muted().bg(theme::WORK_PANEL),
+                    Target::Key(KeyCode::Char(key)),
+                );
+            }
+        }
         draw_detail(frame, app, detail);
     }
     let mut footer = footer;
@@ -143,13 +174,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         muted(),
         Target::Key(KeyCode::Char('/')),
     );
-    hits.button(
-        frame,
-        &mut footer,
-        " ? Help ",
-        muted(),
-        Target::Key(KeyCode::Char('?')),
-    );
+    for (label, key) in [(" b Bulk ", 'b'), (" X Prune ", 'X'), (" ? Help ", '?')] {
+        hits.button(
+            frame,
+            &mut footer,
+            label,
+            muted(),
+            Target::Key(KeyCode::Char(key)),
+        );
+    }
     if !matches!(app.modal, Modal::None) {
         hits.clear();
     }
@@ -158,10 +191,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         Modal::None => {}
         Modal::Actions {
             items,
+            keys,
             selected,
             target,
         } => {
-            let panel = popup(area, 44, items.len() as u16 + 4);
+            let panel = popup(area, 48, items.len() as u16 + 4);
             frame.render_widget(Clear, panel);
             let title = format!("Actions / {}", display_text(&target.name));
             let block = panel_block(&title, theme::ACCENT);
@@ -178,7 +212,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                         } else {
                             Style::new().fg(theme::FG)
                         };
-                        ListItem::new(format!(" {} ", item.label())).style(style)
+                        let key = keys[i].map(String::from).unwrap_or_default();
+                        ListItem::new(format!(" {key:<2} {} ", app.action_label(*item)))
+                            .style(style)
                     })
                     .collect::<Vec<_>>(),
             );
@@ -196,17 +232,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             );
         }
         Modal::Confirm(operation) => {
-            let panel = popup(area, 62, 7);
+            let text = display_text(&operation.describe());
+            let width = 72.min(area.width);
+            let message = Paragraph::new(text).wrap(Wrap { trim: false });
+            let height = message.line_count(width.saturating_sub(4)) as u16 + 3;
+            let panel = popup(area, width, height.clamp(7, 16));
             frame.render_widget(Clear, panel);
             let block = panel_block("Confirm Docker action", theme::WARN);
             let inner = block.inner(panel);
             frame.render_widget(block, panel);
-            let [message, mut buttons] =
+            let [message_area, mut buttons] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
-            frame.render_widget(
-                Paragraph::new(display_text(&operation.label)).wrap(Wrap { trim: true }),
-                message,
-            );
+            frame.render_widget(message, message_area);
             hits.button(
                 frame,
                 &mut buttons,
@@ -222,8 +259,56 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 Target::Key(KeyCode::Esc),
             );
         }
+        Modal::Menu {
+            title,
+            choices,
+            selected,
+        } => {
+            let panel = popup(area, 76, choices.len() as u16 + 4);
+            frame.render_widget(Clear, panel);
+            let block = panel_block(title, theme::ACCENT);
+            let [list_area, hint] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)])
+                .areas(block.inner(panel));
+            frame.render_widget(block, panel);
+            for (index, choice) in choices.iter().enumerate() {
+                let style = if *selected == index {
+                    accent().reversed()
+                } else {
+                    Style::new().fg(theme::FG)
+                };
+                let usage = match (&app.disk_usage, choice.usage) {
+                    (_, None) => String::new(),
+                    (None, Some(_)) => "…".into(),
+                    (Some(Ok(usage)), Some(kind)) => usage
+                        .get(kind)
+                        .map(|size| format!("frees up to {size}"))
+                        .unwrap_or_default(),
+                    (Some(Err(_)), Some(_)) => String::new(),
+                };
+                let target = row(list_area, index);
+                frame.render_widget(
+                    Paragraph::new(format!(" {:<2} {}", choice.key, choice.label)).style(style),
+                    target,
+                );
+                frame.render_widget(
+                    Paragraph::new(format!("{usage} "))
+                        .style(if *selected == index { style } else { muted() })
+                        .right_aligned(),
+                    target,
+                );
+                hits.add(target, Target::Action(index));
+            }
+            let mut hint = hint;
+            hits.button(
+                frame,
+                &mut hint,
+                " Esc Close ",
+                muted(),
+                Target::Key(KeyCode::Esc),
+            );
+        }
         Modal::Help => {
-            let panel = popup(area, 70, 20);
+            let panel = popup(area, 74, 30);
             frame.render_widget(Clear, panel);
             hits.add(panel, Target::Key(KeyCode::Esc));
             frame.render_widget(
@@ -232,8 +317,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                     Line::raw("↑ / ↓        Browse sections or rows · Enter opens"),
                     Line::raw("/            Filter by name, image, or project"),
                     Line::raw("Enter        Available actions for the selection"),
-                    Line::raw("g / s / i    Logs, container stats, or inspect"),
-                    Line::raw("e            Open a shell in a running container"),
+                    Line::raw("g / s / t    Logs, stats graphs, or processes (top)"),
+                    Line::raw("i / E        Config or environment"),
+                    Line::raw("e            Open a shell in a running container or service"),
                     Line::raw("p / n        Pull an image or create a volume / network"),
                     Line::raw("m / M        Open the full map or scope to the selection"),
                     Line::raw("v            Toggle between the diagram and endpoints"),
@@ -241,7 +327,20 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                     Line::raw("q            Close argus"),
                     Line::raw("PgUp/PgDn    Scroll details · End follows the log tail"),
                     Line::raw("r            Refresh"),
+                    Line::raw("b            Bulk actions on every listed row (filter first)"),
+                    Line::raw("X            Prune unused containers, images, volumes, cache"),
                     Line::raw(""),
+                    Line::styled("In logs", accent()),
+                    Line::raw("f            Follow or pause"),
+                    Line::raw("- / +        Read less or further back"),
+                    Line::raw("F            Find: keep only matching lines"),
+                    Line::raw("T / w        Timestamps, wrap"),
+                    Line::raw("S            Save to the plugin state directory"),
+                    Line::raw(""),
+                    Line::styled(
+                        "Custom commands: commands.toml in the plugin config directory.",
+                        muted(),
+                    ),
                     Line::styled(
                         "The map may start a temporary BusyBox helper on this engine.",
                         muted(),
@@ -280,7 +379,12 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             continue;
         }
         let inv = &app.inventories[index];
-        let count = inv.items.len();
+        // Compose counts projects; its service rows are part of each project.
+        let count = inv
+            .items
+            .iter()
+            .filter(|item| item.kind != Kind::Service)
+            .count();
         let title = if active && (app.filtering || !app.filter.is_empty()) {
             format!(" {} /{} ", resource.label(), app.filter)
         } else {
@@ -348,28 +452,43 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 let current = selected == Some(n + offset) && !app.category_focus;
                 let style = if current {
                     Style::new().reversed().bold()
+                } else if item.kind == Kind::Project {
+                    Style::new().fg(theme::WORK_FG).bold()
                 } else {
                     Style::new().fg(theme::WORK_FG)
                 };
-                let (mark, color) = if resource == Resource::Containers {
-                    if item.state == "running" {
-                        ("● ", theme::ACCENT)
-                    } else if current {
-                        ("○ ", theme::WORK_FG)
-                    } else {
-                        ("○ ", theme::WORK_MUTED)
-                    }
-                } else if current {
-                    ("▸ ", theme::ACCENT)
-                } else {
-                    ("  ", theme::WORK_MUTED)
+                let (mark, color) = match item.kind {
+                    Kind::Container => state_mark(item, current, "● ", "○ "),
+                    Kind::Service => state_mark(item, current, "  ● ", "  ○ "),
+                    _ if current => ("▸ ", theme::ACCENT),
+                    _ => ("  ", theme::WORK_MUTED),
                 };
+                let target = row(inner, n);
+                let cpu = (inner.width >= 22)
+                    .then(|| {
+                        app.stats
+                            .latest(item.containers.iter().map(|(id, _)| id.as_str()))
+                    })
+                    .flatten()
+                    .filter(|_| item.kind != Kind::Image)
+                    .map(|sample| format!(" {:.0}% ", sample.cpu))
+                    .unwrap_or_default();
+                let room = usize::from(inner.width)
+                    .saturating_sub(Line::raw(mark).width() + cpu.chars().count());
+                let name: String = display_text(&item.name).chars().take(room).collect();
                 let line = Line::from(vec![
                     Span::styled(mark, Style::new().fg(color)),
-                    Span::raw(display_text(&item.name)),
+                    Span::raw(name),
                 ]);
-                let target = row(inner, n);
                 frame.render_widget(Paragraph::new(line).style(style), target);
+                if !cpu.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(cpu)
+                            .style(if current { style } else { muted() })
+                            .right_aligned(),
+                        target,
+                    );
+                }
                 hits.add(
                     target,
                     Target::Item(resource, item.id.clone(), item.name.clone()),
@@ -429,6 +548,11 @@ fn draw_detail(frame: &mut Frame, app: &mut App, detail: Rect) {
         return;
     }
     if let Some(item) = selected {
+        if app.detail == Detail::Stats {
+            let item = item.clone();
+            draw_stats(frame, app, content, &item);
+            return;
+        }
         let lines = if app.detail == Detail::Overview {
             item.fields
                 .iter()
@@ -452,6 +576,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, detail: Rect) {
                 .collect::<Vec<_>>()
         } else {
             match &app.detail_output {
+                Some(Ok(output)) if app.detail == Detail::Logs => log_lines(app, output),
                 Some(Ok(output)) if output.is_empty() => {
                     vec![Line::styled("No output yet", muted())]
                 }
@@ -463,7 +588,11 @@ fn draw_detail(frame: &mut Frame, app: &mut App, detail: Rect) {
                 None => vec![Line::styled("Loading…", muted())],
             }
         };
-        let wrap = !matches!(app.detail, Detail::Inspect);
+        let wrap = match app.detail {
+            Detail::Inspect | Detail::Top => false,
+            Detail::Logs => app.logs.wrap,
+            _ => true,
+        };
         app.max_scroll = scroll_lines(frame, content, lines, app.scroll, wrap);
     } else if app.inventory().ready && app.filter.is_empty() {
         let hint = match app.resource {
@@ -480,6 +609,233 @@ fn draw_detail(frame: &mut Frame, app: &mut App, detail: Rect) {
             content,
         );
     }
+}
+
+fn state_mark(
+    item: &Item,
+    current: bool,
+    up: &'static str,
+    down: &'static str,
+) -> (&'static str, Color) {
+    match item.state.as_str() {
+        "running" => (up, theme::ACCENT),
+        "paused" | "restarting" => (up, theme::WARN),
+        "dead" => (down, theme::DANGER),
+        _ if current => (down, theme::WORK_FG),
+        _ => (down, theme::WORK_MUTED),
+    }
+}
+
+/// Log output under a one-line header of the current options, keeping only
+/// lines that match the search and highlighting the match.
+fn log_lines<'a>(app: &App, output: &'a str) -> Vec<Line<'a>> {
+    let view = &app.logs;
+    let mut header = vec![Span::styled(view.describe(), muted())];
+    if view.searching || !view.search.is_empty() {
+        header.push(Span::styled("  ·  find ", muted()));
+        header.push(Span::styled(
+            format!("{}{}", view.search, if view.searching { "▏" } else { "" }),
+            Style::new().fg(theme::WARN).bold(),
+        ));
+    }
+    let lines = view.filter(output);
+    if !view.search.is_empty() {
+        header.push(Span::styled(format!("  {} lines", lines.len()), muted()));
+    }
+    let mut result = vec![Line::from(header), Line::raw("")];
+    if lines.is_empty() {
+        result.push(Line::styled(
+            if view.search.is_empty() {
+                "No output yet"
+            } else {
+                "No matching lines"
+            },
+            muted(),
+        ));
+        return result;
+    }
+    let mark = Style::new().fg(theme::WARN).bold().reversed();
+    result.extend(lines.into_iter().map(|line| {
+        Line::from(
+            highlight(line, &view.search)
+                .into_iter()
+                .map(|(text, hit)| {
+                    if hit {
+                        Span::styled(text, mark)
+                    } else {
+                        Span::raw(text)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    }));
+    result
+}
+
+/// CPU and memory graphs from the background stats poller, newest on the right.
+fn draw_stats(frame: &mut Frame, app: &mut App, area: Rect, item: &Item) {
+    app.max_scroll = 0;
+    if area.is_empty() {
+        return;
+    }
+    let series = app
+        .stats
+        .series(item.containers.iter().map(|(id, _)| id.as_str()));
+    let Some((sampled_at, latest)) = series.last().copied() else {
+        let message = if item.containers.is_empty() {
+            "No containers"
+        } else if item.state != "running" {
+            "Not running, so there is nothing to sample."
+        } else {
+            "Waiting for the first sample…"
+        };
+        frame.render_widget(Paragraph::new(message).style(muted()), area);
+        return;
+    };
+    let width = usize::from(area.width);
+    let recent: Vec<_> = series.iter().rev().take(width).collect();
+    let peak_cpu = recent.iter().map(|(_, s)| s.cpu).fold(0.0, f64::max);
+    let peak_memory = recent.iter().map(|(_, s)| s.memory).max().unwrap_or(0);
+    let span = series
+        .first()
+        .map(|(first, _)| series[series.len() - 1].0.duration_since(*first))
+        .unwrap_or_default();
+    let rate = |pick: fn(&super::stats::Sample) -> u64| -> u64 {
+        let [.., (before, older), (after, newer)] = series.as_slice() else {
+            return 0;
+        };
+        let seconds = after.duration_since(*before).as_secs_f64();
+        if seconds <= 0.0 {
+            return 0;
+        }
+        (pick(newer).saturating_sub(pick(older)) as f64 / seconds) as u64
+    };
+    let graph = (area.height.saturating_sub(9) / 2).clamp(1, 8);
+    let [cpu_label, cpu_graph, _, memory_label, memory_graph, _, rest] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(graph),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(graph),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let label = |name: &str, now: String, peak: String| {
+        Line::from(vec![
+            Span::styled(format!("{name:<12}"), muted()),
+            Span::styled(now, Style::new().fg(theme::WORK_FG).bold()),
+            Span::styled(format!("   peak {peak}"), muted()),
+        ])
+    };
+    // The poller only reports running containers; once this one stops, the
+    // history stays but its newest numbers are no longer live.
+    let live = app
+        .stats
+        .latest(item.containers.iter().map(|(id, _)| id.as_str()))
+        .is_some();
+    // Say so first, before the numbers, so a narrow pane can't clip it.
+    let cpu_line = if live {
+        label(
+            "CPU",
+            format!("{:.1}%", latest.cpu),
+            format!("{peak_cpu:.1}%"),
+        )
+    } else {
+        Line::from(vec![
+            Span::styled(format!("{:<12}", "CPU"), muted()),
+            Span::styled(
+                format!(
+                    "not running · last sampled {}s ago",
+                    sampled_at.elapsed().as_secs()
+                ),
+                Style::new().fg(theme::WARN).bold(),
+            ),
+            Span::styled(format!("   last {:.1}%", latest.cpu), muted()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(cpu_line), cpu_label);
+    let sparkline = |data: Vec<u64>, max: u64, color: Color| {
+        Sparkline::default()
+            .data(data)
+            .max(max.max(1))
+            .direction(RenderDirection::RightToLeft)
+            .style(Style::new().fg(color))
+    };
+    frame.render_widget(
+        sparkline(
+            recent.iter().map(|(_, s)| (s.cpu * 10.0) as u64).collect(),
+            (peak_cpu * 10.0).max(10.0) as u64,
+            theme::ACCENT,
+        ),
+        cpu_graph,
+    );
+    let limit = if latest.memory_limit > 0 && item.containers.len() == 1 {
+        format!(" / {}", format_bytes(latest.memory_limit))
+    } else {
+        String::new()
+    };
+    let memory_now = if live {
+        format!("{}{limit}", format_bytes(latest.memory))
+    } else {
+        format!("last {}", format_bytes(latest.memory))
+    };
+    frame.render_widget(
+        Paragraph::new(label("Memory", memory_now, format_bytes(peak_memory))),
+        memory_label,
+    );
+    frame.render_widget(
+        sparkline(
+            recent.iter().map(|(_, s)| s.memory).collect(),
+            peak_memory.max(1024 * 1024),
+            theme::INFO,
+        ),
+        memory_graph,
+    );
+    let row = |name: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("{name:<12}"), muted()),
+            Span::raw(value),
+        ])
+    };
+    let mut lines = vec![
+        row(
+            "Network",
+            format!(
+                "↓ {}/s  ↑ {}/s   total ↓ {}  ↑ {}",
+                format_bytes(rate(|s| s.net_rx)),
+                format_bytes(rate(|s| s.net_tx)),
+                format_bytes(latest.net_rx),
+                format_bytes(latest.net_tx)
+            ),
+        ),
+        row(
+            "Disk",
+            format!(
+                "read {}/s  write {}/s   total read {}  write {}",
+                format_bytes(rate(|s| s.block_read)),
+                format_bytes(rate(|s| s.block_write)),
+                format_bytes(latest.block_read),
+                format_bytes(latest.block_write)
+            ),
+        ),
+        row("Processes", latest.pids.to_string()),
+    ];
+    if item.containers.len() > 1 {
+        lines.push(row(
+            "Containers",
+            format!("{} summed", item.containers.len()),
+        ));
+    }
+    lines.push(Line::styled(
+        format!(
+            "{} samples over {}s, one every ~2s. CPU is percent of one core.",
+            series.len(),
+            span.as_secs()
+        ),
+        muted(),
+    ));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), rest);
 }
 
 fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -505,7 +861,7 @@ fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
     let scope = app.map_scope.as_ref().expect("map is visible");
     let include_node = |node: &Node| match scope {
         MapScope::All => true,
-        MapScope::Container(id, _) => &node.id == id,
+        MapScope::Containers(ids, _) => ids.contains(&node.id),
         MapScope::Network(name) => node.networks.contains(name),
         MapScope::Project(name) => &node.project == name,
     };
@@ -522,7 +878,7 @@ fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
             let from = scope_ids.contains(link.key.from.as_str());
             let to = scope_ids.contains(link.key.to.as_str());
             match scope {
-                MapScope::All | MapScope::Container(..) | MapScope::Project(_) => from || to,
+                MapScope::All | MapScope::Containers(..) | MapScope::Project(_) => from || to,
                 MapScope::Network(_) => {
                     (from && (to || pseudo(&link.key.to))) || (to && pseudo(&link.key.from))
                 }
@@ -751,7 +1107,7 @@ fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut cards: Vec<_> = nodes
         .iter()
         .map(|node| {
-            let focused = matches!(scope, MapScope::Container(id, _) if id == &node.id);
+            let focused = matches!(scope, MapScope::Containers(ids, _) if ids.contains(&node.id));
             let color = if focused {
                 theme::ACCENT
             } else if !node.running() {
