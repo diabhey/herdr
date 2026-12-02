@@ -1,8 +1,8 @@
 [package]
 name = "argus"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Docker workspace, packaged as a herdr plugin"
+description = "Agents and containers on one board, plus a Docker workspace, packaged as a herdr plugin"
 publish = false
 
 # Standalone crate: keep it out of herdr's root workspace.

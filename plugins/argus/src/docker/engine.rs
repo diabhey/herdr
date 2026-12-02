@@ -11,7 +11,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
-pub(super) struct Engine {
+pub(crate) struct Engine {
     context: Option<String>,
     label: String,
     stop: Arc<AtomicBool>,
@@ -202,7 +202,7 @@ fn read_output(mut reader: impl Read) -> Result<String> {
     Ok(String::from_utf8_lossy(&buffer).into_owned())
 }
 
-pub(super) fn json_lines<T: DeserializeOwned>(output: &str) -> Result<Vec<T>> {
+pub(crate) fn json_lines<T: DeserializeOwned>(output: &str) -> Result<Vec<T>> {
     output
         .lines()
         .filter(|line| !line.trim().is_empty())

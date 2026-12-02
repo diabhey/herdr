@@ -6,7 +6,7 @@ mod view;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
-use engine::Engine;
+pub(crate) use engine::{json_lines, Engine};
 use netmap::{Collector, Snapshot};
 use ratatui::widgets::ListState;
 use resources::Item;
@@ -158,6 +158,8 @@ pub struct App {
     busy: Option<String>,
     operation_worker: Option<JoinHandle<()>>,
     notice: String,
+    /// Container to select once the container list arrives (from the board).
+    pending_focus: Option<String>,
 }
 
 impl App {
@@ -196,6 +198,7 @@ impl App {
             busy: None,
             operation_worker: None,
             notice: String::new(),
+            pending_focus: None,
         }
     }
 
@@ -224,6 +227,39 @@ impl App {
             (Resource::Networks, KeyCode::Char('n')) => Some(FormKind::Network),
             _ => None,
         }
+    }
+
+    /// Open the container's live logs, selecting it as soon as the list has it.
+    pub fn show_container(&mut self, id: &str) {
+        self.modal = Modal::None;
+        self.filter.clear();
+        self.open_category(Resource::Containers);
+        self.pending_focus = Some(id.to_owned());
+        self.apply_focus();
+    }
+
+    fn apply_focus(&mut self) {
+        let Some(id) = self.pending_focus.as_deref() else {
+            return;
+        };
+        if self.resource != Resource::Containers {
+            self.pending_focus = None;
+            return;
+        }
+        let Some(index) = self.visible_items().position(|item| item.id == id) else {
+            return;
+        };
+        self.pending_focus = None;
+        self.category_focus = false;
+        self.map_scope = None;
+        self.list.select(Some(index));
+        self.detail = Detail::Logs;
+        self.reset_detail();
+    }
+
+    /// Nothing left for Esc to close: no modal, filter, map or open list.
+    pub fn at_top(&self) -> bool {
+        !self.is_editing() && self.map_scope.is_none() && self.category_focus
     }
 
     pub fn is_editing(&self) -> bool {
@@ -277,6 +313,7 @@ impl App {
                             if self.identity() != old {
                                 self.reset_detail();
                             }
+                            self.apply_focus();
                         }
                         Err(error) => {
                             inventory.error = Some(error.to_string());

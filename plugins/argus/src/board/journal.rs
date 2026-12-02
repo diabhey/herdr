@@ -1,6 +1,6 @@
 //! Reads the JSONL journal that `record.sh` appends from herdr event hooks.
 
-use crate::model::{Change, Status, Transition};
+use super::model::{Change, Status, Transition};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
