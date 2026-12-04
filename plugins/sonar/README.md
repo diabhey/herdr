@@ -18,7 +18,7 @@ A herdr plugin that port-scans the Wi-Fi you're on. Devices go down the side. Ev
  3 open ports found in the top 1,000. 997 others gave no reply, so a firewall is dropping them.
  Port 23  open  telnet  BusyBox telnetd
  Telnet remote login. Sends everything unencrypted.
- [s] Scan network  [r] Rescan this device  [d] Depth: Top 1,000  [q] Close
+ [s] Scan network  [r] Rescan this device  [d] Depth: Top 1,000  [p] Ping port 23  [q] Close
 ```
 
 `nmap` prints one block per host, which is fine for one host and tedious for ten. The grid puts them side by side, so the NAS that still answers on telnet stands out from the phones that answer on nothing.
@@ -70,6 +70,7 @@ herdr plugin pane open --plugin sonar --entrypoint scan --placement tab
 | `r` | Rescan the selected device |
 | `d` | Change depth: Common 100, Top 1,000, All 65,535 |
 | `x` | Stop the scan |
+| `p` | Ping the selected port with one connection attempt from this Mac |
 | `o` / `Enter` | Open the selected port in a browser, when it serves a web page |
 | `q` / `Esc` | Close |
 
@@ -87,6 +88,8 @@ Rows, cells, port numbers and the action row all take clicks.
 The mark left of a device's name shows its scan: a green spinner while nmap looks for open ports, a blue one while it identifies what runs on them, `…` queued, `!` failed, `■` stopped before it finished.
 
 The panel under the grid describes the selected device and the port under the cursor. The second line says what happened to the ports that aren't open. "Gave no reply" means a firewall dropped the probes, which is what phones do. "Closed" means the device answered and refused, which is what a Mac with its firewall off does.
+
+Press `p` to ping the port under the cursor. Sonar makes one TCP connection from this Mac and puts the result next to the port: answered and how long it took, refused, or no reply within 2 seconds. It works on closed cells too, so you can recheck a port without scanning the device again.
 
 A rescan keeps each device's old results on screen until its new ones arrive. If an address now belongs to a different MAC, sonar treats it as a new device and clears the row.
 
@@ -127,6 +130,7 @@ Progress goes to stderr and the results to stdout. Inside a plugin pane the last
 | `src/nmap.rs` | Starts nmap, kills it on stop, parses its grepable output |
 | `src/network.rs` | Parses `route`, `ifconfig` and `arp`, looks up makers |
 | `src/ports.rs` | Plain-language notes for common ports |
+| `src/reach.rs` | The port ping: one TCP connection attempt and what it found |
 | `src/model.rs` | Devices, ports, the saved scan |
 
 This crate declares its own empty `[workspace]`, so herdr's root `cargo` commands skip it.
