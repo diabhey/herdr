@@ -4,6 +4,7 @@
 use crate::model::{Depth, Device, Port, Saved, Status};
 use crate::network::Network;
 use crate::nmap::Canceller;
+use crate::reach::Reach;
 use crate::scan::{self, Update};
 use crate::{ports, theme};
 use ratatui::crossterm::event::{
@@ -13,6 +14,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Wrap};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -29,6 +31,7 @@ enum Action {
     RescanDevice,
     CycleDepth,
     Stop,
+    Ping,
     OpenUrl,
     Close,
 }
@@ -81,6 +84,15 @@ struct Notice {
     error: bool,
 }
 
+/// The last port ping. The detail panel shows it while the cursor is on
+/// that device and port.
+struct Ping {
+    address: Ipv4Addr,
+    port: u16,
+    /// `None` until the reply comes back.
+    reach: Option<Reach>,
+}
+
 pub struct App {
     network: Option<Network>,
     devices: Vec<Device>,
@@ -94,6 +106,7 @@ pub struct App {
     running: Option<Running>,
     finished_at: Option<i64>,
     notice: Option<Notice>,
+    ping: Option<Ping>,
     hits: Hits,
     state_path: Option<PathBuf>,
     updates: Sender<Update>,
@@ -115,6 +128,7 @@ impl App {
             running: None,
             finished_at: saved.finished_at,
             notice: None,
+            ping: None,
             hits: Hits::default(),
             state_path,
             updates,
@@ -281,6 +295,15 @@ impl App {
                 };
                 self.save();
             }
+            Update::Pinged(address, port, reach) => {
+                // A reply to an older ping than the one on screen is dropped.
+                if let Some(ping) = &mut self.ping
+                    && ping.address == address
+                    && ping.port == port
+                {
+                    ping.reach = Some(reach);
+                }
+            }
         }
     }
 
@@ -299,7 +322,7 @@ impl App {
         }
     }
 
-    fn device_mut(&mut self, address: std::net::Ipv4Addr) -> Option<&mut Device> {
+    fn device_mut(&mut self, address: Ipv4Addr) -> Option<&mut Device> {
         self.devices
             .iter_mut()
             .find(|device| device.address == address)
@@ -327,6 +350,34 @@ impl App {
         Some((device, port))
     }
 
+    /// The device and port number under the cursor, open or not.
+    fn cursor(&self) -> Option<(Ipv4Addr, u16)> {
+        let device = self.devices.get(self.row)?;
+        Some((device.address, *self.columns.get(self.column)?))
+    }
+
+    /// The ping result to show beside this device's port, if it was pinged.
+    fn ping_span(&self, device: &Device, number: u16) -> Option<Span<'static>> {
+        let ping = self
+            .ping
+            .as_ref()
+            .filter(|ping| ping.address == device.address && ping.port == number)?;
+        Some(match &ping.reach {
+            None => Span::styled("  Ping: waiting…", Style::new().fg(theme::SUBDUED)),
+            Some(reach) => {
+                let color = if reach.answered() {
+                    theme::ACCENT
+                } else {
+                    theme::WARN
+                };
+                Span::styled(
+                    format!("  Ping: {}", reach.describe()),
+                    Style::new().fg(color),
+                )
+            }
+        })
+    }
+
     fn selected_url(&self) -> Option<String> {
         self.selected_port()
             .and_then(|(device, port)| ports::url(device.address, port))
@@ -349,6 +400,7 @@ impl App {
             KeyCode::Char('r') => self.perform(Action::RescanDevice),
             KeyCode::Char('d') => self.perform(Action::CycleDepth),
             KeyCode::Char('x') => self.perform(Action::Stop),
+            KeyCode::Char('p') => self.perform(Action::Ping),
             KeyCode::Char('o') | KeyCode::Enter => self.perform(Action::OpenUrl),
             _ => false,
         }
@@ -397,6 +449,16 @@ impl App {
             Action::CycleDepth if self.running.is_none() => self.depth = self.depth.next(),
             Action::CycleDepth => {}
             Action::Stop => self.stop(),
+            Action::Ping => {
+                if let Some((address, port)) = self.cursor() {
+                    self.ping = Some(Ping {
+                        address,
+                        port,
+                        reach: None,
+                    });
+                    scan::ping(address, port, self.updates.clone());
+                }
+            }
             Action::OpenUrl => {
                 if let Some(url) = self.selected_url() {
                     match Command::new("open").arg(&url).status() {
@@ -721,9 +783,11 @@ impl App {
             let text = if device.scanned.is_some() {
                 format!(" Port {number} is closed or gave no reply on this device.")
             } else {
-                String::new()
+                format!(" Port {number} hasn't been scanned on this device.")
             };
-            return vec![Line::styled(text, subdued)];
+            let mut spans = vec![Span::styled(text, subdued)];
+            spans.extend(self.ping_span(device, number));
+            return vec![Line::from(spans)];
         };
         let mut heading = vec![
             Span::styled(
@@ -738,6 +802,7 @@ impl App {
         if !port.detected.is_empty() {
             heading.push(Span::styled(format!("  {}", port.detected), subdued));
         }
+        heading.extend(self.ping_span(device, number));
         let note = ports::note(number);
         let mut text = note.as_ref().map_or_else(
             || "No notes on this port.".to_owned(),
@@ -768,6 +833,9 @@ impl App {
                 format!("Depth: {}", self.depth.label()),
                 Action::CycleDepth,
             ));
+        }
+        if let Some((_, port)) = self.cursor() {
+            entries.push(("p", format!("Ping port {port}"), Action::Ping));
         }
         if let Some(url) = self.selected_url() {
             entries.push(("o", format!("Open {url}"), Action::OpenUrl));
@@ -1254,6 +1322,69 @@ mod tests {
             app.report()
         );
         assert!(app.report().contains("9100  jetdirect"), "{}", app.report());
+    }
+
+    #[test]
+    fn a_ping_result_shows_beside_the_port_it_was_for() {
+        let mut app = sample();
+        let router = Ipv4Addr::new(192, 168, 50, 1);
+        // The router's row, port 53.
+        app.key(KeyEvent::from(KeyCode::Right));
+        let screen = render(&mut app, 130, 16);
+        assert!(screen.contains("[p] Ping port 53"), "{screen}");
+
+        app.ping = Some(Ping {
+            address: router,
+            port: 53,
+            reach: None,
+        });
+        let screen = render(&mut app, 130, 16);
+        assert!(screen.contains("Ping: waiting…"), "{screen}");
+
+        // A reply for a port that isn't the one being pinged changes nothing.
+        app.receive(Update::Pinged(router, 80, Reach::Silent));
+        let screen = render(&mut app, 130, 16);
+        assert!(screen.contains("Ping: waiting…"), "{screen}");
+
+        app.receive(Update::Pinged(
+            router,
+            53,
+            Reach::Answered(std::time::Duration::from_millis(4)),
+        ));
+        let screen = render(&mut app, 130, 16);
+        assert!(
+            screen.contains("Port 53  open  domain  Cloudflare public DNS  Ping: answered in 4 ms"),
+            "{screen}"
+        );
+
+        // The result belongs to that cell, so it leaves with the cursor.
+        app.key(KeyEvent::from(KeyCode::Right));
+        let screen = render(&mut app, 130, 16);
+        assert!(!screen.contains("Ping: answered"), "{screen}");
+    }
+
+    #[test]
+    fn a_closed_port_can_be_pinged_too() {
+        let mut app = sample();
+        let router = Ipv4Addr::new(192, 168, 50, 1);
+        // Port 23 is open on the NAS but not on the router.
+        app.ping = Some(Ping {
+            address: router,
+            port: 23,
+            reach: None,
+        });
+        app.receive(Update::Pinged(
+            router,
+            23,
+            Reach::Refused(std::time::Duration::from_millis(2)),
+        ));
+        let screen = render(&mut app, 130, 16);
+        assert!(
+            screen.contains(
+                "Port 23 is closed or gave no reply on this device.  Ping: refused in 2 ms, so nothing is listening"
+            ),
+            "{screen}"
+        );
     }
 
     /// `cargo test --locked preview -- --ignored --nocapture` prints the grid with sample data.

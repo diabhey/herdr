@@ -8,8 +8,9 @@
 use crate::model::{Depth, Port};
 use crate::network::{self, Network, Vendors};
 use crate::nmap::{self, Canceller, HostScan, Stop};
+use crate::reach::{self, Reach};
 use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -43,6 +44,8 @@ pub enum Update {
     Finished(Ipv4Addr, Result<Vec<Port>, String>),
     /// The scan is over. Carries the reason if it couldn't run.
     Done(Option<String>),
+    /// A port ping came back. Independent of any scan.
+    Pinged(Ipv4Addr, u16, Reach),
 }
 
 /// Start a scan on a background thread. The last message is always `Done`.
@@ -54,6 +57,14 @@ pub fn start(depth: Depth, target: Target, updates: Sender<Update>) -> Canceller
         let _ = updates.send(Update::Done(error));
     });
     canceller
+}
+
+/// Ping one port on a background thread and report it as `Update::Pinged`.
+pub fn ping(address: Ipv4Addr, port: u16, updates: Sender<Update>) {
+    std::thread::spawn(move || {
+        let reach = reach::probe(SocketAddr::from((address, port)), reach::TIMEOUT);
+        let _ = updates.send(Update::Pinged(address, port, reach));
+    });
 }
 
 fn run(

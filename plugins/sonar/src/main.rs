@@ -3,6 +3,7 @@ mod model;
 mod network;
 mod nmap;
 mod ports;
+mod reach;
 mod scan;
 mod theme;
 
@@ -36,7 +37,7 @@ Options:
 
 Inside herdr: herdr plugin action invoke sonar.scan
 Keys: ↑/↓ device, ←/→ port, s scan network, r rescan device, d depth, x stop scan,
-      o open in browser, q close.";
+      p ping port, o open in browser, q close.";
 
 /// How often the spinner turns while a scan runs.
 const SPIN: Duration = Duration::from_millis(100);
