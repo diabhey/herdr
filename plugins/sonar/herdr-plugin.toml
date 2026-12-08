@@ -3,25 +3,24 @@ name = "Sonar"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
 description = "Port scanner for the Wi-Fi you're on: every device and every open port in one grid"
-# Network detection reads macOS `route`, `ifconfig` and `arp` output.
+# Network detection reads macOS `route`, `netstat`, `ifconfig` and `arp` output.
 platforms = ["macos"]
 
 [[build]]
 command = ["cargo", "build", "--release", "--locked"]
 
-# A popup over whatever you're doing. It shows the last scan straight away and
-# closes with q. Scans stop when it closes, so open it with `--placement tab`
-# for an all-ports scan you want to leave running.
+# Opens in a new tab with a terminal on its right, for an agent to ask about
+# the scan. It shows the last scan straight away and closes with q. A scan
+# keeps running in the background after it closes; open sonar again to watch
+# it or stop it.
 [[panes]]
 id = "scan"
 title = "sonar"
-placement = "popup"
-width = "90%"
-height = "80%"
+placement = "tab"
 command = ["sh", "run.sh"]
 
 [[actions]]
 id = "scan"
 title = "Open the sonar port scanner"
 contexts = ["workspace"]
-command = ["sh", "open-pane.sh", "scan"]
+command = ["sh", "open-tab.sh"]
