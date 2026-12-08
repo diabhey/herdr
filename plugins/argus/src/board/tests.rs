@@ -97,6 +97,7 @@ fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
         modified,
         project: sessions::cursor_key(cwd),
         size: 1024,
+        profile: String::new(),
     }
 }
 

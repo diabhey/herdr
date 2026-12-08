@@ -395,6 +395,7 @@ mod tests {
             modified: 0,
             project: String::new(),
             size: 0,
+            profile: String::new(),
         };
         let mut trace = Trace::default();
         trace.open(Some(session));

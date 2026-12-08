@@ -40,7 +40,7 @@ pub fn render(session: &Session, meta: &Meta, events: &[Event]) -> String {
     let _ = writeln!(
         out,
         "- **Agent:** {} session `{}`",
-        session.provider.label(),
+        session.agent(),
         session.id
     );
     if let Some(cwd) = meta.cwd.as_ref().or(session.cwd.as_ref()) {
@@ -202,6 +202,7 @@ mod tests {
             modified: 0,
             project: String::new(),
             size: 0,
+            profile: String::new(),
         };
         let meta = Meta {
             title: Some("Fix login".into()),

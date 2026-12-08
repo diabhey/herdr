@@ -43,11 +43,12 @@ pub fn trash_dir() -> Option<PathBuf> {
 /// Move a session's files into `trash`. Refuses anything outside the
 /// providers' own transcript folders, so a bad path can't take other files.
 pub fn trash(session: &Session, home: &Path, trash: &Path) -> std::io::Result<()> {
-    let allowed = [
-        home.join(".claude/projects"),
-        home.join(".codex/sessions"),
-        home.join(".cursor/projects"),
-    ];
+    let mut allowed: Vec<PathBuf> = super::claude_roots(home)
+        .into_iter()
+        .map(|(_, root)| root.join("projects"))
+        .collect();
+    allowed.push(home.join(".codex/sessions"));
+    allowed.push(home.join(".cursor/projects"));
     std::fs::create_dir_all(trash)?;
     for file in files_of(session) {
         if !allowed
@@ -128,6 +129,7 @@ mod tests {
             modified: 0,
             project: String::new(),
             size: 0,
+            profile: String::new(),
         }
     }
 
@@ -165,6 +167,18 @@ mod tests {
         .expect("trash");
         assert!(!cursor.exists());
         assert!(bin.join("argus-cursor-cid/cid.jsonl").exists());
+
+        let work = home.join(".claude-work/projects/-w");
+        std::fs::create_dir_all(&work).expect("mkdir");
+        std::fs::write(work.join("wid.jsonl"), "{}\n").expect("write");
+        trash(
+            &session(Provider::Claude, work.join("wid.jsonl")),
+            &home,
+            &bin,
+        )
+        .expect("trash");
+        assert!(!work.join("wid.jsonl").exists());
+        assert!(bin.join("argus-claude-wid.jsonl").exists());
 
         let stray = session(Provider::Codex, home.join("notes.jsonl"));
         std::fs::write(&stray.path, "keep").expect("write");

@@ -9,7 +9,7 @@ pub mod trash;
 
 pub use catalog::Catalog;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Provider {
@@ -54,11 +54,23 @@ pub struct Session {
     pub project: String,
     /// Bytes of the main transcript.
     pub size: u64,
+    /// The Claude config folder it came from: empty for `~/.claude`, `work`
+    /// for `~/.claude-work`.
+    pub profile: String,
 }
 
 impl Session {
     pub fn short_id(&self) -> &str {
         self.id.get(..8).unwrap_or(&self.id)
+    }
+
+    /// `claude`, or `claude work` for a session from `~/.claude-work`.
+    pub fn agent(&self) -> String {
+        if self.profile.is_empty() {
+            self.provider.label().to_owned()
+        } else {
+            format!("{} {}", self.provider.label(), self.profile)
+        }
     }
 
     /// Folder to show: the cwd, with the home directory shortened.
@@ -97,6 +109,38 @@ pub struct Meta {
     pub model: Option<String>,
     /// The reader skipped the start of a very large file.
     pub truncated: bool,
+}
+
+/// Claude config folders with their profile names: `~/.claude`, every
+/// `~/.claude-<name>` that holds transcripts (one per `CLAUDE_CONFIG_DIR`
+/// account), and `CLAUDE_CONFIG_DIR` itself when it points elsewhere.
+pub fn claude_roots(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut roots = vec![(String::new(), home.join(".claude"))];
+    if let Ok(entries) = std::fs::read_dir(home) {
+        let mut extra: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let profile = name.strip_prefix(".claude-")?.to_owned();
+                let path = entry.path();
+                path.join("projects").is_dir().then_some((profile, path))
+            })
+            .collect();
+        extra.sort();
+        roots.extend(extra);
+    }
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
+        if dir.join("projects").is_dir() && !roots.iter().any(|(_, root)| *root == dir) {
+            let profile = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.trim_start_matches('.').trim_start_matches("claude-"))
+                .unwrap_or("custom")
+                .to_owned();
+            roots.push((profile, dir));
+        }
+    }
+    roots
 }
 
 /// Which live agent maps to which transcript. Claude reports its session id
@@ -303,6 +347,7 @@ mod tests {
             modified,
             project: cursor_key(cwd),
             size: 0,
+            profile: String::new(),
         }
     }
 
