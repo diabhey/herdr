@@ -30,7 +30,7 @@ impl Catalog {
     /// Every transcript written since `since`, newest first.
     pub fn scan(&mut self, since: i64) -> Vec<Session> {
         let mut found = Vec::new();
-        for (provider, path, project) in files(&self.home) {
+        for (provider, path, project, profile) in files(&self.home) {
             let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
             };
@@ -54,6 +54,7 @@ impl Catalog {
             found.push(Session {
                 modified,
                 size: len,
+                profile,
                 ..session
             });
         }
@@ -62,12 +63,14 @@ impl Catalog {
     }
 }
 
-/// `(provider, transcript, project folder)` for every main transcript.
-fn files(home: &Path) -> Vec<(Provider, PathBuf, String)> {
+/// `(provider, transcript, project folder, Claude profile)` for every main transcript.
+fn files(home: &Path) -> Vec<(Provider, PathBuf, String, String)> {
     let mut out = Vec::new();
-    for (project, dir) in subdirs(&home.join(".claude/projects")) {
-        for file in jsonl_in(&dir) {
-            out.push((Provider::Claude, file, project.clone()));
+    for (profile, root) in super::claude_roots(home) {
+        for (project, dir) in subdirs(&root.join("projects")) {
+            for file in jsonl_in(&dir) {
+                out.push((Provider::Claude, file, project.clone(), profile.clone()));
+            }
         }
     }
     // ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
@@ -75,7 +78,7 @@ fn files(home: &Path) -> Vec<(Provider, PathBuf, String)> {
         for (_, month) in subdirs(&year) {
             for (_, day) in subdirs(&month) {
                 for file in jsonl_in(&day) {
-                    out.push((Provider::Codex, file, String::new()));
+                    out.push((Provider::Codex, file, String::new(), String::new()));
                 }
             }
         }
@@ -83,12 +86,12 @@ fn files(home: &Path) -> Vec<(Provider, PathBuf, String)> {
     for (project, dir) in subdirs(&home.join(".cursor/projects")) {
         let transcripts = dir.join("agent-transcripts");
         for file in jsonl_in(&transcripts) {
-            out.push((Provider::Cursor, file, project.clone()));
+            out.push((Provider::Cursor, file, project.clone(), String::new()));
         }
         for (id, chat) in subdirs(&transcripts) {
             let file = chat.join(format!("{id}.jsonl"));
             if file.is_file() {
-                out.push((Provider::Cursor, file, project.clone()));
+                out.push((Provider::Cursor, file, project.clone(), String::new()));
             }
         }
     }
@@ -168,6 +171,7 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
         modified,
         project,
         size: 0,
+        profile: String::new(),
     }
 }
 
@@ -279,6 +283,39 @@ mod tests {
                     Some("/Users/me/app".into()), // not on disk: dashes become slashes
                     Some("cursor ask".into())
                 ),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn claude_profiles_beside_the_default_one_are_scanned_and_named() {
+        let home = std::env::temp_dir().join(format!("argus-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let write = |rel: &str| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                path,
+                "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+            )
+            .expect("write");
+        };
+        write(".claude/projects/-w/home-1.jsonl");
+        write(".claude-work/projects/-w/work-1.jsonl");
+        // A backup folder without its own `projects/` is not a profile.
+        write(".claude-backup/20260216/projects/-w/old-1.jsonl");
+        let mut found: Vec<_> = Catalog::new(home.clone())
+            .scan(0)
+            .into_iter()
+            .map(|s| (s.id.clone(), s.agent()))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ("home-1".to_owned(), "claude".to_owned()),
+                ("work-1".to_owned(), "claude work".to_owned()),
             ]
         );
         let _ = std::fs::remove_dir_all(home);

@@ -309,13 +309,9 @@ fn draw_lane(board: &Board, frame: &mut Frame, rect: Rect, lane: &Lane, selected
 
 fn draw_past(board: &Board, frame: &mut Frame, rect: Rect, session: &Session, selected: bool) {
     let width = rect.width as usize;
-    let title = board.trace_title(session).unwrap_or_else(|| {
-        format!(
-            "{} session {}",
-            session.provider.label(),
-            session.short_id()
-        )
-    });
+    let title = board
+        .trace_title(session)
+        .unwrap_or_else(|| format!("{} session {}", session.agent(), session.short_id()));
     let title_style = if selected {
         Style::new().fg(ACCENT).bold()
     } else {
@@ -331,7 +327,7 @@ fn draw_past(board: &Board, frame: &mut Frame, rect: Rect, session: &Session, se
         vec![Span::styled(format!("{age} ago"), Style::new().fg(MUTED))],
         width,
     );
-    let mut detail = session.provider.label().to_owned();
+    let mut detail = session.agent();
     let place = session.place();
     if !place.is_empty() {
         detail.push_str(&format!(" · {place}"));
@@ -386,7 +382,7 @@ fn draw_trace(board: &mut Board, frame: &mut Frame, area: Rect) {
         Paragraph::new(split_line(
             vec![Span::styled(title, Style::new().fg(ACCENT).bold())],
             vec![Span::styled(
-                format!("{} {}", session.provider.label(), session.short_id()),
+                format!("{} {}", session.agent(), session.short_id()),
                 muted,
             )],
             area.width as usize,
@@ -607,7 +603,7 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(Pending::Trash(session)) => {
             let prompt = format!(
                 " Move this {} session ({}) to the Trash? ",
-                session.provider.label(),
+                session.agent(),
                 sessions::trash::format_size(session.size)
             );
             return draw_prompt(board, frame, area, &prompt, yes_no());

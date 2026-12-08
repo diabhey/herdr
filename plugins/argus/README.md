@@ -102,13 +102,15 @@ Where argus finds each transcript:
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | The newest session started in the pane's folder |
 | Cursor | `~/.cursor/projects/<folder>/agent-transcripts/<id>/<id>.jsonl`, subagents beside it | The newest transcript for the pane's folder |
 
+If you run Claude with more than one account through `CLAUDE_CONFIG_DIR`, argus also reads every `~/.claude-<name>/projects` folder, plus `CLAUDE_CONFIG_DIR` itself when it's set. Those sessions show as `claude <name>`, so a session from `~/.claude-work` reads `claude work`. A `~/.claude-<name>` folder without a `projects` folder directly inside it, like a backup, is skipped.
+
 Two Codex or Cursor panes in the same folder both show the newest session there, because neither tells herdr which session a pane runs. Codex rollouts can reach hundreds of megabytes, so for a file over 16 MB argus reads the last 16 MB and says so. Cursor stamps only your prompts, so its tool calls show the time of the prompt they answer, and its transcripts don't include tool results.
 
 ### Cleaning up
 
 Transcripts pile up. My Codex sessions alone came to 1.4 GB. `d` on a past session moves its files to the Trash after you confirm. `X` offers three ages, 7, 30 and 90 days, each with how many sessions are older and their size, so you see what goes before anything moves. Pick one and confirm.
 
-Argus moves files to the Trash (`~/.Trash` on macOS, `~/.local/share/Trash/files` elsewhere) rather than deleting them, so you can put a session back. It never touches a session an open pane is running, and it only moves files under `~/.claude/projects`, `~/.codex/sessions` and `~/.cursor/projects`. For Claude that's the `.jsonl` and its folder of subagents, and for Cursor the session's whole folder. Age is when the transcript was last written. A Claude session in the Trash can't be resumed with `claude --resume` until you move it back.
+Argus moves files to the Trash (`~/.Trash` on macOS, `~/.local/share/Trash/files` elsewhere) rather than deleting them, so you can put a session back. It never touches a session an open pane is running, and it only moves files under `~/.claude/projects` (and the other Claude profiles' `projects` folders), `~/.codex/sessions` and `~/.cursor/projects`. For Claude that's the `.jsonl` and its folder of subagents, and for Cursor the session's whole folder. Age is when the transcript was last written. A Claude session in the Trash can't be resumed with `claude --resume` until you move it back.
 
 The same reader works from a shell:
 

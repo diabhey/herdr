@@ -208,8 +208,8 @@ fn print_sessions(days: i64) -> anyhow::Result<()> {
     let sessions = Catalog::new(home()?).scan(now() - days * 86_400);
     for session in &sessions {
         println!(
-            "{:<8} {}  {:>5} ago  {:<40}  {}",
-            session.provider.label(),
+            "{:<12} {}  {:>5} ago  {:<40}  {}",
+            session.agent(),
             session.short_id(),
             board::model::format_short(now() - session.modified),
             sessions::truncate(&session.place(), 40),
