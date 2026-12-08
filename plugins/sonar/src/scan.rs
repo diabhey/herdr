@@ -11,6 +11,7 @@
 use crate::model::{Depth, Port};
 use crate::network::{self, Network, Vendors};
 use crate::nmap::{self, Canceller, HostScan, Stop};
+use crate::ports;
 use crate::reach::{self, Reach};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -221,7 +222,10 @@ fn run_job(
         Job::Ports(address) => {
             let _ = updates.send(Update::Started(address));
             match nmap::scan_ports(binary, address, depth, canceller) {
-                Ok(scan) => {
+                Ok(mut scan) => {
+                    if depth != Depth::All {
+                        add_control_ports(address, &mut scan);
+                    }
                     let open: Vec<u16> = scan.ports.iter().map(|port| port.number).collect();
                     let _ = updates.send(Update::Ports(address, scan));
                     if open.is_empty() {
@@ -253,6 +257,55 @@ fn run_job(
             None
         }
     }
+}
+
+/// How long to wait on each control port. They answer at once on a device
+/// that has them, and a silent one shouldn't hold up the scan.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Check the control ports the depth leaves out, all at once, and add the
+/// ones that answer. nmap can't do this: `--top-ports` with `-p` picks the
+/// top ports from inside the `-p` list instead of adding to it.
+fn add_control_ports(address: Ipv4Addr, scan: &mut HostScan) {
+    let missing: Vec<(u16, &str)> = ports::CONTROL
+        .iter()
+        .copied()
+        .filter(|(number, _)| !scan.ports.iter().any(|port| port.number == *number))
+        .collect();
+    let replies: Vec<(u16, &str, Reach)> = std::thread::scope(|scope| {
+        let probes: Vec<_> = missing
+            .iter()
+            .map(|&(number, service)| {
+                scope.spawn(move || {
+                    let target = SocketAddr::from((address, number));
+                    (number, service, reach::probe(target, CONTROL_TIMEOUT))
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok())
+            .collect()
+    });
+    merge_control_ports(scan, replies);
+}
+
+fn merge_control_ports(scan: &mut HostScan, replies: Vec<(u16, &str, Reach)>) {
+    for (number, service, reply) in replies {
+        match reply {
+            Reach::Answered(_) => {
+                scan.answered = true;
+                scan.ports.push(Port {
+                    number,
+                    service: service.to_owned(),
+                    detected: String::new(),
+                });
+            }
+            Reach::Refused(_) => scan.answered = true,
+            Reach::Silent | Reach::Failed(_) => {}
+        }
+    }
+    scan.ports.sort_by_key(|port| port.number);
 }
 
 /// Jobs waiting for a thread, and how many threads are running one.
@@ -391,6 +444,29 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    #[test]
+    fn answering_control_ports_join_the_scan_in_order() {
+        let mut scan = HostScan {
+            ports: vec![Port {
+                number: 7000,
+                service: "rtsp".to_owned(),
+                detected: String::new(),
+            }],
+            ..HostScan::default()
+        };
+        merge_control_ports(
+            &mut scan,
+            vec![
+                (1400, "sonos", Reach::Answered(Duration::from_millis(3))),
+                (8060, "roku-ecp", Reach::Silent),
+            ],
+        );
+        let numbers: Vec<u16> = scan.ports.iter().map(|port| port.number).collect();
+        assert_eq!(numbers, [1400, 7000]);
+        assert_eq!(scan.ports[0].service, "sonos");
+        assert!(scan.answered);
     }
 
     #[test]

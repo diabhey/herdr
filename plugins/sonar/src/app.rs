@@ -35,6 +35,7 @@ enum Action {
     Ping,
     OpenUrl,
     Networks,
+    Terminal,
     Close,
 }
 
@@ -571,6 +572,7 @@ impl App {
             KeyCode::Char('p') => self.perform(Action::Ping),
             KeyCode::Char('o') | KeyCode::Enter => self.perform(Action::OpenUrl),
             KeyCode::Char('n') => self.perform(Action::Networks),
+            KeyCode::Char('t') => self.perform(Action::Terminal),
             _ => false,
         }
     }
@@ -713,6 +715,22 @@ impl App {
                     scan::ping(address, port, self.updates.clone());
                 }
             }
+            Action::Terminal => match terminal_script() {
+                Some(script) => match Command::new("sh")
+                    .arg(&script)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        let reason = String::from_utf8_lossy(&output.stderr);
+                        let reason = reason.lines().last().unwrap_or("no reason given").trim();
+                        self.show_error(format!("Couldn't open a terminal: {reason}"));
+                    }
+                    Err(error) => self.show_error(format!("Couldn't open a terminal: {error}")),
+                },
+                None => self.show_error("A terminal beside sonar needs herdr.".to_owned()),
+            },
             Action::OpenUrl => {
                 if let Some(url) = self.selected_url() {
                     match Command::new("open").arg(&url).status() {
@@ -1134,6 +1152,9 @@ impl App {
         if self.store.is_some() {
             entries.push(("n", "Networks".to_owned(), Action::Networks));
         }
+        if terminal_script().is_some() {
+            entries.push(("t", "Terminal".to_owned(), Action::Terminal));
+        }
         entries.push(("q", "Close".to_owned(), Action::Close));
         self.draw_buttons(frame, area, entries);
     }
@@ -1408,6 +1429,14 @@ fn pad(text: &str, width: usize) -> String {
     } else {
         format!("{text:<width$}")
     }
+}
+
+/// The script that splits a terminal off sonar's pane. Only inside herdr,
+/// which tells a plugin pane where its plugin lives.
+fn terminal_script() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("HERDR_PLUGIN_ROOT").filter(|root| !root.is_empty())?;
+    std::env::var_os("HERDR_PANE_ID").filter(|id| !id.is_empty())?;
+    Some(std::path::PathBuf::from(root).join("open-terminal.sh"))
 }
 
 #[cfg(test)]
