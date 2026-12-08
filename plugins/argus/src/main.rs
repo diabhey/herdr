@@ -3,12 +3,13 @@ mod docker;
 mod form;
 mod host;
 mod navigation;
+mod sessions;
 mod theme;
 mod workspace;
 
-use board::containers::{self, Container, Poller};
 use board::host::{Agent, Labels, Machine};
 use board::journal::{Journal, Sessions};
+use board::trace::TraceUpdate;
 use board::{host as herdr, Board, Feed, Outcome};
 use crossterm::cursor::Show;
 use crossterm::event::{
@@ -22,6 +23,8 @@ use crossterm::terminal::{
 };
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
+use sessions::parse::Reader;
+use sessions::{Catalog, Session};
 use std::collections::HashMap;
 use std::io::{stdout, IsTerminal, Stdout};
 use std::path::PathBuf;
@@ -33,32 +36,35 @@ use workspace::{Request, Workspace};
 
 type Tui = Terminal<CrosstermBackend<Stdout>>;
 
-const HELP: &str = "argus — everything running under herdr: agents and containers
+const HELP: &str = "argus — everything running under herdr: coding agents and containers
 
-  argus [board]                  Open the board: agents and containers, most urgent first
+  argus [board]                  Open the Agents screen: agents, most urgent first, and their sessions
   argus docker                   Open on the Docker screen (lists, details, live network map)
   argus summary [--hours N]      Print who worked and who waited (default 24h)
+  argus sessions [--days N]      List Claude, Codex and Cursor sessions (default 3 days)
+  argus digest <id>              Print a markdown hand-off for a session (id or its first characters)
 
 Options:
   --journal PATH                 Agent journal (default: $HERDR_PLUGIN_STATE_DIR/journal.jsonl)
 
 Inside herdr: herdr plugin action invoke argus.board  (or argus.docker)
-Board keys: ↑/↓ select, Enter open, p pause, r resume/restart/start, d delete/stop/remove,
-            n next waiting, D docker, +/- zoom, q close. 1 and 2 switch screens.";
+Agents keys: j/k select, Enter jump, p pause, r resume, d close, n next waiting,
+             f filter, a agent, e expand, / search, S digest, J/K scroll, c closed panes,
+             D docker, q close. 1 and 2 switch screens.";
 
 /// Seconds between polls of the herdr server and the journal.
 const HERDR_POLL: Duration = Duration::from_secs(1);
 /// Labels change rarely; refresh them every this many polls.
 const LABEL_EVERY: u32 = 5;
-const DOCKER_POLL: Duration = Duration::from_secs(2);
+/// How often to look for new transcripts, and to read the open one's new lines.
+const CATALOG_POLL: Duration = Duration::from_secs(5);
+const TRACE_POLL: Duration = Duration::from_millis(700);
 /// Saved SSH machines: how often to re-read the list, poll each machine's
 /// agents, retry an unreachable one, and refresh its workspace labels.
 const MACHINES_EVERY: Duration = Duration::from_secs(10);
 const REMOTE_POLL: Duration = Duration::from_secs(3);
 const REMOTE_RETRY: Duration = Duration::from_secs(15);
 const REMOTE_LABEL_EVERY: u32 = 10;
-/// Back off while docker is down so a stopped daemon costs nothing.
-const DOCKER_RETRY: Duration = Duration::from_secs(10);
 
 fn now() -> i64 {
     SystemTime::now()
@@ -75,6 +81,8 @@ enum Screen {
 enum Mode {
     Ui(Screen),
     Summary { hours: i64 },
+    Sessions { days: i64 },
+    Digest(String),
 }
 
 struct Args {
@@ -88,7 +96,10 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
         journal: None,
     };
     let mut hours = 24;
+    let mut days = 3;
     let mut summary = false;
+    let mut list = false;
+    let mut digest = None;
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         match arg.as_str() {
@@ -97,6 +108,19 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
             // `argus docker map`: the map is already the Docker screen's first view.
             "map" => {}
             "summary" => summary = true,
+            "sessions" => list = true,
+            "digest" => {
+                digest = Some(
+                    raw.next()
+                        .ok_or_else(|| anyhow::anyhow!("digest needs a session id"))?,
+                )
+            }
+            "--days" => {
+                let value = raw.next().unwrap_or_default();
+                days = value.parse().ok().filter(|days| *days > 0).ok_or_else(|| {
+                    anyhow::anyhow!("--days needs a positive number, got {value:?}")
+                })?;
+            }
             "--hours" => {
                 let value = raw.next().unwrap_or_default();
                 hours = value
@@ -128,6 +152,12 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
     if summary {
         args.mode = Mode::Summary { hours };
     }
+    if list {
+        args.mode = Mode::Sessions { days };
+    }
+    if let Some(id) = digest {
+        args.mode = Mode::Digest(id);
+    }
     Ok(Some(args))
 }
 
@@ -157,6 +187,8 @@ fn main() -> anyhow::Result<()> {
                 now(),
             );
         }
+        Mode::Sessions { days } => return print_sessions(days),
+        Mode::Digest(id) => return print_digest(&id),
         Mode::Ui(screen) => screen,
     };
     anyhow::ensure!(
@@ -168,12 +200,65 @@ fn main() -> anyhow::Result<()> {
     run(screen, journal, session.unwrap_or_default())
 }
 
+fn home() -> anyhow::Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))
+}
+
+fn print_sessions(days: i64) -> anyhow::Result<()> {
+    let sessions = Catalog::new(home()?).scan(now() - days * 86_400);
+    for session in &sessions {
+        println!(
+            "{:<8} {}  {:>5} ago  {:<40}  {}",
+            session.provider.label(),
+            session.short_id(),
+            board::model::format_short(now() - session.modified),
+            sessions::truncate(&session.place(), 40),
+            session
+                .title
+                .as_deref()
+                .map(|t| sessions::first_line(t, 80))
+                .unwrap_or_default()
+        );
+    }
+    if sessions.is_empty() {
+        println!("No sessions in the last {days} days.");
+    }
+    Ok(())
+}
+
+fn print_digest(id: &str) -> anyhow::Result<()> {
+    let sessions = Catalog::new(home()?).scan(0);
+    let matches: Vec<&Session> = sessions.iter().filter(|s| s.id.starts_with(id)).collect();
+    let session = match matches.as_slice() {
+        [one] => (*one).clone(),
+        [] => anyhow::bail!("no session id starts with {id:?}. argus sessions lists them."),
+        many => anyhow::bail!(
+            "{} sessions start with {id:?}; give more of the id: {}",
+            many.len(),
+            many.iter()
+                .map(|s| s.short_id())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let mut reader = Reader::new(session.clone());
+    let events = reader.poll()?;
+    print!(
+        "{}",
+        sessions::digest::render(&session, &reader.meta, &events)
+    );
+    Ok(())
+}
+
 /// Background results. Pollers never block the UI on a subprocess.
 enum Update {
     Herdr(Feed),
-    Docker(Result<Vec<Container>, String>),
-    /// A board action on a container finished; the text is its notice.
-    Done(String),
+    /// Transcripts on disk, newest first.
+    Catalog(Vec<Session>),
+    /// New lines of the open transcript.
+    Trace(TraceUpdate),
+    /// A background job finished; show this.
+    Notice(String),
     /// The enabled saved SSH machines.
     Machines(Vec<Machine>),
     /// One poll of a saved machine, by profile id.
@@ -275,23 +360,67 @@ fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
     });
 }
 
-/// Docker gets its own thread: a slow or dead daemon must not stall agents.
-fn spawn_docker_poller(updates: Sender<Update>) {
+fn spawn_catalog_poller(updates: Sender<Update>) {
     std::thread::spawn(move || {
-        let mut poller = Poller::new();
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let mut catalog = Catalog::new(home);
         loop {
-            let result = poller.poll().map_err(|err| format!("{err:#}"));
-            let pause = if result.is_ok() {
-                DOCKER_POLL
-            } else {
-                DOCKER_RETRY
-            };
-            if updates.send(Update::Docker(result)).is_err() {
+            // Every session on disk: the list shows recent ones, cleanup needs all.
+            let sessions = catalog.scan(0);
+            if updates.send(Update::Catalog(sessions)).is_err() {
                 return;
             }
-            std::thread::sleep(pause);
+            std::thread::sleep(CATALOG_POLL);
         }
     });
+}
+
+/// Follows whichever transcript the board has open. Requests replace the
+/// current one; between requests it reads whatever was appended.
+fn spawn_trace_reader(updates: Sender<Update>) -> Sender<Option<Session>> {
+    let (requests, incoming) = mpsc::channel::<Option<Session>>();
+    std::thread::spawn(move || {
+        let mut reader: Option<Reader> = None;
+        let mut fresh = false;
+        loop {
+            match incoming.recv_timeout(TRACE_POLL) {
+                Ok(mut request) => {
+                    // Only the newest request matters after fast scrolling.
+                    while let Ok(newer) = incoming.try_recv() {
+                        request = newer;
+                    }
+                    reader = request.map(Reader::new);
+                    fresh = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            let Some(reader) = reader.as_mut() else {
+                continue;
+            };
+            let (events, error) = match reader.poll() {
+                Ok(events) => (events, None),
+                Err(err) => (Vec::new(), Some(err.to_string())),
+            };
+            if !fresh && events.is_empty() && error.is_none() {
+                continue;
+            }
+            let update = TraceUpdate {
+                path: reader.session.path.clone(),
+                reset: fresh,
+                meta: reader.meta.clone(),
+                events,
+                error,
+            };
+            fresh = false;
+            if updates.send(Update::Trace(update)).is_err() {
+                return;
+            }
+        }
+    });
+    requests
 }
 
 struct App {
@@ -301,6 +430,9 @@ struct App {
     /// A popup has no pane id of its own; it closes once you jump to an agent.
     popup: bool,
     tabs: Vec<(Rect, Screen)>,
+    /// Asks the reader thread for a transcript, and what it was last asked.
+    trace_requests: Sender<Option<Session>>,
+    trace_path: Option<PathBuf>,
     updates: Sender<Update>,
 }
 
@@ -329,7 +461,7 @@ impl App {
         put(frame, " argus ", theme::selected());
         put(frame, "  ", Style::new());
         for (screen, label) in [
-            (Screen::Board, " 1 Running "),
+            (Screen::Board, " 1 Agents "),
             (Screen::Docker, " 2 Docker "),
         ] {
             let style = if screen == self.screen {
@@ -361,7 +493,7 @@ impl App {
         }
         match self.screen {
             Screen::Board => {
-                if key.code == KeyCode::Char('2') {
+                if key.code == KeyCode::Char('2') && !self.board.editing() {
                     self.screen = Screen::Docker;
                     return Ok(false);
                 }
@@ -404,11 +536,11 @@ impl App {
                         self.board.click(mouse.column, mouse.row)
                     }
                     MouseEventKind::ScrollUp => {
-                        self.board.wheel(-1);
+                        self.board.wheel(mouse.column, mouse.row, -1);
                         Outcome::Stay
                     }
                     MouseEventKind::ScrollDown => {
-                        self.board.wheel(1);
+                        self.board.wheel(mouse.column, mouse.row, 1);
                         Outcome::Stay
                     }
                     _ => Outcome::Stay,
@@ -476,25 +608,17 @@ impl App {
                     Err(err) => format!("Could not delete {}: {err:#}", target.pane_id),
                 });
             }
-            Outcome::Container(verb, target) => {
-                board.notice = Some(format!("{} {}…", verb.label(), target.name));
+            Outcome::Digest { name, text } => board.notice = Some(save_digest(&name, &text)),
+            Outcome::Trash(sessions) => {
+                board.notice = Some(format!(
+                    "Moving {} to the Trash…",
+                    sessions::plural(sessions.len())
+                ));
+                board.forget(&sessions);
                 let updates = self.updates.clone();
                 std::thread::spawn(move || {
-                    let notice = match containers::perform(verb, &target.id) {
-                        Ok(()) => format!("{} {}.", verb.done(), target.name),
-                        Err(err) => format!(
-                            "Could not {} {}: {}",
-                            verb.label().to_lowercase(),
-                            target.name,
-                            format!("{err:#}").lines().next().unwrap_or_default()
-                        ),
-                    };
-                    let _ = updates.send(Update::Done(notice));
+                    let _ = updates.send(Update::Notice(trash_sessions(&sessions)));
                 });
-            }
-            Outcome::Inspect(target) => {
-                self.workspace.docker.show_container(&target.id);
-                self.screen = Screen::Docker;
             }
             Outcome::Docker => self.screen = Screen::Docker,
         }
@@ -508,14 +632,102 @@ impl App {
             changed = true;
             match update {
                 Update::Herdr(feed) => self.board.ingest(feed, now()),
-                Update::Docker(result) => self.board.ingest_containers(result, now()),
-                Update::Done(notice) => self.board.notice = Some(notice),
+                Update::Catalog(sessions) => self.board.set_catalog(sessions),
+                Update::Trace(update) => self.board.ingest_trace(update),
+                Update::Notice(notice) => self.board.notice = Some(notice),
                 Update::Machines(machines) => self.board.set_machines(machines, now()),
                 Update::Remote(id, result) => self.board.ingest_remote(&id, result, now()),
             }
         }
         changed
     }
+
+    /// Point the reader thread at whatever the board has open.
+    fn sync_trace(&mut self) {
+        let wanted = self.board.trace.path().cloned();
+        if wanted != self.trace_path {
+            self.trace_path = wanted;
+            let _ = self.trace_requests.send(self.board.trace.session.clone());
+        }
+    }
+}
+
+/// Move sessions to the Trash and say how it went.
+fn trash_sessions(sessions: &[Session]) -> String {
+    let (Some(home), Some(bin)) = (dirs::home_dir(), sessions::trash::trash_dir()) else {
+        return "No home directory, so there is no Trash to move sessions to.".into();
+    };
+    let mut moved = 0;
+    let mut freed = 0;
+    let mut failed = Vec::new();
+    for session in sessions {
+        match sessions::trash::trash(session, &home, &bin) {
+            Ok(()) => {
+                moved += 1;
+                freed += session.size;
+            }
+            Err(err) => failed.push(format!("{}: {err}", session.short_id())),
+        }
+    }
+    let mut notice = format!(
+        "Moved {} ({}) to the Trash.",
+        sessions::plural(moved),
+        sessions::trash::format_size(freed)
+    );
+    if let Some(first) = failed.first() {
+        notice.push_str(&format!(
+            " {} failed, first {first}",
+            sessions::plural(failed.len())
+        ));
+    }
+    notice
+}
+
+/// Write a digest under the plugin state directory and copy it to the
+/// clipboard when there is one. Returns the notice to show.
+fn save_digest(name: &str, text: &str) -> String {
+    let dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("digests");
+    let path = dir.join(format!("{name}.md"));
+    let saved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text));
+    if let Err(err) = saved {
+        return format!("Could not save the digest: {err}");
+    }
+    let copied = copy_to_clipboard(text);
+    format!(
+        "Saved digest to {}{}",
+        sessions::tilde(&path.to_string_lossy()),
+        if copied { " and copied it." } else { "." }
+    )
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (program, args) in [
+        ("pbcopy", &[][..]),
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        return child.wait().is_ok_and(|status| status.success()) && wrote;
+    }
+    false
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -562,11 +774,13 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         workspace: Workspace::new(),
         popup: std::env::var_os("HERDR_PANE_ID").is_none(),
         tabs: Vec::new(),
+        trace_requests: spawn_trace_reader(sender.clone()),
+        trace_path: None,
         updates: sender.clone(),
     };
     spawn_herdr_poller(journal, sender.clone());
     spawn_machine_pollers(sender.clone());
-    spawn_docker_poller(sender);
+    spawn_catalog_poller(sender);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = leave();
@@ -579,6 +793,7 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         let mut second = now();
         loop {
             redraw |= app.receive(&updates);
+            app.sync_trace();
             redraw |= app.workspace.docker.tick(app.screen == Screen::Docker);
             if now() != second {
                 second = now();

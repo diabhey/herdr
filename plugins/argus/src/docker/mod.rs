@@ -10,7 +10,7 @@ mod view;
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-pub(crate) use engine::{json_lines, Engine};
+pub(crate) use engine::Engine;
 use logs::LogView;
 use menus::Choice;
 use netmap::{Collector, Snapshot};
@@ -374,15 +374,6 @@ impl App {
             (Resource::Networks, KeyCode::Char('n')) => Some(FormKind::Network),
             _ => None,
         }
-    }
-
-    /// Open the container's live logs, selecting it as soon as the list has it.
-    pub fn show_container(&mut self, id: &str) {
-        self.modal = Modal::None;
-        self.filter.clear();
-        self.open_category(Resource::Containers);
-        self.pending_focus = Some(id.to_owned());
-        self.apply_focus();
     }
 
     fn apply_focus(&mut self) {
