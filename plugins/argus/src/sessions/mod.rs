@@ -1,0 +1,330 @@
+//! Coding-agent transcripts: Claude Code, Codex and Cursor write every turn to
+//! a JSONL file. `catalog` finds them, `parse` turns lines into events, and
+//! `Reader` follows one file (and its subagents) as it grows.
+
+pub mod catalog;
+pub mod digest;
+pub mod parse;
+pub mod trash;
+
+pub use catalog::Catalog;
+
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Provider {
+    Claude,
+    Codex,
+    Cursor,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    /// The provider behind a herdr agent name, when argus can read its transcripts.
+    pub fn from_agent(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "cursor" | "cursor-agent" => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+}
+
+/// One transcript on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    pub provider: Provider,
+    pub id: String,
+    pub path: PathBuf,
+    /// Where the agent was started, when the transcript says.
+    pub cwd: Option<String>,
+    /// The provider's own title, or the first prompt.
+    pub title: Option<String>,
+    /// Last write, seconds since the epoch.
+    pub modified: i64,
+    /// Cursor keys transcripts by a folder name derived from the cwd.
+    pub project: String,
+    /// Bytes of the main transcript.
+    pub size: u64,
+}
+
+impl Session {
+    pub fn short_id(&self) -> &str {
+        self.id.get(..8).unwrap_or(&self.id)
+    }
+
+    /// Folder to show: the cwd, with the home directory shortened.
+    pub fn place(&self) -> String {
+        self.cwd.as_deref().map(tilde).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Prompt,
+    Thinking,
+    Reply,
+    Tool,
+    Result,
+    Error,
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub at: Option<i64>,
+    /// None for the main agent, else the subagent's name.
+    pub actor: Option<String>,
+    pub kind: Kind,
+    /// The tool's name for `Tool`; empty otherwise.
+    pub label: String,
+    pub text: String,
+}
+
+/// What a transcript says about itself, beyond its events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Meta {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    /// The reader skipped the start of a very large file.
+    pub truncated: bool,
+}
+
+/// Which live agent maps to which transcript. Claude reports its session id
+/// through herdr; for the others, the newest transcript started in the pane's
+/// folder is the best guess.
+pub fn locate<'a>(
+    catalog: &'a [Session],
+    provider: Provider,
+    session_id: Option<&str>,
+    cwd: Option<&str>,
+) -> Option<&'a Session> {
+    if let Some(id) = session_id.filter(|id| !id.is_empty()) {
+        if let Some(found) = catalog
+            .iter()
+            .find(|s| s.provider == provider && s.id == id)
+        {
+            return Some(found);
+        }
+    }
+    let cwd = cwd?.trim_end_matches('/');
+    let key = cursor_key(cwd);
+    catalog
+        .iter()
+        .filter(|s| s.provider == provider)
+        .filter(|s| match provider {
+            Provider::Cursor => s.project == key,
+            _ => s.cwd.as_deref().map(|c| c.trim_end_matches('/')) == Some(cwd),
+        })
+        .max_by_key(|s| s.modified)
+}
+
+/// Cursor's folder name for a project: the path with separators as dashes.
+pub fn cursor_key(cwd: &str) -> String {
+    cwd.trim_start_matches('/')
+        .chars()
+        .map(|c| if c == '/' || c == '.' { '-' } else { c })
+        .collect()
+}
+
+pub fn tilde(path: &str) -> String {
+    match dirs::home_dir().and_then(|home| home.to_str().map(str::to_owned)) {
+        Some(home) if path == home => "~".into(),
+        Some(home) if path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
+        _ => path.to_owned(),
+    }
+}
+
+/// `2026-12-08T09:15:26.873Z` or with a `+01:00` offset, to epoch seconds.
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let rest = text.get(19..)?;
+    let rest = rest
+        .strip_prefix('.')
+        .map_or(rest, |r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+    let offset = match rest.as_bytes().first() {
+        None | Some(b'Z' | b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let hours: i64 = rest.get(1..3)?.parse().ok()?;
+            let minutes: i64 = rest.get(4..6).and_then(|m| m.parse().ok()).unwrap_or(0);
+            let total = hours * 3600 + minutes * 60;
+            if *sign == b'-' {
+                -total
+            } else {
+                total
+            }
+        }
+        _ => return None,
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// Cursor stamps prompts as `Sunday, Aug 2, 2026, 3:01 PM (UTC+2)`.
+pub fn parse_cursor_stamp(text: &str) -> Option<i64> {
+    let mut parts = text.split(", ");
+    let _weekday = parts.next()?;
+    let mut month_day = parts.next()?.split(' ');
+    let month = match month_day.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day: i64 = month_day.next()?.parse().ok()?;
+    let year: i64 = parts.next()?.trim().parse().ok()?;
+    let mut clock = parts.next()?.split(' ');
+    let (hour, minute) = clock.next()?.split_once(':')?;
+    let (mut hour, minute): (i64, i64) = (hour.parse().ok()?, minute.parse().ok()?);
+    match clock.next()? {
+        "PM" if hour != 12 => hour += 12,
+        "AM" if hour == 12 => hour = 0,
+        _ => {}
+    }
+    let zone = clock.next().unwrap_or("(UTC)");
+    let zone = zone.trim_start_matches("(UTC").trim_end_matches(')');
+    let offset = if zone.is_empty() {
+        0
+    } else {
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let zone = &zone[1..];
+        let (h, m) = zone.split_once(':').unwrap_or((zone, "0"));
+        sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 - offset)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// `14:05` in the local time zone.
+pub fn clock(epoch: i64) -> String {
+    // SAFETY: localtime_r only writes the tm we pass it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let time = epoch as libc::time_t;
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if ok {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else {
+        "--:--".into()
+    }
+}
+
+/// First line, trimmed, at most `max` characters.
+pub fn first_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    truncate(line, max)
+}
+
+/// `1 session`, `3 sessions`.
+pub fn plural(count: usize) -> String {
+    if count == 1 {
+        "1 session".into()
+    } else {
+        format!("{count} sessions")
+    }
+}
+
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_handles_fractions_and_offsets() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2026-12-08T09:15:26.873Z"),
+            Some(1_796_721_326)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-08T10:15:26+01:00"),
+            parse_rfc3339("2026-12-08T09:15:26Z")
+        );
+        assert_eq!(parse_rfc3339("nonsense"), None);
+    }
+
+    #[test]
+    fn cursor_stamps_respect_the_clock_and_zone() {
+        let afternoon = parse_cursor_stamp("Sunday, Aug 2, 2026, 3:01 PM (UTC+2)");
+        assert_eq!(afternoon, parse_rfc3339("2026-08-02T13:01:00Z"));
+        let midnight = parse_cursor_stamp("Monday, Aug 3, 2026, 12:30 AM (UTC)");
+        assert_eq!(midnight, parse_rfc3339("2026-08-03T00:30:00Z"));
+        let india = parse_cursor_stamp("Monday, Aug 3, 2026, 9:00 AM (UTC+5:30)");
+        assert_eq!(india, parse_rfc3339("2026-08-03T03:30:00Z"));
+    }
+
+    fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
+        Session {
+            provider,
+            id: id.into(),
+            path: PathBuf::from(format!("/t/{id}.jsonl")),
+            cwd: Some(cwd.into()),
+            title: None,
+            modified,
+            project: cursor_key(cwd),
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn locate_prefers_the_reported_id_then_the_newest_in_the_folder() {
+        let catalog = [
+            session(Provider::Claude, "old", "/w", 10),
+            session(Provider::Claude, "new", "/w", 20),
+            session(Provider::Codex, "cx", "/w", 30),
+            session(Provider::Cursor, "cu", "/w/app.v2", 5),
+        ];
+        let found = |p, id, cwd| locate(&catalog, p, id, cwd).map(|s| s.id.as_str());
+        assert_eq!(
+            found(Provider::Claude, Some("old"), Some("/w")),
+            Some("old")
+        );
+        assert_eq!(
+            found(Provider::Claude, Some("gone"), Some("/w/")),
+            Some("new")
+        );
+        assert_eq!(found(Provider::Codex, None, Some("/w")), Some("cx"));
+        assert_eq!(found(Provider::Cursor, None, Some("/w/app.v2")), Some("cu"));
+        assert_eq!(found(Provider::Codex, None, Some("/elsewhere")), None);
+    }
+}

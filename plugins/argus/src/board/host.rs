@@ -29,6 +29,8 @@ pub struct Agent {
     pub agent: Option<String>,
     pub status: Status,
     pub title: Option<String>,
+    /// The pane's working directory, for finding its transcript.
+    pub cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,6 +139,8 @@ struct RawAgent {
     agent_status: Option<String>,
     #[serde(default)]
     terminal_title_stripped: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 pub fn agents(machine: Option<&str>) -> anyhow::Result<Vec<Agent>> {
@@ -164,6 +168,7 @@ pub fn agents(machine: Option<&str>) -> anyhow::Result<Vec<Agent>> {
             title: raw
                 .terminal_title_stripped
                 .filter(|title| !title.is_empty()),
+            cwd: raw.cwd.filter(|cwd| !cwd.is_empty()),
         })
         .collect())
 }

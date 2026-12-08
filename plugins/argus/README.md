@@ -1,25 +1,22 @@
 # argus
 
-A herdr plugin that shows everything running on one board: your coding agents and your Docker containers, with whoever needs you at the top. Behind the board sits a full Docker workspace, a Rust rewrite of my LazyDocker fork with a live map of which containers talk to which.
+A herdr plugin with two screens. Agents lists every coding agent you have running, with whoever needs you at the top, and shows the selected agent's session as it happens: what you asked, what it thought, every tool call and its result. Docker is a Rust rewrite of my LazyDocker fork, with a live map of which containers talk to which.
 
 ```
- argus   1 Running   2 Docker                                                                          docker: default
- 3 agents  ● 1 working  ◆ 1 waiting on you   │   5 containers  ● 1 running  ◆ 2 need you              [-] 30m [+]
-                                                   -30m                              -15m                                now busy
-  ◆ reviewer          herdr/1       blocked 41s                ███████████████████████████████████████████████████▓▓  81%
-  ● claude            herdr/1       working 28m        █████████████████████████████████████████████████████████████  94%
-  ○ codex             herdr/1       idle 8m                                                                             0%
-── containers ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
-▸ ◆ shop-migrate-1    shop/migrate  exited 1 5m                                                    ████▓▓▓▓▓▓▓▓▓▓▓▓▓   5%
-  ◆ shop-api-1        shop/api      restarting 20s                                                                 ▓   0%
-  ● shop-db-1         shop/db       up 2h          █████████████████████████████████████████████████████████████████ 100%
-  ○ shop-worker-1     shop/worker   exited 12m             ████████████████████████████▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  48%
- shop-migrate-1 shop/migrate  shop/migrate:dev  Exited (1) 5 minutes ago
- [⏎] Logs  [r] Start  [d] Remove
- last 30m  agents worked 52m39s (1.8 at once)  ·  waited on you 41s over 1 handoff  ·  longest 41s (reviewer herdr/1)
+ argus   1 Agents   2 Docker                                                                     docker: default
+ 3 agents  ● 1 working  ◆ 1 waiting on you                                activity: last 30m  c show closed panes
+▸ ◆ Herd notification sound              blocked 41s │ Herd notification sound                           claude 6a0879ae
+    claude · herdr/1                    ━━━━━━━━━━━━ │ ~/code/diabhey/herdr · claude-opus-5-5 · 209 events
+  ● Fix copilot detection                 working 3m │ f everything   a every agent   e compact   / search   S digest
+    codex · experiments/1               ···━━━━━━━━━ │ 10:15 ❯ herd notification sound
+ ── recent sessions ──────────────────────────────── │       ✻ Find where sounds play
+  · Docs review request                       2h ago │ 10:15 ▸ Bash grep -rn sound src
+    cursor · ~/hive/evaligator-v2                    │         ⎿ src/sound.rs:1: Sound notifications
+                                                     │ 10:16 ⏺ Herdr plays two built-in sounds: done and request.
+ ⏎ Jump   p Pause   r Resume   d Close                    j/k select · J/K scroll · n next waiting · D docker · q close
 ```
 
-Herdr shows each agent's current status. Argus adds the history, and puts containers next to the agents because both are things you started and have to keep an eye on. A blocked agent and a crash-looping container are the same problem for you. Something stopped and is waiting for you to look.
+Herdr tells you an agent's status. Argus tells you what it's doing. A blocked agent shows the question it's stuck on without you switching panes, and a finished one shows its last reply.
 
 ## Install
 
@@ -42,7 +39,7 @@ Bind both entry points in `~/.config/herdr/config.toml`:
 key = "prefix+a"
 type = "plugin_action"
 command = "argus.board"
-description = "argus board"
+description = "argus agents"
 
 [[keys.command]]
 key = "prefix+d"
@@ -51,52 +48,74 @@ command = "argus.docker"
 description = "argus docker"
 ```
 
-`argus.board` opens a popup on the board. It closes when you jump to an agent. `argus.docker` opens a tab named `argus` on the Docker screen. Both are the same app, so `1` and `2` (or a click on the tab bar) switch screens in either one.
+`argus.board` opens a popup on the Agents screen. It closes when you jump to an agent. `argus.docker` opens a tab named `argus` on the Docker screen. Both are the same app, so `1` and `2` (or a click on the tab bar) switch screens in either one.
 
-To keep the board open next to your work, open it in a split: `herdr plugin pane open --plugin argus --entrypoint board --placement split`.
+To keep the Agents screen open next to your work, open it in a split: `herdr plugin pane open --plugin argus --entrypoint board --placement split`.
 
-## The board
+## The Agents screen
 
-Agents come first, then containers. Within each section, whatever needs you sorts to the top, longest wait first. The selection follows the most urgent lane until you move it, so opening the board and pressing Enter takes you to whoever has waited longest.
+The left side lists live agents, most urgent first: blocked, then done with output you haven't read, then working, then idle. Each row shows the agent's title, its status and how long it has held it, which agent and tab it is, and a sparkline of its status over the activity window. The selection follows the most urgent agent until you move it, so opening argus and pressing Enter takes you to whoever has waited longest.
 
-The same keys work on agents and containers. The action row under the board shows what applies to the selected lane, and every action there can also be clicked.
+The title comes from the session: Claude's generated title, a Cursor or Codex session's first prompt, or the pane's terminal title when argus can't find a transcript.
 
-| Key | Agent | Container |
-| --- | --- | --- |
-| `Enter` / click a selected row | Focus its pane | Open its live logs on the Docker screen |
-| `p` | Suspend with Ctrl+Z | Pause |
-| `r` | Bring back with `fg` | Unpause, start, or restart, depending on its state |
-| `d` / `Delete` | Close its pane | Stop it, or remove it once stopped |
+Under the live agents, "recent sessions" lists Claude, Codex and Cursor sessions from the last three days that no open pane is running. Select one to read it. `h` lists every session on disk instead. Closed panes stay hidden; press `c` to list them.
 
-`d` always asks first. Confirm with `y` or a click on `[y] Yes`. Cancel with `n` or `Esc`.
+Agents on your saved SSH machines get a section per machine, but only while the machine has agents. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known agents and its section says `unreachable, last known`. Transcripts stay on that machine, so the right side says so instead of showing one.
 
 | Key | Does |
 | --- | --- |
-| `↑` `↓` / `j` `k` / wheel | Select a lane |
-| `n` / `Tab` | Next lane waiting on you |
-| `+` `-` / click `[+]` `[-]` | Zoom the timeline from 5m to 24h |
+| `↑` `↓` / `j` `k` / wheel | Select an agent or session |
+| `Enter` / click a selected row | Focus the agent's pane |
+| `n` / `Tab` | Next agent waiting on you |
+| `p` | Suspend the agent with Ctrl+Z |
+| `r` | Bring it back with `fg` |
+| `d` / `Delete` | Close the agent's pane, or move a past session to the Trash. Asks first: `y` or a click on Yes |
+| `X` | Clean up old sessions |
+| `c` | Show or hide closed panes |
+| `h` | List every session, or only the last three days' |
+| `+` `-` | Zoom the sparklines from 5m to 24h |
 | `D` / `2` | Docker screen |
 | `q` / `Esc` | Close |
 
-Timeline cells: `█` working (agent) or up (container), `▓` needs you, `▒` done (finished, output unread), `▁` idle. Any needs-you time inside a cell wins it, so short waits stay visible when zoomed out.
+Pause works with agents that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
 
-### What "needs you" means
+### The session
 
-An agent needs you when it is blocked on a question or done with output you haven't read. "Waited on you" counts both, and a handoff is one stretch of waiting.
+The right side follows the selected agent's transcript and adds new lines as the agent writes them. `❯` is your prompt, `✻` the agent's reasoning, `▸` a tool call, `⎿` its result (red when it failed), and `⏺` a reply. Subagents' lines carry their name, such as `[Explore]`.
 
-A container needs you when it is unhealthy, restarting, dead, or exited with an error in the last hour. Exit codes 130, 137 and 143 come from `docker stop` and Ctrl+C, so they count as stopped, not failed, unless docker reports an OOM kill. After an hour a failure turns idle. Stopped containers stay on the board while their stop is inside the timeline window, then drop off.
+| Key | Does |
+| --- | --- |
+| `f` | Show everything, the conversation only, tool calls, or reasoning |
+| `a` | Show every agent, the main one, or one subagent at a time |
+| `e` | Expand: full reasoning, replies and tool output instead of the first lines |
+| `/` | Search. Keeps only matching lines. `Enter` keeps the search, `Esc` clears it |
+| `J` `K` / `PgUp` `PgDn` / wheel over it | Scroll. `F` goes back to following new lines |
+| `S` | Save a digest and copy it to the clipboard |
 
-Pause works with agents that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. Closing an agent's pane keeps its recorded timeline and any conversation history the agent saved.
+The digest is markdown for picking a session up somewhere else, such as a fresh session after a crash: what you asked, the longest reasoning, the commands it ran, the files it changed, its errors, and where it left off. Argus saves it to `digests/` in the plugin state directory.
 
-### Other machines
+Where argus finds each transcript:
 
-Agents on your saved SSH machines show up too, each machine in its own section under this one's agents. Add a machine with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. No restart needed. Disabling or removing the machine drops its section.
+| Agent | Transcript | How argus matches a pane to it |
+| --- | --- | --- |
+| Claude Code | `~/.claude/projects/<folder>/<id>.jsonl`, subagents in `<id>/subagents/` | Herdr reports the session id |
+| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | The newest session started in the pane's folder |
+| Cursor | `~/.cursor/projects/<folder>/agent-transcripts/<id>/<id>.jsonl`, subagents beside it | The newest transcript for the pane's folder |
 
-`p`, `r`, `d` and Enter work on those agents the same way, routed with `herdr --machine`. Enter focuses the pane on that machine but can't switch your herdr window to it, so argus stays open and tells you to pick the machine in the sidebar. Resume on another machine needs bash or zsh in the pane, because the job check for other shells reads local processes.
+Two Codex or Cursor panes in the same folder both show the newest session there, because neither tells herdr which session a pane runs. Codex rollouts can reach hundreds of megabytes, so for a file over 16 MB argus reads the last 16 MB and says so. Cursor stamps only your prompts, so its tool calls show the time of the prompt they answer, and its transcripts don't include tool results.
 
-A machine that stops answering keeps its last known agents, its section title says `unreachable, last known`, and the header names it. Argus retries every 15 seconds.
+### Cleaning up
 
-The journal only records this machine's server, so another machine's timeline starts when argus first sees it. Install argus on that machine too (`herdr --machine <label> plugin link /absolute/path/to/argus` once it's checked out and built there) to keep its own history and see its Docker.
+Transcripts pile up. My Codex sessions alone came to 1.4 GB. `d` on a past session moves its files to the Trash after you confirm. `X` offers three ages, 7, 30 and 90 days, each with how many sessions are older and their size, so you see what goes before anything moves. Pick one and confirm.
+
+Argus moves files to the Trash (`~/.Trash` on macOS, `~/.local/share/Trash/files` elsewhere) rather than deleting them, so you can put a session back. It never touches a session an open pane is running, and it only moves files under `~/.claude/projects`, `~/.codex/sessions` and `~/.cursor/projects`. For Claude that's the `.jsonl` and its folder of subagents, and for Cursor the session's whole folder. Age is when the transcript was last written. A Claude session in the Trash can't be resumed with `claude --resume` until you move it back.
+
+The same reader works from a shell:
+
+```sh
+argus sessions --days 7     # every session, newest first
+argus digest 6a0879ae       # a session's digest, by id or its first characters
+```
 
 ## The Docker screen
 
@@ -148,7 +167,7 @@ Placeholders are `{id}`, `{name}`, `{project}`, `{service}`, `{container}` (the 
 
 ## History
 
-An event hook appends every agent status change to a journal in the plugin state directory, so agent history exists even while argus is closed. Containers have no hook. Argus asks docker when each container started and stopped, which gives the current run a timeline, and records changes it sees while open. A container's earlier runs don't show.
+An event hook appends every agent status change to a journal in the plugin state directory, so the sparklines have history even while argus is closed.
 
 For a standup or a script, print the agent numbers as text:
 
@@ -167,11 +186,12 @@ Inside a plugin pane `--journal` defaults to `$HERDR_PLUGIN_STATE_DIR/journal.js
 | `open-pane.sh` | Action that opens the pane with the same name |
 | `record.sh` | Event hook for `pane.agent_status_changed`, `pane.moved` and `pane.closed`. Appends one JSON line with a timestamp and the server socket. Rotates at 1 MiB, keeping one old file. A `mkdir` lock covers the size check, rotation and append, because hooks run concurrently |
 | `src/main.rs` | Arguments, terminal setup, the tab bar, pollers and screen switching |
-| `src/board/` | The board. `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines, `containers.rs` polls docker and maps container state to board status |
+| `src/board/` | The Agents screen. `mod.rs` builds the list and handles keys, `view.rs` draws it, `trace.rs` lays out a session for the right side, `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines |
+| `src/sessions/` | Transcripts. `catalog.rs` finds Claude, Codex and Cursor sessions from each file's first and last few hundred kilobytes, `parse.rs` turns their lines into events and follows a file as it grows, `digest.rs` writes the markdown hand-off |
 | `src/workspace.rs` | The Docker screen and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
-Argus polls herdr once a second and docker every two seconds, each on its own thread, so a slow docker daemon never holds up agent status. Each saved SSH machine gets its own thread too, polling every three seconds, so a slow link only delays that machine. While the Docker screen is open it also runs `docker stats` every two seconds for the graphs. While docker is down it retries every ten seconds and the board says so.
+Argus polls herdr once a second on its own thread. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds; a scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes. The Docker screen refreshes its lists and runs `docker stats` every two seconds while it is showing.
 
 Pane ids repeat across herdr sessions, so the board keys every pane by its server socket as well as its id. When `summary` finds more than one session in the journal it prefixes each row with the session name, such as `work:herdr/1`. Moving a pane to another workspace gives it a new id, and the board hands the old id's history to the new one so the move doesn't double-count work.
 
@@ -180,5 +200,6 @@ This crate declares its own empty `[workspace]`, so herdr's root `cargo` command
 ```sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked preview -- --ignored --nocapture   # prints the board with sample data
+cargo test --locked print_board -- --ignored --nocapture       # the Agents screen with sample data
+cargo test --locked print_live_board -- --ignored --nocapture  # the same with this machine's agents and transcripts
 ```
