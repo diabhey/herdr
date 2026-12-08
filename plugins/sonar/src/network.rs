@@ -20,6 +20,18 @@ pub struct Network {
     pub own_address: Ipv4Addr,
     pub own_mac: Option<String>,
     pub gateway: Option<Ipv4Addr>,
+    /// The tunnel interface, when a VPN owns the default route and this
+    /// network is the Wi-Fi underneath it.
+    #[serde(default)]
+    pub vpn: Option<String>,
+    /// The router's MAC address. Two networks can share a subnet, but not a
+    /// router, so this is what tells home from a cafe.
+    #[serde(default)]
+    pub gateway_mac: Option<String>,
+    /// The Wi-Fi name, when macOS tells sonar. It hides the name from apps
+    /// without Location Services access, which usually includes this one.
+    #[serde(default)]
+    pub ssid: Option<String>,
 }
 
 impl Network {
@@ -59,16 +71,56 @@ fn output(program: &str, arguments: &[&str]) -> anyhow::Result<String> {
 
 /// Describe the network behind the default route.
 pub fn detect() -> anyhow::Result<Network> {
-    let Some((interface, gateway)) =
+    let Some((mut interface, mut gateway)) =
         parse_default_route(&output("route", &["-n", "get", "default"])?)
     else {
         bail!("This Mac isn't on a network. Join Wi-Fi, then scan again.");
     };
-    let Some((own_address, prefix, own_mac)) = parse_interface(&output("ifconfig", &[&interface])?)
-    else {
+    let mut details = output("ifconfig", &[&interface])?;
+    let mut vpn = None;
+    if is_tunnel(&details) {
+        // A VPN owns the default route. The Wi-Fi keeps a default route of its
+        // own, scoped to its interface, and that one leads to the local network.
+        let routes = parse_default_routes(&output("netstat", &["-rn", "-f", "inet"])?);
+        let Some((physical, physical_gateway)) = route_beside(&routes, &interface) else {
+            bail!(
+                "A VPN on {interface} is this Mac's only route, so sonar can't find the local network."
+            );
+        };
+        details = output("ifconfig", &[&physical])?;
+        if is_tunnel(&details) {
+            bail!(
+                "{interface} and {physical} are both VPN tunnels, so sonar can't find the local network."
+            );
+        }
+        vpn = Some(std::mem::replace(&mut interface, physical));
+        gateway = Some(physical_gateway);
+    }
+    let Some((own_address, prefix, own_mac)) = parse_interface(&details) else {
         bail!("{interface} has no IPv4 address. Reconnect Wi-Fi, then scan again.");
     };
-    build(interface, gateway, own_address, prefix, own_mac)
+    let mut network = build(interface, gateway, own_address, prefix, own_mac)?;
+    network.vpn = vpn;
+    // Traffic to anywhere goes through the router, so the kernel has its MAC.
+    if let Some(gateway) = network.gateway {
+        network.gateway_mac = parse_arp(&output("arp", &["-an"])?, &network)
+            .into_iter()
+            .find(|neighbour| neighbour.address == gateway)
+            .map(|neighbour| neighbour.mac);
+    }
+    network.ssid = output("ipconfig", &["getsummary", &network.interface])
+        .ok()
+        .and_then(|text| parse_ssid(&text));
+    Ok(network)
+}
+
+/// The `SSID : name` line of `ipconfig getsummary`, unless macOS redacted it.
+fn parse_ssid(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("SSID"))
+        .filter_map(|rest| rest.trim_start().strip_prefix(':'))
+        .map(|name| name.trim().to_owned())
+        .find(|name| !name.is_empty() && name != "<redacted>")
 }
 
 fn build(
@@ -85,6 +137,9 @@ fn build(
         own_address,
         own_mac,
         gateway,
+        vpn: None,
+        gateway_mac: None,
+        ssid: None,
     };
     network.base = Ipv4Addr::from(u32::from(own_address) & network.mask());
     if !own_address.is_private() {
@@ -113,6 +168,33 @@ fn parse_default_route(text: &str) -> Option<(String, Option<Ipv4Addr>)> {
     let interface = field("interface:")?;
     let gateway = field("gateway:").and_then(|value| value.parse().ok());
     Some((interface, gateway))
+}
+
+/// Every IPv4 default route in `netstat -rn -f inet`, as interface and gateway.
+/// A tunnel's gateway is a link (`link#26`), which gives `None`.
+fn parse_default_routes(text: &str) -> Vec<(String, Option<Ipv4Addr>)> {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .filter(|words| words.first() == Some(&"default"))
+        .filter_map(|words| Some(((*words.get(3)?).to_owned(), words.get(1)?.parse().ok())))
+        .collect()
+}
+
+/// The first default route that leaves through a router on an interface
+/// other than `tunnel`.
+fn route_beside(routes: &[(String, Option<Ipv4Addr>)], tunnel: &str) -> Option<(String, Ipv4Addr)> {
+    routes
+        .iter()
+        .filter(|(interface, _)| interface != tunnel)
+        .find_map(|(interface, gateway)| Some((interface.clone(), (*gateway)?)))
+}
+
+/// VPN tunnels are point-to-point links; `ifconfig` says so in the flags.
+fn is_tunnel(ifconfig_text: &str) -> bool {
+    ifconfig_text
+        .lines()
+        .next()
+        .is_some_and(|flags| flags.contains("POINTOPOINT"))
 }
 
 /// IPv4 address, prefix length and MAC from `ifconfig <interface>`.
@@ -259,6 +341,14 @@ mod tests {
     }
 
     #[test]
+    fn the_wifi_name_comes_from_ipconfig_unless_redacted() {
+        let named = "<dictionary> {\n  BSSID : 7c:10:c9:8a:bb:01\n  SSID : Attic 5G\n}\n";
+        assert_eq!(parse_ssid(named), Some("Attic 5G".to_owned()));
+        let hidden = "<dictionary> {\n  BSSID : <redacted>\n  SSID : <redacted>\n}\n";
+        assert_eq!(parse_ssid(hidden), None);
+    }
+
+    #[test]
     fn default_route_gives_interface_and_gateway() {
         let text = "   route to: default\n    gateway: 192.168.50.1\n  interface: en0\n      flags: <UP>\n";
         assert_eq!(
@@ -282,6 +372,41 @@ mod tests {
                 Some("a0:9a:8e:aa:bb:03".to_owned())
             ))
         );
+    }
+
+    #[test]
+    fn a_vpn_tunnel_is_told_apart_from_wifi() {
+        assert!(is_tunnel(
+            "utun8: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n\tinet 10.0.0.2 --> 10.0.0.2 netmask 0xffffffff\n"
+        ));
+        assert!(!is_tunnel(
+            "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.50.208 netmask 0xffffff00 broadcast 192.168.50.255\n"
+        ));
+    }
+
+    #[test]
+    fn the_wifi_route_is_found_beside_a_vpns_default_route() {
+        let text = "\
+Destination        Gateway            Flags               Netif Expire
+default            link#26            UCSg                utun8
+default            192.168.50.1       UGScIg                en0
+127                127.0.0.1          UCS                   lo0
+192.168.50         link#14            UCS                   en0      !
+";
+        let routes = parse_default_routes(text);
+        assert_eq!(
+            routes,
+            vec![
+                ("utun8".to_owned(), None),
+                ("en0".to_owned(), Some(Ipv4Addr::new(192, 168, 50, 1))),
+            ]
+        );
+        assert_eq!(
+            route_beside(&routes, "utun8"),
+            Some(("en0".to_owned(), Ipv4Addr::new(192, 168, 50, 1)))
+        );
+        // With the tunnel as the only way out there is no local network to scan.
+        assert_eq!(route_beside(&routes[..1], "utun8"), None);
     }
 
     #[test]

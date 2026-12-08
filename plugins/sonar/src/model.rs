@@ -40,6 +40,15 @@ impl Depth {
         }
     }
 
+    /// The `--depth` value that [`Depth::parse`] reads back.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Depth::Common => "common",
+            Depth::Top1000 => "top1000",
+            Depth::All => "all",
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Depth> {
         match text {
             "common" => Some(Depth::Common),
@@ -92,6 +101,9 @@ pub struct Device {
     pub unanswered: Option<Unanswered>,
     /// Depth of the scan the ports came from. `None` until one finishes.
     pub scanned: Option<Depth>,
+    /// The device replied to at least one probe, by accepting or refusing it.
+    #[serde(default)]
+    pub answered: bool,
     #[serde(skip)]
     pub status: Status,
 }
@@ -108,6 +120,17 @@ impl Device {
 
     pub fn port(&self, number: u16) -> Option<&Port> {
         self.ports.iter().find(|port| port.number == number)
+    }
+
+    /// Whether this device has replied to this Mac. Scans saved before
+    /// `answered` existed only show it through an open port or closed ones.
+    pub fn replied(&self) -> bool {
+        self.answered
+            || !self.ports.is_empty()
+            || self
+                .unanswered
+                .as_ref()
+                .is_some_and(|rest| rest.state == "closed")
     }
 
     /// Fill in what service detection learned. The first pass decides which
@@ -138,6 +161,83 @@ impl Device {
     }
 }
 
+/// Whether the Wi-Fi keeps its devices from reaching each other, judged from
+/// who replied to the scan. Cafes and hotels often turn this on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Isolation {
+    /// At least one device other than the router replied to this Mac.
+    Off { answered: usize, others: usize },
+    /// Other devices are there, and none replied to anything. A VPN that
+    /// blocks local traffic produces the same silence.
+    LooksOn { others: usize, behind_vpn: bool },
+    /// Only the router and this Mac were found, so there was nobody to test.
+    Unknown,
+}
+
+impl Isolation {
+    /// `None` until a scan has had every device's first pass, unless a reply
+    /// has already settled it.
+    pub fn judge(devices: &[Device], network: Option<&Network>) -> Option<Isolation> {
+        let network = network?;
+        let is_router = |device: &&Device| Some(device.address) == network.gateway;
+        let router_mac = devices
+            .iter()
+            .find(is_router)
+            .map(|device| device.mac.as_str());
+        let others: Vec<&Device> = devices
+            .iter()
+            .filter(|device| !is_router(device) && device.address != network.own_address)
+            .collect();
+        // Some networks have the router answer for every address. A reply from
+        // its MAC says nothing about the device behind it.
+        let answered = others
+            .iter()
+            .filter(|device| device.replied() && Some(device.mac.as_str()) != router_mac)
+            .count();
+        if answered > 0 {
+            return Some(Isolation::Off {
+                answered,
+                others: others.len(),
+            });
+        }
+        let waiting = devices.iter().any(|device| match device.status {
+            Status::Queued | Status::Scanning => true,
+            Status::Failed(_) => false,
+            _ => device.scanned.is_none(),
+        });
+        if waiting || devices.is_empty() {
+            return None;
+        }
+        Some(if others.is_empty() {
+            Isolation::Unknown
+        } else {
+            Isolation::LooksOn {
+                others: others.len(),
+                behind_vpn: network.vpn.is_some(),
+            }
+        })
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Isolation::Off { answered, others } => {
+                format!("Device isolation off: {answered} of {others} answered this Mac")
+            }
+            Isolation::LooksOn {
+                others,
+                behind_vpn: false,
+            } => format!("Device isolation looks on: none of {others} answered this Mac"),
+            Isolation::LooksOn {
+                others,
+                behind_vpn: true,
+            } => format!(
+                "Device isolation looks on, unless the VPN blocks local devices: none of {others} answered this Mac"
+            ),
+            Isolation::Unknown => "Device isolation unknown: no other devices found".to_owned(),
+        }
+    }
+}
+
 /// The last scan, kept under the plugin state directory so the grid has
 /// something to show the moment it opens.
 #[derive(Default, Serialize, Deserialize)]
@@ -164,5 +264,137 @@ impl Saved {
         }
         let text = serde_json::to_string_pretty(self)?;
         std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> Network {
+        Network {
+            interface: "en0".to_owned(),
+            base: Ipv4Addr::new(192, 168, 50, 0),
+            prefix: 24,
+            own_address: Ipv4Addr::new(192, 168, 50, 208),
+            own_mac: None,
+            gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+            vpn: None,
+            gateway_mac: None,
+            ssid: None,
+        }
+    }
+
+    fn device(last_octet: u8, mac: &str, answered: bool) -> Device {
+        Device {
+            address: Ipv4Addr::new(192, 168, 50, last_octet),
+            mac: mac.to_owned(),
+            vendor: String::new(),
+            hostname: String::new(),
+            ports: Vec::new(),
+            unanswered: None,
+            scanned: Some(Depth::Common),
+            answered,
+            status: Status::Settled,
+        }
+    }
+
+    fn router() -> Device {
+        device(1, "7c:10:c9:8a:bb:01", true)
+    }
+
+    fn this_mac() -> Device {
+        device(208, "3a:04:f4:aa:bb:06", true)
+    }
+
+    #[test]
+    fn one_reply_from_another_device_means_isolation_is_off() {
+        let devices = [
+            router(),
+            device(50, "4c:56:9d:0f:bb:04", false),
+            device(53, "ce:7f:6c:aa:bb:07", true),
+            this_mac(),
+        ];
+        assert_eq!(
+            Isolation::judge(&devices, Some(&home())),
+            Some(Isolation::Off {
+                answered: 1,
+                others: 2
+            })
+        );
+    }
+
+    #[test]
+    fn silent_neighbours_mean_isolation_looks_on() {
+        let devices = [
+            router(),
+            device(50, "4c:56:9d:0f:bb:04", false),
+            device(53, "ce:7f:6c:aa:bb:07", false),
+            this_mac(),
+        ];
+        assert_eq!(
+            Isolation::judge(&devices, Some(&home())),
+            Some(Isolation::LooksOn {
+                others: 2,
+                behind_vpn: false
+            })
+        );
+    }
+
+    #[test]
+    fn replies_from_the_routers_own_mac_do_not_count() {
+        // The router answers for .50, so the reply proves nothing about .50.
+        let devices = [router(), device(50, "7c:10:c9:8a:bb:01", true), this_mac()];
+        assert_eq!(
+            Isolation::judge(&devices, Some(&home())),
+            Some(Isolation::LooksOn {
+                others: 1,
+                behind_vpn: false
+            })
+        );
+    }
+
+    #[test]
+    fn silence_behind_a_vpn_is_reported_with_that_caveat() {
+        let network = Network {
+            vpn: Some("utun8".to_owned()),
+            ..home()
+        };
+        let devices = [router(), device(50, "4c:56:9d:0f:bb:04", false), this_mac()];
+        let verdict = Isolation::judge(&devices, Some(&network)).unwrap();
+        assert_eq!(
+            verdict,
+            Isolation::LooksOn {
+                others: 1,
+                behind_vpn: true
+            }
+        );
+        assert!(
+            verdict
+                .describe()
+                .contains("unless the VPN blocks local devices")
+        );
+    }
+
+    #[test]
+    fn the_router_and_this_mac_alone_cannot_settle_it() {
+        assert_eq!(
+            Isolation::judge(&[router(), this_mac()], Some(&home())),
+            Some(Isolation::Unknown)
+        );
+    }
+
+    #[test]
+    fn silence_is_not_judged_until_every_device_has_been_scanned() {
+        let mut queued = device(53, "ce:7f:6c:aa:bb:07", false);
+        queued.status = Status::Queued;
+        let devices = [
+            router(),
+            device(50, "4c:56:9d:0f:bb:04", false),
+            queued,
+            this_mac(),
+        ];
+        assert_eq!(Isolation::judge(&devices, Some(&home())), None);
+        assert_eq!(Isolation::judge(&devices, None), None);
     }
 }

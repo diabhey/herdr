@@ -1,24 +1,31 @@
 //! A scan, run off the UI thread. Progress comes back as [`Update`] messages.
 //!
+//! A network scan reports each device the moment it shows up and starts on its
+//! ports straight away, while the sweep for more devices is still running.
+//!
 //! Each device is scanned in two passes. The first finds its open ports, which
 //! takes seconds on a device that answers. The second asks each open port what
-//! runs there, which takes most of a minute. Every device gets its first pass
-//! before any second pass starts, so the grid fills in early.
+//! runs there, which takes most of a minute. First passes go ahead of second
+//! passes in the queue, so the grid fills in early.
 
 use crate::model::{Depth, Port};
 use crate::network::{self, Network, Vendors};
 use crate::nmap::{self, Canceller, HostScan, Stop};
 use crate::reach::{self, Reach};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 /// Devices scanned at once. More than this and home routers start dropping probes.
 const PARALLEL_DEVICES: usize = 4;
+/// How often to look for new devices while the sweep runs.
+const LOOK_EVERY: Duration = Duration::from_millis(300);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Target {
     /// Find every device on the network, then scan each one.
     Network,
@@ -26,35 +33,55 @@ pub enum Target {
     Device(Ipv4Addr),
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Found {
     pub address: Ipv4Addr,
     pub mac: String,
     pub vendor: String,
 }
 
+/// Scans run in a background process write these to a log, one JSON object
+/// per line, and the grid reads them back.
+#[derive(Serialize, Deserialize)]
 pub enum Update {
+    /// The first message of a scan. A grid that opens while the scan runs
+    /// learns from it what the scan is doing.
+    Began(Depth, Target),
     Network(Network),
-    /// The sweep finished; these are the devices about to be scanned.
-    Found(Vec<Found>),
+    /// A device showed up on the network. Its port scan is already queued.
+    Seen(Found),
+    /// The sweep is over. These are all the devices on the network, so any
+    /// other device on screen has left.
+    Swept(Vec<Ipv4Addr>),
     Started(Ipv4Addr),
     /// The first pass found this device's open ports. `Finished` follows.
     Ports(Ipv4Addr, HostScan),
     /// The device is done. Carries what service detection learned about its
     /// open ports, or the sentence to show if either pass failed.
     Finished(Ipv4Addr, Result<Vec<Port>, String>),
-    /// The scan is over. Carries the reason if it couldn't run.
-    Done(Option<String>),
-    /// A port ping came back. Independent of any scan.
+    /// The scan is over. Carries the reason if it couldn't run, and whether
+    /// someone stopped it.
+    Done {
+        error: Option<String>,
+        stopped: bool,
+    },
+    /// A port ping came back. Independent of any scan, so never logged.
+    #[serde(skip)]
     Pinged(Ipv4Addr, u16, Reach),
 }
 
-/// Start a scan on a background thread. The last message is always `Done`.
+/// Start a scan on a background thread. The first message is always
+/// `Began` and the last is always `Done`.
 pub fn start(depth: Depth, target: Target, updates: Sender<Update>) -> Canceller {
     let canceller = Canceller::default();
     let worker = canceller.clone();
     std::thread::spawn(move || {
+        let _ = updates.send(Update::Began(depth, target));
         let error = run(depth, target, &updates, &worker).err();
-        let _ = updates.send(Update::Done(error));
+        let _ = updates.send(Update::Done {
+            error,
+            stopped: worker.stopped(),
+        });
     });
     canceller
 }
@@ -77,44 +104,100 @@ fn run(
         nmap::binary().ok_or("nmap isn't installed. Run `brew install nmap`, then scan again.")?;
     let network = network::detect().map_err(|error| format!("{error:#}"))?;
     let _ = updates.send(Update::Network(network.clone()));
+    let stopped = || canceller.stopped();
+    let work = |job| run_job(job, &binary, depth, updates, canceller);
 
-    let addresses: Vec<Ipv4Addr> = match target {
+    match target {
         Target::Network => {
-            match nmap::run(&binary, &["-sn", "-T4", &network.cidr()], canceller) {
-                Ok(_) => {}
-                Err(Stop::Cancelled) => return Ok(()),
-                Err(Stop::Failed(message)) => return Err(message),
-            }
-            let vendors = Vendors::load(&binary);
-            let found: Vec<Found> = network::neighbours(&network)
-                .map_err(|error| format!("{error:#}"))?
-                .into_iter()
-                .map(|neighbour| Found {
+            let pool = Pool::new(VecDeque::new());
+            std::thread::scope(|scope| {
+                for _ in 0..PARALLEL_DEVICES {
+                    scope.spawn(|| pool.work(&stopped, &work));
+                }
+                let swept = sweep(&binary, &network, updates, canceller, &pool);
+                // The scan threads wait for more devices until the pool closes.
+                pool.close();
+                swept
+            })
+        }
+        Target::Device(address) if network.contains(address) => {
+            drain(
+                PARALLEL_DEVICES,
+                VecDeque::from([Job::Ports(address)]),
+                stopped,
+                work,
+            );
+            Ok(())
+        }
+        Target::Device(address) => Err(format!(
+            "{address} isn't on {}. Press s to scan this network.",
+            network.cidr()
+        )),
+    }
+}
+
+/// Find every device on the network, reporting and queueing each one the
+/// moment it shows up.
+///
+/// Without root nmap can't send ARP itself, but each probe of its ping sweep
+/// makes the kernel resolve the address. So while the sweep runs, this reads
+/// the ARP table over and over and picks out the new arrivals.
+fn sweep(
+    binary: &Path,
+    network: &Network,
+    updates: &Sender<Update>,
+    canceller: &Canceller,
+    pool: &Pool,
+) -> Result<(), String> {
+    let vendors = Vendors::load(binary);
+    let cidr = network.cidr();
+    let mut seen: Vec<Ipv4Addr> = Vec::new();
+    let outcome = std::thread::scope(|scope| {
+        let pings = scope.spawn(|| nmap::run(binary, &["-sn", "-T4", &cidr], canceller));
+        loop {
+            // Read the table once more after the sweep ends, to catch the last replies.
+            let last_look = pings.is_finished();
+            let neighbours = match network::neighbours(network) {
+                Ok(neighbours) => neighbours,
+                Err(error) => {
+                    canceller.stop();
+                    return Err(Stop::Failed(format!("{error:#}")));
+                }
+            };
+            for neighbour in neighbours {
+                if seen.contains(&neighbour.address) {
+                    continue;
+                }
+                seen.push(neighbour.address);
+                let _ = updates.send(Update::Seen(Found {
                     vendor: vendors.lookup(&neighbour.mac),
                     address: neighbour.address,
                     mac: neighbour.mac,
-                })
-                .collect();
-            let addresses = found.iter().map(|device| device.address).collect();
-            let _ = updates.send(Update::Found(found));
-            addresses
+                }));
+                pool.add(Job::Ports(neighbour.address));
+            }
+            if last_look {
+                break;
+            }
+            std::thread::sleep(LOOK_EVERY);
         }
-        Target::Device(address) if network.contains(address) => vec![address],
-        Target::Device(address) => {
-            return Err(format!(
-                "{address} isn't on {}. Press s to scan this network.",
-                network.cidr()
-            ));
+        pings
+            .join()
+            .unwrap_or_else(|_| Err(Stop::Failed("The device sweep crashed.".to_owned())))
+            .map(|_| ())
+    });
+    match outcome {
+        Ok(()) => {
+            let _ = updates.send(Update::Swept(seen));
+            Ok(())
         }
-    };
-
-    drain(
-        PARALLEL_DEVICES,
-        addresses.into_iter().map(Job::Ports).collect(),
-        || canceller.stopped(),
-        |job| run_job(job, &binary, depth, updates, canceller),
-    );
-    Ok(())
+        Err(Stop::Cancelled) => Ok(()),
+        Err(Stop::Failed(message)) => {
+            // Port scans may already be running; a failed sweep ends them too.
+            canceller.stop();
+            Err(message)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -176,54 +259,113 @@ fn run_job(
 struct Queue {
     waiting: VecDeque<Job>,
     running: usize,
+    /// More jobs may still arrive from outside, so idle threads should wait.
+    open: bool,
 }
 
-/// Run jobs on `threads` threads until none are left or `stopped` says to
-/// quit. A job's follow-up joins the back of the queue, behind every job that
-/// was already waiting.
+impl Queue {
+    /// First passes go ahead of every waiting second pass, so a device that
+    /// shows up late still gets its ports on the grid before the slow work.
+    fn add(&mut self, job: Job) {
+        let position = match job {
+            Job::Ports(_) => self
+                .waiting
+                .iter()
+                .position(|waiting| matches!(waiting, Job::Identify(..)))
+                .unwrap_or(self.waiting.len()),
+            Job::Identify(..) => self.waiting.len(),
+        };
+        self.waiting.insert(position, job);
+    }
+}
+
+/// The jobs of one scan, shared by its threads.
+struct Pool {
+    queue: Mutex<Queue>,
+    /// Signalled when a job arrives or ends, or the pool closes.
+    changed: Condvar,
+}
+
+impl Pool {
+    /// A pool that stays open for more jobs until [`Pool::close`].
+    fn new(jobs: VecDeque<Job>) -> Pool {
+        Pool {
+            queue: Mutex::new(Queue {
+                waiting: jobs,
+                running: 0,
+                open: true,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn add(&self, job: Job) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(job);
+        self.changed.notify_all();
+    }
+
+    /// No more jobs will arrive from outside. Threads finish what is queued,
+    /// follow-ups included, and then return.
+    fn close(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open = false;
+        self.changed.notify_all();
+    }
+
+    /// Run jobs until none are left and none can arrive, or `stopped` says to
+    /// quit. A job's follow-up goes back into the queue.
+    fn work(&self, stopped: &impl Fn() -> bool, run_job: &impl Fn(Job) -> Option<Job>) {
+        loop {
+            let job = {
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if stopped() {
+                        return;
+                    }
+                    if let Some(job) = queue.waiting.pop_front() {
+                        queue.running += 1;
+                        break job;
+                    }
+                    // Nothing waiting and nobody left to add more.
+                    if queue.running == 0 && !queue.open {
+                        return;
+                    }
+                    queue = self
+                        .changed
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let follow_up = run_job(job);
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.running -= 1;
+            if let Some(job) = follow_up {
+                queue.add(job);
+            }
+            drop(queue);
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Run a fixed set of jobs on `threads` threads until none are left or
+/// `stopped` says to quit.
 fn drain(
     threads: usize,
     jobs: VecDeque<Job>,
     stopped: impl Fn() -> bool + Sync,
     run_job: impl Fn(Job) -> Option<Job> + Sync,
 ) {
-    let queue = Mutex::new(Queue {
-        waiting: jobs,
-        running: 0,
-    });
-    // Signalled whenever a job ends, since that can add a job or end the scan.
-    let job_ended = Condvar::new();
+    let pool = Pool::new(jobs);
+    pool.close();
     std::thread::scope(|scope| {
         for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let job = {
-                        let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        loop {
-                            if stopped() {
-                                return;
-                            }
-                            if let Some(job) = queue.waiting.pop_front() {
-                                queue.running += 1;
-                                break job;
-                            }
-                            // Nothing waiting and nobody left to add more.
-                            if queue.running == 0 {
-                                return;
-                            }
-                            queue = job_ended
-                                .wait(queue)
-                                .unwrap_or_else(PoisonError::into_inner);
-                        }
-                    };
-                    let follow_up = run_job(job);
-                    let mut queue = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    queue.running -= 1;
-                    queue.waiting.extend(follow_up);
-                    drop(queue);
-                    job_ended.notify_all();
-                }
-            });
+            scope.spawn(|| pool.work(&stopped, &run_job));
         }
     });
 }
@@ -297,6 +439,63 @@ mod tests {
                 ran.contains(&Job::Identify(address(octet), vec![80])),
                 "{ran:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_late_device_gets_its_first_pass_before_waiting_second_passes() {
+        let mut queue = Queue {
+            waiting: VecDeque::from([
+                Job::Ports(address(1)),
+                Job::Identify(address(2), vec![80]),
+                Job::Identify(address(3), vec![80]),
+            ]),
+            running: 0,
+            open: true,
+        };
+        queue.add(Job::Ports(address(9)));
+        queue.add(Job::Identify(address(4), vec![80]));
+        assert_eq!(
+            Vec::from(queue.waiting),
+            [
+                Job::Ports(address(1)),
+                Job::Ports(address(9)),
+                Job::Identify(address(2), vec![80]),
+                Job::Identify(address(3), vec![80]),
+                Job::Identify(address(4), vec![80]),
+            ]
+        );
+    }
+
+    #[test]
+    fn threads_wait_for_devices_that_show_up_later_until_the_pool_closes() {
+        let ran = Mutex::new(Vec::new());
+        let pool = Pool::new(VecDeque::new());
+        std::thread::scope(|scope| {
+            for _ in 0..PARALLEL_DEVICES {
+                scope.spawn(|| {
+                    pool.work(&|| false, &|job| {
+                        let follow_up = pretend_scan(&job);
+                        ran.lock().unwrap().push(job);
+                        follow_up
+                    })
+                });
+            }
+            // The queue is empty between arrivals, and the threads must not leave.
+            pool.add(Job::Ports(address(1)));
+            std::thread::sleep(Duration::from_millis(30));
+            pool.add(Job::Ports(address(3)));
+            pool.close();
+        });
+        let ran = ran.into_inner().unwrap();
+        assert_eq!(ran.len(), 4, "{ran:?}");
+        for job in [
+            Job::Ports(address(1)),
+            Job::Identify(address(1), vec![80]),
+            Job::Ports(address(3)),
+            Job::Identify(address(3), vec![80]),
+        ] {
+            assert!(ran.contains(&job), "{ran:?}");
         }
     }
 

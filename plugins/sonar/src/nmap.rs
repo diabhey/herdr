@@ -1,6 +1,7 @@
 //! Run nmap and read its grepable output.
 
 use crate::model::{Depth, Port, Unanswered};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -116,11 +117,14 @@ pub fn run(binary: &Path, arguments: &[&str], canceller: &Canceller) -> Result<S
 }
 
 /// What a port scan learned about one device.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostScan {
     pub hostname: String,
     pub ports: Vec<Port>,
     pub unanswered: Option<Unanswered>,
+    /// The device replied to at least one probe, by accepting or refusing it.
+    /// A device that only drops probes never sets this.
+    pub answered: bool,
 }
 
 /// First pass: a TCP connect scan that only finds which ports are open. Service
@@ -199,6 +203,9 @@ pub fn parse_host(text: &str) -> Result<HostScan, String> {
             }
         } else if let Some(ports) = field.strip_prefix("Ports: ") {
             scan.ports = ports.split(", ").filter_map(parse_port).collect();
+            scan.answered |= ports
+                .split(", ")
+                .any(|entry| matches!(entry.trim().split('/').nth(1), Some("open" | "closed")));
         } else if let Some(ignored) = field.strip_prefix("Ignored State: ") {
             scan.unanswered = ignored.split_once(" (").and_then(|(state, count)| {
                 Some(Unanswered {
@@ -206,6 +213,7 @@ pub fn parse_host(text: &str) -> Result<HostScan, String> {
                     count: count.trim_end_matches(')').parse().ok()?,
                 })
             });
+            scan.answered |= ignored.starts_with("closed ");
         } else if field.trim() == "Status: Timeout" {
             return Err("nmap gave up on this device. Try a shallower depth.".to_owned());
         }
@@ -289,6 +297,18 @@ Host: 192.168.50.1 (ZenWiFi_XT8-AB01)\tPorts: 8443/open/tcp//ssl|https-alt?///, 
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_refusal_counts_as_an_answer_and_silence_does_not() {
+        let refused_everything = "Host: 192.168.50.9 ()\tStatus: Up\tIgnored State: closed (100)\n";
+        assert!(parse_host(refused_everything).unwrap().answered);
+        let refused_one =
+            "Host: 192.168.50.9 ()\tPorts: 22/closed/tcp//ssh///\tIgnored State: filtered (99)\n";
+        let scan = parse_host(refused_one).unwrap();
+        assert!(scan.answered && scan.ports.is_empty());
+        let silent = "Host: 192.168.50.9 ()\tStatus: Up\tIgnored State: filtered (100)\n";
+        assert!(!parse_host(silent).unwrap().answered);
     }
 
     #[test]

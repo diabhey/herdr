@@ -1,11 +1,13 @@
 //! The grid: devices down the side, every port anyone has open across the
 //! top. A lit cell is an open port, so one glance compares the whole network.
 
-use crate::model::{Depth, Device, Port, Saved, Status};
+use crate::background::{Files, Follower};
+use crate::model::{Depth, Device, Isolation, Port, Saved, Status};
 use crate::network::Network;
 use crate::nmap::Canceller;
 use crate::reach::Reach;
 use crate::scan::{self, Update};
+use crate::store::{self, Entry, Store};
 use crate::{ports, theme};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -15,7 +17,6 @@ use ratatui::widgets::{Paragraph, Wrap};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
@@ -33,6 +34,7 @@ enum Action {
     Stop,
     Ping,
     OpenUrl,
+    Networks,
     Close,
 }
 
@@ -43,6 +45,8 @@ enum Target {
     Cell(usize, usize),
     Column(usize),
     Action(Action),
+    /// A row of the networks list.
+    Network(usize),
 }
 
 #[derive(Default)]
@@ -71,8 +75,16 @@ enum Phase {
     Ports,
 }
 
+/// How to stop the scan that is running.
+enum Handle {
+    /// A scan on a thread of this process.
+    Thread(Canceller),
+    /// A scan in a background worker that outlives this process.
+    Worker(Files),
+}
+
 struct Running {
-    canceller: Canceller,
+    handle: Handle,
     depth: Depth,
     phase: Phase,
     done: usize,
@@ -82,6 +94,12 @@ struct Running {
 struct Notice {
     text: String,
     error: bool,
+}
+
+/// The list of saved scans, one per network, open over the grid.
+struct Picker {
+    entries: Vec<Entry>,
+    row: usize,
 }
 
 /// The last port ping. The detail panel shows it while the cursor is on
@@ -108,14 +126,25 @@ pub struct App {
     notice: Option<Notice>,
     ping: Option<Ping>,
     hits: Hits,
-    state_path: Option<PathBuf>,
+    /// Saved scans, one per network.
+    store: Option<Store>,
+    /// Whether this process saves the scans it runs. A grid whose scans run
+    /// in a background worker leaves saving to the worker.
+    saves: bool,
+    /// The network this Mac is on, when known. The grid may show another.
+    here: Option<Network>,
+    picker: Option<Picker>,
     updates: Sender<Update>,
+    /// Set when scans run in a background worker instead of on a thread.
+    background: Option<Files>,
+    /// The log of the background scan on screen.
+    follower: Option<Follower>,
     spinner: usize,
     now: i64,
 }
 
 impl App {
-    pub fn new(saved: Saved, state_path: Option<PathBuf>, updates: Sender<Update>) -> App {
+    pub fn new(saved: Saved, store: Option<Store>, updates: Sender<Update>) -> App {
         let mut app = App {
             network: saved.network,
             devices: saved.devices,
@@ -130,13 +159,37 @@ impl App {
             notice: None,
             ping: None,
             hits: Hits::default(),
-            state_path,
+            store,
+            saves: true,
+            here: None,
+            picker: None,
             updates,
+            background: None,
+            follower: None,
             spinner: 0,
             now: 0,
         };
         app.refresh_columns();
         app
+    }
+
+    /// The network this Mac is on now, so the bar can say when the grid
+    /// shows another one.
+    pub fn set_here(&mut self, network: Option<Network>) {
+        self.here = network;
+    }
+
+    /// Put a saved scan on screen in place of the one there.
+    fn show(&mut self, saved: Saved) {
+        self.network = saved.network;
+        self.devices = saved.devices;
+        self.finished_at = saved.finished_at;
+        self.row = 0;
+        self.column = 0;
+        self.row_offset = 0;
+        self.column_offset = 0;
+        self.ping = None;
+        self.refresh_columns();
     }
 
     pub fn set_depth(&mut self, depth: Depth) {
@@ -155,11 +208,65 @@ impl App {
             .map(|notice| notice.text.as_str())
     }
 
+    /// Run scans in a background worker that keeps going after this process
+    /// exits, and pick up the one already running, if any. The worker saves
+    /// the scan, so this process no longer does.
+    pub fn run_in_background(&mut self, files: Files) {
+        self.saves = false;
+        // Its log replays from `Began`, which marks the scan as running.
+        self.follower = files.follow();
+        self.background = Some(files);
+    }
+
+    /// Apply whatever the background worker has logged since the last call.
+    /// Returns whether anything arrived.
+    pub fn poll(&mut self) -> bool {
+        let Some(follower) = &mut self.follower else {
+            return false;
+        };
+        let read = follower.read();
+        if follower.done() {
+            self.follower = None;
+        }
+        match read {
+            Ok(updates) if updates.is_empty() => false,
+            Ok(updates) => {
+                for update in updates {
+                    self.receive(update);
+                }
+                true
+            }
+            Err(error) => {
+                self.follower = None;
+                self.running = None;
+                self.show_error(format!("Lost track of the background scan: {error:#}"));
+                true
+            }
+        }
+    }
+
     pub fn start(&mut self, target: scan::Target) {
         if self.running.is_some() {
             return;
         }
         self.notice = None;
+        let handle = match &self.background {
+            Some(files) => match files.spawn(self.depth, target) {
+                Ok(follower) => {
+                    self.follower = Some(follower);
+                    Handle::Worker(files.clone())
+                }
+                Err(error) => {
+                    self.show_error(format!("Couldn't start the scan: {error:#}"));
+                    return;
+                }
+            },
+            None => Handle::Thread(scan::start(self.depth, target, self.updates.clone())),
+        };
+        self.begin(self.depth, target, handle);
+    }
+
+    fn begin(&mut self, depth: Depth, target: scan::Target, handle: Handle) {
         let (phase, total) = match target {
             scan::Target::Network => (Phase::Finding, 0),
             scan::Target::Device(address) => {
@@ -170,18 +277,38 @@ impl App {
             }
         };
         self.running = Some(Running {
-            canceller: scan::start(self.depth, target, self.updates.clone()),
-            depth: self.depth,
+            handle,
+            depth,
             phase,
             done: 0,
             total,
         });
     }
 
-    /// Kill any running nmap. The scan thread answers with `Update::Done`.
+    /// Stop the scan. It answers with `Update::Done`.
     pub fn stop(&mut self) {
-        if let Some(running) = &self.running {
-            running.canceller.stop();
+        let outcome = match self.running.as_ref().map(|running| &running.handle) {
+            Some(Handle::Thread(canceller)) => {
+                canceller.stop();
+                Ok(())
+            }
+            Some(Handle::Worker(files)) => files.request_stop(),
+            None => Ok(()),
+        };
+        if let Err(error) = outcome {
+            self.show_error(format!("Couldn't stop the scan: {error:#}"));
+        }
+    }
+
+    /// Stop a scan running on a thread of this process, which is about to
+    /// exit. A background scan keeps going.
+    pub fn stop_threads(&mut self) {
+        if let Some(Running {
+            handle: Handle::Thread(canceller),
+            ..
+        }) = &self.running
+        {
+            canceller.stop();
         }
     }
 
@@ -197,43 +324,64 @@ impl App {
 
     pub fn receive(&mut self, update: Update) {
         match update {
-            Update::Network(network) => self.network = Some(network),
-            Update::Found(found) => {
+            // A scan this process started is already running. Otherwise this
+            // is a background scan that was running when the grid opened.
+            Update::Began(depth, target) => {
+                if self.running.is_none()
+                    && let Some(files) = &self.background
+                {
+                    let handle = Handle::Worker(files.clone());
+                    self.depth = depth;
+                    self.notice = None;
+                    self.begin(depth, target, handle);
+                }
+            }
+            Update::Network(network) => {
+                // A scan of another network than the one on screen starts from
+                // that network's own last scan, never on top of this one.
+                let same = self
+                    .network
+                    .as_ref()
+                    .is_some_and(|shown| store::same_network(shown, &self.devices, &network));
+                if !same {
+                    let saved = self
+                        .store
+                        .as_ref()
+                        .and_then(|store| store.find(&network))
+                        .unwrap_or_default();
+                    self.show(saved);
+                }
+                self.network = Some(network.clone());
+                self.here = Some(network);
+            }
+            Update::Seen(found) => {
                 let selected = self.devices.get(self.row).map(|device| device.address);
-                let previous = std::mem::take(&mut self.devices);
-                self.devices = found
-                    .into_iter()
-                    .map(|found| {
-                        // Keep the last results on screen until the rescan lands, but
-                        // only when the address still belongs to the same device.
-                        let kept = previous.iter().find(|device| {
-                            device.address == found.address && device.mac == found.mac
-                        });
-                        Device {
-                            address: found.address,
-                            mac: found.mac,
-                            vendor: found.vendor,
-                            hostname: kept
-                                .map(|device| device.hostname.clone())
-                                .unwrap_or_default(),
-                            ports: kept.map(|device| device.ports.clone()).unwrap_or_default(),
-                            unanswered: kept.and_then(|device| device.unanswered.clone()),
-                            scanned: kept.and_then(|device| device.scanned),
-                            status: Status::Queued,
-                        }
-                    })
-                    .collect();
-                self.devices.sort_by_key(|device| device.address);
-                self.row = selected
-                    .and_then(|address| {
-                        self.devices
-                            .iter()
-                            .position(|device| device.address == address)
-                    })
-                    .unwrap_or(0);
+                // Keep the last results on screen until the rescan lands, but
+                // only when the address still belongs to the same device.
+                match self.device_mut(found.address) {
+                    Some(device) if device.mac == found.mac => {
+                        device.vendor = found.vendor;
+                        device.status = Status::Queued;
+                    }
+                    Some(device) => *device = queued_device(found),
+                    None => {
+                        self.devices.push(queued_device(found));
+                        self.devices.sort_by_key(|device| device.address);
+                    }
+                }
+                self.select(selected);
+                if let Some(running) = &mut self.running {
+                    running.total += 1;
+                }
+                self.refresh_columns();
+            }
+            Update::Swept(present) => {
+                let selected = self.devices.get(self.row).map(|device| device.address);
+                self.devices
+                    .retain(|device| present.contains(&device.address));
+                self.select(selected);
                 if let Some(running) = &mut self.running {
                     running.phase = Phase::Ports;
-                    running.total = self.devices.len();
                 }
                 self.refresh_columns();
             }
@@ -251,6 +399,7 @@ impl App {
                     device.ports = scan.ports;
                     device.unanswered = scan.unanswered;
                     device.scanned = depth;
+                    device.answered = scan.answered;
                     device.status = Status::Identifying;
                 }
                 self.refresh_columns();
@@ -269,11 +418,8 @@ impl App {
                     running.done += 1;
                 }
             }
-            Update::Done(error) => {
-                let stopped = self
-                    .running
-                    .take()
-                    .is_some_and(|running| running.canceller.stopped());
+            Update::Done { error, stopped } => {
+                self.running = None;
                 for device in &mut self.devices {
                     if matches!(
                         device.status,
@@ -308,18 +454,36 @@ impl App {
     }
 
     fn save(&mut self) {
-        let Some(path) = &self.state_path else { return };
+        let Some(store) = self.store.as_ref().filter(|_| self.saves) else {
+            return;
+        };
+        // A scan that couldn't find the network has nothing to save.
+        if self.network.is_none() {
+            return;
+        }
         let saved = Saved {
             network: self.network.clone(),
             devices: self.devices.clone(),
             finished_at: self.finished_at,
         };
-        if let Err(error) = saved.save(path) {
+        if let Err(error) = store.save(&saved) {
             // A scan error is the more useful thing to show; don't replace it.
             if self.error().is_none() {
                 self.show_error(format!("Couldn't save the scan: {error:#}"));
             }
         }
+    }
+
+    /// Put the cursor back on the device it was on after rows moved.
+    fn select(&mut self, address: Option<Ipv4Addr>) {
+        self.row = address
+            .and_then(|address| {
+                self.devices
+                    .iter()
+                    .position(|device| device.address == address)
+            })
+            .unwrap_or(self.row)
+            .min(self.devices.len().saturating_sub(1));
     }
 
     fn device_mut(&mut self, address: Ipv4Addr) -> Option<&mut Device> {
@@ -390,6 +554,10 @@ impl App {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return true;
         }
+        if self.picker.is_some() {
+            self.picker_key(key.code);
+            return false;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.perform(Action::Close),
             KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
@@ -402,6 +570,75 @@ impl App {
             KeyCode::Char('x') => self.perform(Action::Stop),
             KeyCode::Char('p') => self.perform(Action::Ping),
             KeyCode::Char('o') | KeyCode::Enter => self.perform(Action::OpenUrl),
+            KeyCode::Char('n') => self.perform(Action::Networks),
+            _ => false,
+        }
+    }
+
+    fn picker_key(&mut self, code: KeyCode) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let last = picker.entries.len().saturating_sub(1);
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => picker.row = picker.row.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => picker.row = (picker.row + 1).min(last),
+            KeyCode::Enter | KeyCode::Char('o') => {
+                let row = picker.row;
+                self.open_network(row);
+            }
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => self.picker = None,
+            _ => {}
+        }
+    }
+
+    fn open_networks(&mut self) {
+        let Some(store) = &self.store else {
+            self.show_error(
+                "Scans are only kept per network inside herdr, or with --state-dir.".to_owned(),
+            );
+            return;
+        };
+        let entries = store.list();
+        // Start on the network that's on screen.
+        let row = entries
+            .iter()
+            .position(|entry| {
+                let saved = &entry.saved;
+                match (&saved.network, &self.network) {
+                    (Some(saved_network), Some(shown)) => {
+                        store::same_network(saved_network, &saved.devices, shown)
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(0);
+        self.picker = Some(Picker { entries, row });
+    }
+
+    /// Put a saved scan from the list on screen.
+    fn open_network(&mut self, row: usize) {
+        if self.running.is_some() {
+            self.picker = None;
+            self.notice = Some(Notice {
+                text: "A scan is running. Let it finish or press x to stop it, then open another network.".to_owned(),
+                error: false,
+            });
+            return;
+        }
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        if let Some(entry) = picker.entries.into_iter().nth(row) {
+            self.notice = None;
+            self.show(entry.saved);
+        }
+    }
+
+    /// Whether the grid shows a network other than the one this Mac is on.
+    fn elsewhere(&self) -> bool {
+        match (&self.network, &self.here) {
+            (Some(shown), Some(here)) => !store::same_network(shown, &self.devices, here),
             _ => false,
         }
     }
@@ -409,10 +646,19 @@ impl App {
     /// Returns true when the app should close.
     pub fn mouse(&mut self, mouse: MouseEvent) -> bool {
         match mouse.kind {
+            MouseEventKind::ScrollUp if self.picker.is_some() => {
+                self.picker_key(KeyCode::Up);
+                false
+            }
+            MouseEventKind::ScrollDown if self.picker.is_some() => {
+                self.picker_key(KeyCode::Down);
+                false
+            }
             MouseEventKind::ScrollUp => self.move_row(-1),
             MouseEventKind::ScrollDown => self.move_row(1),
             MouseEventKind::Down(MouseButton::Left) => {
                 match self.hits.at(mouse.column, mouse.row) {
+                    Some(Target::Network(row)) => self.open_network(row),
                     Some(Target::Device(row)) => self.row = row,
                     Some(Target::Cell(row, column)) => (self.row, self.column) = (row, column),
                     Some(Target::Column(column)) => self.column = column,
@@ -439,6 +685,7 @@ impl App {
 
     fn perform(&mut self, action: Action) -> bool {
         match action {
+            Action::Close if self.picker.is_some() => self.picker = None,
             Action::Close => return true,
             Action::ScanNetwork => self.start(scan::Target::Network),
             Action::RescanDevice => {
@@ -449,6 +696,13 @@ impl App {
             Action::CycleDepth if self.running.is_none() => self.depth = self.depth.next(),
             Action::CycleDepth => {}
             Action::Stop => self.stop(),
+            Action::Networks => match &self.picker {
+                Some(picker) => {
+                    let row = picker.row;
+                    self.open_network(row);
+                }
+                None => self.open_networks(),
+            },
             Action::Ping => {
                 if let Some((address, port)) = self.cursor() {
                     self.ping = Some(Ping {
@@ -487,21 +741,50 @@ impl App {
         .areas(frame.area());
         self.draw_bar(frame, bar);
         frame.render_widget(Paragraph::new(self.status_line()), status);
-        self.draw_grid(frame, grid);
-        self.draw_detail(frame, detail);
+        if self.picker.is_some() {
+            self.draw_picker(frame, grid.union(detail));
+        } else {
+            self.draw_grid(frame, grid);
+            self.draw_detail(frame, detail);
+        }
         self.draw_actions(frame, actions);
     }
 
     fn draw_bar(&self, frame: &mut Frame, area: Rect) {
-        let network = self.network.as_ref().map_or_else(
-            || "no network scanned yet".to_owned(),
-            |network| format!("{} on {}", network.cidr(), network.interface),
-        );
-        let left = Line::from(vec![
+        let mut left = Line::from(vec![
             Span::styled(" sonar ", theme::chip()),
             Span::raw("  "),
-            Span::raw(network),
         ]);
+        match &self.network {
+            None => left.push_span(Span::raw("no network scanned yet")),
+            Some(network) => {
+                left.push_span(Span::styled(
+                    store::name(network, &self.devices),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ));
+                left.push_span(Span::raw(format!(
+                    "  {} on {}{}",
+                    network.cidr(),
+                    network.interface,
+                    vpn_note(network)
+                )));
+            }
+        }
+        if self.elsewhere() {
+            left.push_span(Span::styled(
+                "   not the network you're on",
+                Style::new().fg(theme::WARN),
+            ));
+        }
+        // A reply settles it at once. Silence only counts when the scan is over.
+        let isolation = Isolation::judge(&self.devices, self.network.as_ref())
+            .filter(|verdict| self.running.is_none() || matches!(verdict, Isolation::Off { .. }));
+        if let Some(isolation) = isolation {
+            left.push_span(Span::styled(
+                format!("   {}", isolation.describe()),
+                Style::new().fg(theme::INFO),
+            ));
+        }
         let depth = format!("depth: {} ", self.depth.label());
         let fits = usize::from(area.width) > left.width() + depth.len() + 2;
         frame.render_widget(Paragraph::new(left), area);
@@ -531,7 +814,10 @@ impl App {
                     .map_or_else(String::new, |network| format!(" on {}", network.cidr()));
                 return Line::from(vec![
                     spinner,
-                    Span::raw(format!("Finding devices{network}")),
+                    Span::raw(format!(
+                        "Finding devices{network}, {} so far",
+                        running.total
+                    )),
                 ]);
             }
             const BAR: usize = 24;
@@ -602,7 +888,7 @@ impl App {
             let prompt = if self.running.is_some() {
                 ""
             } else {
-                "No scan yet. Press s to find every device on this Wi-Fi and the ports each one has open."
+                "No scan of this network yet. Press s to find every device on this Wi-Fi and the ports each one has open, or n for scans of other networks."
             };
             let inset = Rect::new(
                 area.x + 1,
@@ -821,6 +1107,11 @@ impl App {
 
     fn draw_actions(&mut self, frame: &mut Frame, area: Rect) {
         let mut entries: Vec<(&str, String, Action)> = Vec::new();
+        if self.picker.is_some() {
+            entries.push(("Enter", "Open this scan".to_owned(), Action::Networks));
+            entries.push(("Esc", "Back".to_owned(), Action::Close));
+            return self.draw_buttons(frame, area, entries);
+        }
         if self.running.is_some() {
             entries.push(("x", "Stop scan".to_owned(), Action::Stop));
         } else {
@@ -840,8 +1131,19 @@ impl App {
         if let Some(url) = self.selected_url() {
             entries.push(("o", format!("Open {url}"), Action::OpenUrl));
         }
+        if self.store.is_some() {
+            entries.push(("n", "Networks".to_owned(), Action::Networks));
+        }
         entries.push(("q", "Close".to_owned(), Action::Close));
+        self.draw_buttons(frame, area, entries);
+    }
 
+    fn draw_buttons(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        entries: Vec<(&str, String, Action)>,
+    ) {
         let mut x = area.x + 1;
         for (key, label, action) in entries {
             let line = Line::from(vec![
@@ -862,17 +1164,118 @@ impl App {
         }
     }
 
+    /// Every saved scan, one row per network, most recent first.
+    fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
+        let subdued = Style::new().fg(theme::SUBDUED);
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        let mut lines = vec![Line::styled(
+            " Saved scans, one per network. Each scan replaces the last one of the same network.",
+            subdued,
+        )];
+        if picker.entries.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(
+                " Nothing saved yet. Scans are saved when they finish or stop.",
+            ));
+            frame.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        lines.push(Line::raw(""));
+        let names: Vec<String> = picker.entries.iter().map(Entry::name).collect();
+        let name_width = names
+            .iter()
+            .map(|name| name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .clamp(12, 32);
+        // Keep the selected row in view.
+        let visible = usize::from(area.height).saturating_sub(lines.len()).max(1);
+        let first = picker.row.saturating_sub(visible - 1);
+        let mut hits = Vec::new();
+        for (index, (entry, name)) in picker
+            .entries
+            .iter()
+            .zip(&names)
+            .enumerate()
+            .skip(first)
+            .take(visible)
+        {
+            let saved = &entry.saved;
+            let Some(network) = &saved.network else {
+                continue;
+            };
+            let selected = index == picker.row;
+            let here = self
+                .here
+                .as_ref()
+                .is_some_and(|here| store::same_network(network, &saved.devices, here));
+            let open: usize = saved.devices.iter().map(|device| device.ports.len()).sum();
+            let when = saved.finished_at.map_or_else(
+                || "never finished".to_owned(),
+                |at| format!("scanned {}", ago(self.now - at)),
+            );
+            let mut spans = vec![
+                Span::styled(
+                    if selected { " ▸ " } else { "   " },
+                    Style::new().fg(theme::ACCENT),
+                ),
+                Span::styled(
+                    pad(name, name_width),
+                    if selected {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                ),
+                Span::raw(format!("  {:<18}", network.cidr())),
+                Span::raw(format!(
+                    "{:<26}",
+                    format!(
+                        "{}, {}",
+                        count(saved.devices.len(), "device"),
+                        count(open, "open port")
+                    )
+                )),
+                Span::styled(when, subdued),
+            ];
+            if here {
+                spans.push(Span::styled(
+                    "   you're on this one",
+                    Style::new().fg(theme::INFO),
+                ));
+            }
+            let row = area.y + lines.len() as u16;
+            hits.push((
+                Rect::new(area.x, row, area.width, 1),
+                Target::Network(index),
+            ));
+            lines.push(Line::from(spans));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
+        for (rect, target) in hits {
+            if rect.y < area.bottom() {
+                self.hits.add(rect, target);
+            }
+        }
+    }
+
     /// The scan as plain text, for `sonar scan`.
     pub fn report(&self) -> String {
         let mut text = String::new();
         if let Some(network) = &self.network {
             let _ = writeln!(
                 text,
-                "{} on {}, {}",
+                "{} on {}{}, {}",
                 network.cidr(),
                 network.interface,
+                vpn_note(network),
                 count(self.devices.len(), "device")
             );
+        }
+        if let Some(isolation) = Isolation::judge(&self.devices, self.network.as_ref()) {
+            let _ = writeln!(text, "{}", isolation.describe());
         }
         for device in &self.devices {
             let tag = device.role(self.network.as_ref()).unwrap_or(&device.vendor);
@@ -903,6 +1306,21 @@ impl App {
             }
         }
         text
+    }
+}
+
+/// A device that just showed up, waiting for its first scan.
+fn queued_device(found: scan::Found) -> Device {
+    Device {
+        address: found.address,
+        mac: found.mac,
+        vendor: found.vendor,
+        hostname: String::new(),
+        ports: Vec::new(),
+        unanswered: None,
+        scanned: None,
+        answered: false,
+        status: Status::Queued,
     }
 }
 
@@ -941,6 +1359,13 @@ fn device_summary(device: &Device) -> Line<'static> {
         )),
         Status::Settled => Line::raw(format!(" {}", results())),
     }
+}
+
+/// ", behind the VPN on utun8" when a VPN owns the default route.
+fn vpn_note(network: &Network) -> String {
+    network.vpn.as_ref().map_or_else(String::new, |tunnel| {
+        format!(", behind the VPN on {tunnel}")
+    })
 }
 
 fn depth_phrase(depth: Depth) -> &'static str {
@@ -1014,6 +1439,7 @@ mod tests {
             }),
             ports,
             scanned: Some(Depth::Top1000),
+            answered: false,
             status: Status::Settled,
         }
     }
@@ -1028,6 +1454,9 @@ mod tests {
                 own_address: Ipv4Addr::new(192, 168, 50, 208),
                 own_mac: None,
                 gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+                vpn: None,
+                gateway_mac: None,
+                ssid: None,
             }),
             devices: vec![
                 device(
@@ -1110,6 +1539,11 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("scanned 3m ago"), "{screen}");
+        // The mesh node, the NAS and the iPhone have open ports; .32 is silent.
+        assert!(
+            screen.contains("Device isolation off: 3 of 4 answered this Mac"),
+            "{screen}"
+        );
         let header = screen.lines().nth(2).unwrap();
         let columns: Vec<&str> = header.split_whitespace().collect();
         assert_eq!(
@@ -1200,24 +1634,31 @@ mod tests {
     fn a_rescan_keeps_old_results_until_new_ones_land() {
         let mut app = sample();
         app.running = Some(Running {
-            canceller: Canceller::default(),
+            handle: Handle::Thread(Canceller::default()),
             depth: Depth::Common,
             phase: Phase::Finding,
             done: 0,
             total: 0,
         });
-        // The NAS left; the iPhone's address now belongs to a different device.
-        app.receive(Update::Found(vec![
-            scan::Found {
-                address: Ipv4Addr::new(192, 168, 50, 1),
-                mac: "7c:10:c9:8a:bb:01".to_owned(),
-                vendor: "ASUSTek Computer".to_owned(),
-            },
-            scan::Found {
-                address: Ipv4Addr::new(192, 168, 50, 227),
-                mac: "aa:bb:cc:00:11:22".to_owned(),
-                vendor: "Unknown maker".to_owned(),
-            },
+        // The iPhone's address now belongs to a different device.
+        app.receive(Update::Seen(scan::Found {
+            address: Ipv4Addr::new(192, 168, 50, 1),
+            mac: "7c:10:c9:8a:bb:01".to_owned(),
+            vendor: "ASUSTek Computer".to_owned(),
+        }));
+        app.receive(Update::Seen(scan::Found {
+            address: Ipv4Addr::new(192, 168, 50, 227),
+            mac: "aa:bb:cc:00:11:22".to_owned(),
+            vendor: "Unknown maker".to_owned(),
+        }));
+        // Devices not seen yet stay on screen while the sweep is still going.
+        assert_eq!(app.devices.len(), 6);
+        assert_eq!(app.running.as_ref().unwrap().total, 2);
+
+        // The sweep ends without the NAS and the others, so they have left.
+        app.receive(Update::Swept(vec![
+            Ipv4Addr::new(192, 168, 50, 1),
+            Ipv4Addr::new(192, 168, 50, 227),
         ]));
         assert_eq!(app.devices.len(), 2);
         assert_eq!(app.devices[0].ports.len(), 4);
@@ -1230,21 +1671,82 @@ mod tests {
                 hostname: String::new(),
                 ports: vec![port(80, "http", "")],
                 unanswered: None,
+                answered: true,
             },
         ));
         assert_eq!(app.devices[0].hostname, "ZenWiFi_XT8-AB01");
         assert_eq!(app.devices[0].scanned, Some(Depth::Common));
         assert_eq!(app.columns, [80]);
 
-        app.receive(Update::Done(None));
+        app.receive(Update::Done {
+            error: None,
+            stopped: false,
+        });
         assert!(app.running.is_none());
         assert_eq!(app.devices[1].status, Status::Stopped);
+    }
+
+    #[test]
+    fn devices_join_the_grid_one_at_a_time_as_they_show_up() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut app = App::new(Saved::default(), None, sender);
+        app.running = Some(Running {
+            handle: Handle::Thread(Canceller::default()),
+            depth: Depth::Common,
+            phase: Phase::Finding,
+            done: 0,
+            total: 0,
+        });
+        let seen = |last_octet: u8| {
+            Update::Seen(scan::Found {
+                address: Ipv4Addr::new(192, 168, 50, last_octet),
+                mac: format!("aa:bb:cc:00:00:{last_octet:02x}"),
+                vendor: "Unknown maker".to_owned(),
+            })
+        };
+        // They arrive out of order and land sorted by address.
+        app.receive(seen(53));
+        app.receive(seen(1));
+        let screen = render(&mut app, 130, 16);
+        assert!(screen.contains("Finding devices, 2 so far"), "{screen}");
+        // Queued rows carry the "…" mark; the detail panel's lines don't.
+        let rows: Vec<&str> = screen
+            .lines()
+            .filter(|line| line.contains('…') && line.contains("192.168.50."))
+            .collect();
+        assert!(
+            rows.len() == 2
+                && rows[0].contains("192.168.50.1 ")
+                && rows[1].contains("192.168.50.53"),
+            "{screen}"
+        );
+
+        // The cursor stays on the first device seen as earlier addresses arrive.
+        app.receive(seen(11));
+        assert_eq!(
+            app.devices[app.row].address,
+            Ipv4Addr::new(192, 168, 50, 53)
+        );
+
+        // A device can finish while the sweep is still looking for others.
+        app.receive(Update::Ports(
+            Ipv4Addr::new(192, 168, 50, 1),
+            HostScan {
+                hostname: String::new(),
+                ports: vec![port(80, "http", "")],
+                unanswered: None,
+                answered: true,
+            },
+        ));
+        let screen = render(&mut app, 130, 16);
+        assert!(screen.contains("Finding devices, 3 so far"), "{screen}");
+        assert_eq!(app.columns, [80]);
     }
 
     fn rescanning_the_router() -> (App, Ipv4Addr) {
         let mut app = sample();
         app.running = Some(Running {
-            canceller: Canceller::default(),
+            handle: Handle::Thread(Canceller::default()),
             depth: Depth::Common,
             phase: Phase::Ports,
             done: 0,
@@ -1258,6 +1760,7 @@ mod tests {
                 hostname: String::new(),
                 ports: vec![port(80, "http", ""), port(9100, "jetdirect", "")],
                 unanswered: None,
+                answered: true,
             },
         ));
         (app, router)
@@ -1396,5 +1899,83 @@ mod tests {
         app.key(KeyEvent::from(KeyCode::Down));
         app.key(KeyEvent::from(KeyCode::Down));
         println!("{}", render(&mut app, 130, 16));
+    }
+
+    fn scratch_store(name: &str) -> (std::path::PathBuf, Store) {
+        let directory =
+            std::env::temp_dir().join(format!("sonar-app-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = Store::open(&directory);
+        (directory, store)
+    }
+
+    /// Same subnet and router address as the sample, different router.
+    fn cafe() -> Network {
+        let mut network = sample().network.unwrap();
+        network.gateway_mac = Some("00:1a:2b:3c:4d:5e".to_owned());
+        network.ssid = Some("Corner Cafe".to_owned());
+        network
+    }
+
+    #[test]
+    fn a_scan_on_another_network_starts_from_that_networks_scan() {
+        let (directory, store) = scratch_store("switch");
+        store
+            .save(&Saved {
+                network: Some(cafe()),
+                devices: vec![device(1, "00:1a:2b:3c:4d:5e", "", "cafe-gw", vec![])],
+                finished_at: Some(50),
+            })
+            .unwrap();
+        let mut app = sample();
+        app.store = Some(store);
+        app.saves = false;
+        app.start(scan::Target::Network);
+        app.stop();
+        app.receive(Update::Network(cafe()));
+        // Home's six devices are gone: the cafe's one scan is on screen.
+        let names: Vec<&str> = app.devices.iter().map(Device::label).collect();
+        assert_eq!(names, ["cafe-gw"]);
+        assert!(render(&mut app, 130, 16).contains("Corner Cafe"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_networks_list_opens_another_networks_scan() {
+        let (directory, store) = scratch_store("list");
+        let mut home = sample();
+        let home_saved = Saved {
+            network: home.network.clone(),
+            devices: home.devices.clone(),
+            finished_at: Some(100),
+        };
+        store.save(&home_saved).unwrap();
+        store
+            .save(&Saved {
+                network: Some(cafe()),
+                devices: vec![device(1, "00:1a:2b:3c:4d:5e", "", "cafe-gw", vec![])],
+                finished_at: Some(50),
+            })
+            .unwrap();
+        home.store = Some(store);
+        // Detection finds the router's MAC, which tells the two apart.
+        let mut here = home.network.clone().unwrap();
+        here.gateway_mac = Some("7c:10:c9:8a:bb:01".to_owned());
+        home.set_here(Some(here));
+        home.tick(200);
+
+        home.key(KeyEvent::from(KeyCode::Char('n')));
+        let list = render(&mut home, 130, 16);
+        assert!(list.contains("Corner Cafe"), "{list}");
+        assert!(list.contains("ZenWiFi_XT8-AB01"), "{list}");
+        assert!(list.contains("you're on this one"), "{list}");
+        // Home is most recent, so the cafe is the second row.
+        home.key(KeyEvent::from(KeyCode::Down));
+        home.key(KeyEvent::from(KeyCode::Enter));
+        let grid = render(&mut home, 130, 16);
+        assert!(grid.contains("cafe-gw"), "{grid}");
+        assert!(grid.contains("not the network you're on"), "{grid}");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
