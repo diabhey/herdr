@@ -156,13 +156,13 @@ mod tests {
     #[test]
     fn each_router_keeps_its_own_directory_even_with_the_same_name() {
         let root = scratch("claim");
-        let home = claim(&root, "fortinet-router", "00:09:0f:09:00:03").unwrap();
+        let home = claim(&root, "fortinet-router", "00:09:0f:11:22:33").unwrap();
         let office = claim(&root, "fortinet-router", "00:09:0f:aa:bb:cc").unwrap();
         assert_eq!(home, root.join("fortinet-router"));
         assert_eq!(office, root.join("fortinet-router-2"));
         // Coming back finds the same directory.
         assert_eq!(
-            claim(&root, "fortinet-router", "00:09:0f:09:00:03").unwrap(),
+            claim(&root, "fortinet-router", "00:09:0f:11:22:33").unwrap(),
             home
         );
         // A directory sonar didn't make is left alone.
