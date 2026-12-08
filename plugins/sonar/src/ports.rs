@@ -9,6 +9,17 @@ pub struct Note {
     pub review: bool,
 }
 
+/// Ports that smart-home devices take commands on and that nmap's top-1,000
+/// list leaves out. Scans shallower than every port also check these, so a
+/// speaker or TV shows its control port in the grid.
+pub const CONTROL: &[(u16, &str)] = &[
+    (1400, "sonos"),
+    (1925, "philips-tv"),
+    (1926, "philips-tv"),
+    (3001, "webos-tls"),
+    (8060, "roku-ecp"),
+];
+
 pub fn note(number: u16) -> Option<Note> {
     let (text, review) = match number {
         21 => ("FTP file transfer. Sends passwords unencrypted.", true),
@@ -29,12 +40,18 @@ pub fn note(number: u16) -> Option<Note> {
         548 => ("AFP, the older Apple file sharing.", false),
         554 => ("RTSP video stream, common on cameras.", false),
         631 => ("IPP printing.", false),
+        1400 => (
+            "Sonos speaker control (UPnP). Anything on the network can play, stop or change the volume, with no password.",
+            false,
+        ),
         1883 => (
             "MQTT, messaging for smart-home devices. Often has no password.",
             true,
         ),
+        1925 | 1926 => ("Philips TV remote control (JointSpace).", false),
         2049 => ("NFS file sharing.", false),
         3000 => ("Often a development web server.", false),
+        3001 => ("LG webOS TV remote control over TLS.", false),
         3283 => ("Apple Remote Desktop.", false),
         3306 => ("MySQL database.", true),
         3389 => ("Windows Remote Desktop.", true),
@@ -48,6 +65,10 @@ pub fn note(number: u16) -> Option<Note> {
         7000 => ("AirPlay Receiver on a Mac.", false),
         8008 => ("Chromecast or another web service.", false),
         8009 => ("Chromecast control.", false),
+        8060 => (
+            "Roku remote control (ECP). Takes commands with no password.",
+            false,
+        ),
         8080 => (
             "Web page on an alternate port, often an admin page or proxy.",
             false,

@@ -54,7 +54,7 @@ command = "sonar.scan"
 description = "sonar port scan"
 ```
 
-It opens in a new tab with a terminal on its right, so you can start an agent there and ask it about what the scan found. Sonar shows the last scan straight away, so there is something to read before you scan again. Close it whenever you like: the scan keeps going in the background and saves its results when it finishes. Open sonar again to watch the rest of the scan, or press `x` there to stop it.
+It opens in a new tab on its own. Press `t` to split a terminal off its right side, so you can start an agent there and ask it about what the scan found. Sonar shows the last scan straight away, so there is something to read before you scan again. Close it whenever you like: the scan keeps going in the background and saves its results when it finishes. Open sonar again to watch the rest of the scan, or press `x` there to stop it.
 
 ### A directory per network
 
@@ -64,7 +64,7 @@ To have that terminal open in a directory of its own for each network, name a ro
 echo '~/code/experiments/routers' > ~/.config/herdr/plugins/config/sonar/workspaces
 ```
 
-Each time sonar opens, it creates `<root>/<router name>` for the network you're on, such as `fortinet-router`, and opens the terminal there, so notes, scripts and agent sessions about one network stay together. Inside it, `sonar-scan.json` links to that network's saved scan, for an agent to read, and a `.gitignore` of `*` keeps the directory out of git when the root is a repository. A second router with the same name gets `fortinet-router-2`; the `.sonar-network` file in each directory records which router it belongs to. Without the config file the terminal opens in your home directory.
+Each time you press `t`, sonar creates `<root>/<router name>` for the network you're on, such as `fortinet-router`, and opens the terminal there, so notes, scripts and agent sessions about one network stay together. Inside it, `sonar-scan.json` links to that network's saved scan, for an agent to read, and a `.gitignore` of `*` keeps the directory out of git when the root is a repository. A second router with the same name gets `fortinet-router-2`; the `.sonar-network` file in each directory records which router it belongs to. Without the config file the terminal opens in your home directory.
 
 Herdr ends every process in a pane when the pane closes, so the grid doesn't scan itself. It starts `sonar worker` in a session of its own, and the worker writes each step of the scan to `scan.log` in the plugin state directory. Any grid that opens reads that log and carries on from where the scan is.
 
@@ -81,6 +81,7 @@ Herdr ends every process in a pane when the pane closes, so the grid doesn't sca
 | `p` | Ping the selected port with one connection attempt from this Mac |
 | `o` / `Enter` | Open the selected port in a browser, when it serves a web page |
 | `n` | List the saved scans, one per network, and open one |
+| `t` | Split a terminal off the right of sonar, in this network's directory (inside herdr only) |
 | `q` / `Esc` | Close, or leave the networks list |
 
 Rows, cells, port numbers and the action row all take clicks.
@@ -103,6 +104,8 @@ The scans live in `$HERDR_PLUGIN_STATE_DIR/networks/`, one JSON file per router.
 | `●` yellow | Open, and risky to leave open at home: FTP, telnet, MQTT, MySQL, PostgreSQL, Redis, MongoDB, Remote Desktop, VNC |
 | `·` | Closed, or the device didn't reply |
 | blank | Not scanned yet |
+
+nmap's top-1,000 list misses the ports some smart-home devices take commands on: 1400 for Sonos speakers, 1925 and 1926 for Philips TVs, 3001 for LG TVs, and 8060 for Roku. Common 100 and Top 1,000 scans also try those ports on every device, so a speaker shows its control port instead of looking like it only plays AirPlay.
 
 The mark left of a device's name shows its scan: a green spinner while nmap looks for open ports, a blue one while it identifies what runs on them, `…` queued, `!` failed, `■` stopped before it finished.
 
@@ -156,7 +159,8 @@ Progress goes to stderr, one line each time a device is found, has its ports, an
 | --- | --- |
 | `herdr-plugin.toml` | The pane and action herdr registers |
 | `run.sh` | Builds if needed, then runs `target/release/sonar` |
-| `open-tab.sh` | Action that opens sonar in a new tab with a terminal on its right |
+| `open-tab.sh` | Action that opens sonar in a new tab |
+| `open-terminal.sh` | `t` in sonar: splits a terminal off its right side, in the network's directory |
 | `src/main.rs` | Arguments, terminal setup, the event loop, `sonar scan` |
 | `src/app.rs` | The grid: state, keys, mouse, drawing |
 | `src/background.rs` | Runs a scan in a worker process that outlives the pane, and reads its log back into the grid |

@@ -9,8 +9,8 @@ platforms = ["macos"]
 [[build]]
 command = ["cargo", "build", "--release", "--locked"]
 
-# Opens in a new tab with a terminal on its right, for an agent to ask about
-# the scan. It shows the last scan straight away and closes with q. A scan
+# Opens in a new tab. Press t for a terminal on its right, for an agent to ask
+# about the scan. It shows the last scan straight away and closes with q. A scan
 # keeps running in the background after it closes; open sonar again to watch
 # it or stop it.
 [[panes]]

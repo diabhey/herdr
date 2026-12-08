@@ -47,7 +47,7 @@ Options:
 
 Inside herdr: herdr plugin action invoke sonar.scan
 Keys: ↑/↓ device, ←/→ port, s scan network, r rescan device, d depth, x stop scan,
-      p ping port, o open in browser, n networks, q close.";
+      p ping port, o open in browser, n networks, t terminal beside the grid, q close.";
 
 /// How often the spinner turns while a scan runs.
 const SPIN: Duration = Duration::from_millis(100);
