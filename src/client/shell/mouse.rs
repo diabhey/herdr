@@ -2022,6 +2022,16 @@ impl ClientShellState {
                     }
                     return;
                 }
+                if let Some(section) = self
+                    .hits
+                    .sidebar_section_toggles
+                    .iter()
+                    .find(|(rect, _)| super::contains(*rect, point))
+                    .map(|(_, section)| *section)
+                {
+                    self.toggle_sidebar_section(section, outcome);
+                    return;
+                }
                 if super::contains(self.hits.agent_sort_toggle, point) {
                     let sort = match self.config.agent_panel_sort {
                         crate::config::AgentPanelSortConfig::Spaces => {

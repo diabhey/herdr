@@ -54,6 +54,7 @@ pub(super) fn render_agent_panel(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    collapsed: bool,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
@@ -61,6 +62,7 @@ pub(super) fn render_agent_panel(
         buffer,
         area,
         snapshot.agent_view_label.as_deref(),
+        collapsed,
         config,
         hits,
     ) {
@@ -91,6 +93,7 @@ pub(super) fn render_agent_panel_header(
     buffer: &mut Buffer,
     area: Rect,
     agent_view_label: Option<&str>,
+    collapsed: bool,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) -> bool {
@@ -108,15 +111,16 @@ pub(super) fn render_agent_panel_header(
     if area.height < 2 {
         return false;
     }
-    put_text(
+    super::sidebar_sections::render_section_header(
         buffer,
         area.x,
         area.y + 1,
         area.width,
-        " agents",
-        Style::default()
-            .fg(config.palette.overlay0)
-            .add_modifier(Modifier::BOLD),
+        super::sidebar_sections::SidebarSection::Agents,
+        "agents",
+        collapsed,
+        config,
+        hits,
     );
     let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
         crate::config::AgentPanelSortConfig::Spaces => "grouped",
@@ -148,7 +152,7 @@ pub(super) fn render_agent_panel_header(
             })
             .add_modifier(Modifier::BOLD),
     );
-    true
+    !collapsed
 }
 
 pub(super) fn render_agent_list<T>(

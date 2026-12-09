@@ -305,6 +305,63 @@ pub(crate) fn configure_background_command(command: &mut std::process::Command) 
 #[cfg(not(windows))]
 fn configure_background_command_platform(_command: &mut std::process::Command) {}
 
+/// Used and total bytes of one host resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ResourceGauge {
+    pub(crate) used: u64,
+    pub(crate) total: u64,
+}
+
+impl ResourceGauge {
+    pub(crate) fn new(used: u64, total: u64) -> Self {
+        Self {
+            used: used.min(total),
+            total,
+        }
+    }
+
+    /// Fraction in use, or `None` when the resource is absent.
+    pub(crate) fn ratio(self) -> Option<f64> {
+        (self.total > 0).then(|| self.used as f64 / self.total as f64)
+    }
+}
+
+/// Cumulative CPU time across all cores, in scheduler ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CpuTicks {
+    pub(crate) busy: u64,
+    pub(crate) total: u64,
+}
+
+/// Bytes moved through non-loopback interfaces, cumulative or per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NetworkBytes {
+    pub(crate) received: u64,
+    pub(crate) sent: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BatteryReading {
+    pub(crate) percent: u8,
+    pub(crate) charging: bool,
+    pub(crate) external_power: bool,
+}
+
+/// One raw sample of host resources for the client's system widgets. Counters are
+/// cumulative; the client turns them into rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HostResourceUsage {
+    pub(crate) memory: ResourceGauge,
+    pub(crate) swap: ResourceGauge,
+    pub(crate) disk: ResourceGauge,
+    pub(crate) cpu_ticks: Option<CpuTicks>,
+    /// Average CPU die temperature in whole degrees Celsius.
+    pub(crate) cpu_temperature: Option<i16>,
+    pub(crate) gpu_utilization: Option<u8>,
+    pub(crate) network: Option<NetworkBytes>,
+    pub(crate) battery: Option<BatteryReading>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlatformCapabilities {
     pub(crate) live_handoff: bool,

@@ -277,3 +277,16 @@ pub fn read_clipboard_image() -> Option<ClipboardImage> {
 pub fn show_desktop_notification(_title: &str, _body: Option<&str>) -> std::io::Result<bool> {
     Ok(false)
 }
+
+/// Samples nothing: host resource widgets are not implemented on this platform.
+pub(crate) struct HostResourceSampler;
+
+impl HostResourceSampler {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn sample(&mut self) -> Option<super::HostResourceUsage> {
+        None
+    }
+}

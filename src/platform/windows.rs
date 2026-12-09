@@ -17,6 +17,19 @@ mod clipboard_image;
 mod config_backup;
 mod notifications;
 mod power;
+
+/// Samples nothing: host resource widgets are not implemented on this platform.
+pub(crate) struct HostResourceSampler;
+
+impl HostResourceSampler {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn sample(&mut self) -> Option<super::HostResourceUsage> {
+        None
+    }
+}
 pub(crate) use notifications::{
     foreground_desktop_notification_host, maybe_activate_desktop_notification,
     show_actionable_desktop_notification, show_desktop_notification,

@@ -56,6 +56,7 @@ impl ClientShellState {
         });
         let mut render_state = render::ShellRenderState {
             machine_diagnostics: &self.machine_diagnostics,
+            system_widgets: &self.system_widgets,
             endpoints: &self.endpoints,
             active_endpoint_id: &self.active_endpoint_id,
             collapsed_endpoints: &self.collapsed_endpoints,
@@ -68,6 +69,7 @@ impl ClientShellState {
             reveal_focused_tab: &mut self.reveal_focused_tab,
             sidebar_collapsed: false,
             sidebar_section_split: self.sidebar_section_split,
+            collapsed_sidebar_sections: self.collapsed_sidebar_sections,
             tab_drag_insert_index: None,
             selected_workspace_id: self
                 .navigate_workspace_id
@@ -212,6 +214,7 @@ impl ClientShellState {
             &self.config,
             render::ShellRenderState {
                 machine_diagnostics: &self.machine_diagnostics,
+                system_widgets: &self.system_widgets,
                 endpoints: &self.endpoints,
                 active_endpoint_id: &self.active_endpoint_id,
                 collapsed_endpoints: &self.collapsed_endpoints,
@@ -224,6 +227,7 @@ impl ClientShellState {
                 reveal_focused_tab: &mut self.reveal_focused_tab,
                 sidebar_collapsed: self.sidebar_collapsed,
                 sidebar_section_split: self.sidebar_section_split,
+                collapsed_sidebar_sections: self.collapsed_sidebar_sections,
                 tab_drag_insert_index,
                 selected_workspace_id: self
                     .navigate_workspace_id

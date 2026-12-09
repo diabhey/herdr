@@ -102,6 +102,7 @@ pub(super) struct ShellHitMap {
     pub(super) agent_sort_toggle: Rect,
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
+    pub(super) sidebar_section_toggles: Vec<(Rect, super::sidebar_sections::SidebarSection)>,
     pub(super) sidebar_toggle: Rect,
     pub(super) new_workspace: Rect,
     pub(super) new_tab: Rect,
@@ -859,6 +860,8 @@ pub(super) struct ClientCopyModeState {
 
 pub(crate) struct ClientShellState {
     pub(super) machine_diagnostics: super::machine_diagnostics::MachineDiagnostics,
+    /// Latest host readings and their history for the sidebar's system widgets.
+    pub(super) system_widgets: super::system_widgets::SystemWidgets,
     pub(super) config: ClientShellConfig,
     pub(super) snapshot: Option<Box<ClientShellSnapshot>>,
     pub(super) active_snapshot_generation: Option<u64>,
@@ -876,6 +879,7 @@ pub(crate) struct ClientShellState {
     pub(super) sidebar_width_manual: bool,
     pub(super) sidebar_section_split: f32,
     pub(super) sidebar_section_split_manual: bool,
+    pub(super) collapsed_sidebar_sections: super::sidebar_sections::CollapsedSidebarSections,
     pub(super) agent_panel_sort_manual: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
@@ -1032,6 +1036,7 @@ impl ClientShellState {
         }
         Self {
             machine_diagnostics: Default::default(),
+            system_widgets: Default::default(),
             config,
             snapshot: None,
             active_snapshot_generation: None,
@@ -1050,6 +1055,10 @@ impl ClientShellState {
             sidebar_width_manual: preferences.sidebar_width.is_some(),
             sidebar_section_split,
             sidebar_section_split_manual: preferences.sidebar_section_split.is_some(),
+            collapsed_sidebar_sections:
+                super::sidebar_sections::CollapsedSidebarSections::from_names(
+                    &preferences.collapsed_sidebar_sections,
+                ),
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
             last_sidebar_divider_click: None,
             chrome_drag: None,

@@ -1,4 +1,5 @@
 use super::render::{display_width, put_right_text, put_text, ShellRenderState};
+use super::sidebar_sections as sections;
 use super::*;
 
 fn collapsed_groups_for_endpoint<'a>(
@@ -249,21 +250,85 @@ pub(super) fn render_expanded(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area) =
-        crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
-    hits.sidebar_section_divider =
-        crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
-    put_text(
+    let collapsed = state.collapsed_sidebar_sections;
+    let layout = sections::sidebar_section_layout(
+        area,
+        state.sidebar_section_split,
+        collapsed,
+        super::system_widgets::wanted_rows(state.system_widgets),
+    );
+    let workspace_area = layout.spaces;
+    hits.sidebar_section_divider = layout.divider;
+    let spaces_collapsed = collapsed.contains(sections::SidebarSection::Spaces);
+    sections::render_section_header(
         buffer,
         workspace_area.x,
         workspace_area.y,
         workspace_area.width,
-        " machines",
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::BOLD),
+        sections::SidebarSection::Spaces,
+        "machines",
+        spaces_collapsed,
+        config,
+        hits,
     );
+    if spaces_collapsed {
+        sections::render_header_menu(
+            buffer,
+            workspace_area,
+            active_snapshot.is_some_and(super::global_menu::global_menu_attention),
+            config,
+            hits,
+        );
+    } else {
+        render_machine_section(buffer, workspace_area, active_snapshot, config, state, hits);
+    }
+    super::endpoint_agents::render_expanded(
+        buffer,
+        layout.agents,
+        active_snapshot.and_then(|snapshot| snapshot.agent_view_label.as_deref()),
+        state.endpoints,
+        state.active_endpoint_id,
+        config,
+        collapsed.contains(sections::SidebarSection::Agents),
+        state.agent_scroll,
+        hits,
+    );
+    if let Some(system_area) = layout.system {
+        super::system_widgets::render_system_widgets(
+            buffer,
+            system_area,
+            state.system_widgets,
+            collapsed.contains(sections::SidebarSection::System),
+            config,
+            hits,
+        );
+    }
+    hits.sidebar_toggle = Rect::new(
+        area.right().saturating_sub(2),
+        area.bottom().saturating_sub(1),
+        u16::from(area.width > 1),
+        u16::from(area.height > 0),
+    );
+    put_text(
+        buffer,
+        hits.sidebar_toggle.x,
+        hits.sidebar_toggle.y,
+        hits.sidebar_toggle.width,
+        "«",
+        Style::default().fg(palette.overlay0),
+    );
+}
 
+/// The machine and workspace list with its `new`/`menu` footer.
+fn render_machine_section(
+    buffer: &mut Buffer,
+    workspace_area: Rect,
+    active_snapshot: Option<&ClientShellSnapshot>,
+    config: &ClientShellConfig,
+    state: &mut ShellRenderState<'_>,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
     let empty_collapsed_groups = HashSet::new();
 
     enum Row {
@@ -553,30 +618,6 @@ pub(super) fn render_expanded(
             }),
         );
     }
-    super::endpoint_agents::render_expanded(
-        buffer,
-        detail_area,
-        active_snapshot.and_then(|snapshot| snapshot.agent_view_label.as_deref()),
-        state.endpoints,
-        state.active_endpoint_id,
-        config,
-        state.agent_scroll,
-        hits,
-    );
-    hits.sidebar_toggle = Rect::new(
-        area.right().saturating_sub(2),
-        area.bottom().saturating_sub(1),
-        u16::from(area.width > 1),
-        u16::from(area.height > 0),
-    );
-    put_text(
-        buffer,
-        hits.sidebar_toggle.x,
-        hits.sidebar_toggle.y,
-        hits.sidebar_toggle.width,
-        "«",
-        Style::default().fg(palette.overlay0),
-    );
 }
 
 fn active_endpoint_label<'a>(state: &'a ShellRenderState<'_>) -> &'a str {

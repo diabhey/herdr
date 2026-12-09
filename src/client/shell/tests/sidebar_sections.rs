@@ -1,0 +1,71 @@
+use super::*;
+use crate::client::shell::sidebar_sections::SidebarSection;
+use crossterm::event::{MouseButton, MouseEventKind};
+
+fn click(state: &mut ClientShellState, rect: Rect) -> ClientShellInput {
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::empty(),
+    })])
+}
+
+fn toggle(state: &ClientShellState, section: SidebarSection) -> Rect {
+    state
+        .hits
+        .sidebar_section_toggles
+        .iter()
+        .find(|(_, candidate)| *candidate == section)
+        .map(|(rect, _)| *rect)
+        .expect("section toggle")
+}
+
+#[test]
+fn clicking_section_headers_collapses_them_and_persists() {
+    let path = std::env::temp_dir().join(format!(
+        "herdr-sidebar-sections-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let config =
+        ClientShellConfig::from_config(&Config::default()).with_preferences_path(path.clone());
+    let mut state = ClientShellState::new(config);
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.compose(106, 30).expect("sidebar frame");
+    assert!(!state.hits.workspaces.is_empty());
+    assert!(!state.hits.sidebar_section_divider.is_empty());
+
+    let spaces = toggle(&state, SidebarSection::Spaces);
+    let outcome = click(&mut state, spaces);
+    assert!(outcome.repaint);
+    assert!(outcome.actions.is_empty());
+    state.compose(106, 30).expect("collapsed spaces frame");
+    assert!(state.hits.workspaces.is_empty());
+    assert!(state.hits.sidebar_section_divider.is_empty());
+    assert!(
+        !state.hits.global_launcher.is_empty(),
+        "menu stays on the collapsed header"
+    );
+    assert_eq!(
+        toggle(&state, SidebarSection::Agents).y,
+        2,
+        "agents move up under the one-row spaces header"
+    );
+
+    let reloaded = ClientShellState::new(
+        ClientShellConfig::from_config(&Config::default()).with_preferences_path(path.clone()),
+    );
+    assert!(reloaded
+        .collapsed_sidebar_sections
+        .contains(SidebarSection::Spaces));
+
+    let spaces = toggle(&state, SidebarSection::Spaces);
+    click(&mut state, spaces);
+    state.compose(106, 30).expect("expanded spaces frame");
+    assert!(!state.hits.workspaces.is_empty());
+    std::fs::remove_file(path).expect("remove sidebar section preferences");
+}
