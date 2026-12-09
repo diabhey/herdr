@@ -58,6 +58,12 @@ pub(super) fn render_expanded(
         area,
         agent_view_label,
         collapsed,
+        super::agent_sidebar::AgentAttention::count(
+            endpoints
+                .iter()
+                .filter_map(|endpoint| endpoint.snapshot.as_deref())
+                .flat_map(|snapshot| &snapshot.agents),
+        ),
         config,
         hits,
     ) {

@@ -15,10 +15,12 @@ pub(super) fn watch(
             let now = std::time::Instant::now();
             if let Some(usage) = sampler.sample() {
                 let readings = shell::SystemReadings::derive(
-                    previous.map(|(usage, at): (_, std::time::Instant)| {
-                        (usage, now.duration_since(at))
-                    }),
-                    usage,
+                    previous
+                        .as_ref()
+                        .map(|(usage, at): &(_, std::time::Instant)| {
+                            (usage, now.duration_since(*at))
+                        }),
+                    usage.clone(),
                 );
                 previous = Some((usage, now));
                 if event_tx

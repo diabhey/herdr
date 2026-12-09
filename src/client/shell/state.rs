@@ -25,6 +25,8 @@ pub(crate) struct ClientShellConfig {
     pub(super) agents: crate::config::AgentsSidebarConfig,
     pub(super) agent_panel_sort: crate::config::AgentPanelSortConfig,
     pub(super) status_indicators: crate::config::StatusIndicatorStyle,
+    /// Sidebar label for the local machine.
+    pub(super) machine_name: String,
     pub(super) sound_enabled: bool,
     pub(super) toast_delivery: crate::config::ToastDelivery,
     pub(super) toast_delay_seconds: u64,
@@ -103,6 +105,8 @@ pub(super) struct ShellHitMap {
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_section_toggles: Vec<(Rect, super::sidebar_sections::SidebarSection)>,
+    pub(super) tools: Vec<(Rect, String, crate::protocol::ClientShellCommandAction)>,
+    pub(super) foot_handles: Vec<super::sidebar_sections::FootHandle>,
     pub(super) sidebar_toggle: Rect,
     pub(super) new_workspace: Rect,
     pub(super) new_tab: Rect,
@@ -190,6 +194,7 @@ pub(super) struct ClientTabPress {
 pub(super) enum ClientChromeDrag {
     SidebarWidth,
     SidebarSection,
+    FootSection(super::sidebar_sections::FootHandle),
     WorkspaceScrollbar {
         grab_row_offset: u16,
     },
@@ -880,6 +885,7 @@ pub(crate) struct ClientShellState {
     pub(super) sidebar_section_split: f32,
     pub(super) sidebar_section_split_manual: bool,
     pub(super) collapsed_sidebar_sections: super::sidebar_sections::CollapsedSidebarSections,
+    pub(super) foot_row_limits: super::sidebar_sections::FootRowLimits,
     pub(super) agent_panel_sort_manual: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
@@ -1034,6 +1040,7 @@ impl ClientShellState {
                 .or_default()
                 .extend(saved.collapsed_groups);
         }
+        let local_label = config.machine_name.clone();
         Self {
             machine_diagnostics: Default::default(),
             system_widgets: Default::default(),
@@ -1059,6 +1066,10 @@ impl ClientShellState {
                 super::sidebar_sections::CollapsedSidebarSections::from_names(
                     &preferences.collapsed_sidebar_sections,
                 ),
+            foot_row_limits: super::sidebar_sections::FootRowLimits {
+                tools: preferences.sidebar_tools_rows,
+                system: preferences.sidebar_system_rows,
+            },
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
             last_sidebar_divider_click: None,
             chrome_drag: None,
@@ -1080,7 +1091,7 @@ impl ClientShellState {
             last_composed_at: None,
             selection_repaint_deadline: None,
             hits: ShellHitMap::default(),
-            endpoints: vec![local_endpoint()],
+            endpoints: vec![local_endpoint(&local_label)],
             active_endpoint_id: ClientEndpointId::Local,
             collapsed_endpoints: HashSet::new(),
             mode: ClientShellMode::Terminal,

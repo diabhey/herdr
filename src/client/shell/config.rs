@@ -90,6 +90,8 @@ impl ClientShellState {
             collapsed_groups,
             remote_collapsed_groups,
             collapsed_sidebar_sections: self.collapsed_sidebar_sections.names(),
+            sidebar_tools_rows: self.foot_row_limits.tools,
+            sidebar_system_rows: self.foot_row_limits.system,
         };
         if let Err(error) = preferences::store(path, preferences) {
             self.set_endpoint_error(error);
@@ -107,6 +109,14 @@ impl ClientShellState {
                     &loaded.invalid_sections,
                 );
                 self.refresh_host_palette();
+                let machine_name = self.config.machine_name.clone();
+                if let Some(local) = self
+                    .endpoints
+                    .iter_mut()
+                    .find(|endpoint| endpoint.endpoint_id.is_local())
+                {
+                    local.label = machine_name;
+                }
                 if !self.sidebar_width_manual {
                     self.sidebar_width = self.config.sidebar_width;
                 }
@@ -149,6 +159,7 @@ impl ClientShellConfig {
             agents: config.ui.sidebar.agents.clone(),
             agent_panel_sort: config.ui.agent_panel_sort,
             status_indicators: config.ui.status_indicators,
+            machine_name: local_machine_name(config.ui.machine_name.as_deref()),
             sound_enabled: config.ui.sound.enabled,
             toast_delivery: config.ui.toast.delivery,
             toast_delay_seconds: config.ui.toast.delay_seconds,
@@ -376,6 +387,7 @@ impl ClientShellConfig {
                 self.agents = ui.sidebar.agents.clone();
                 self.agent_panel_sort = ui.agent_panel_sort;
                 self.status_indicators = ui.status_indicators;
+                self.machine_name = local_machine_name(ui.machine_name.as_deref());
                 self.sound_enabled = ui.sound.enabled;
                 self.toast_delivery = ui.toast.delivery;
                 self.toast_delay_seconds = ui.toast.delay_seconds;
@@ -491,6 +503,14 @@ impl ClientShellConfig {
             rows: surface.height.max(1),
         }
     }
+}
+
+/// `[ui] machine_name`, or `Local` when unset or blank.
+fn local_machine_name(name: Option<&str>) -> String {
+    name.map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Local")
+        .to_string()
 }
 
 #[cfg(test)]

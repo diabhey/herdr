@@ -28,6 +28,7 @@ impl HostResourceSampler {
                 .ok()
                 .and_then(|text| parse_net_dev(&text)),
             battery: battery(),
+            top_process: None,
         })
     }
 }

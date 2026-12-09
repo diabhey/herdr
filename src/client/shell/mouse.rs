@@ -1030,6 +1030,11 @@ impl ClientShellState {
                     self.set_sidebar_section_from_row(mouse.row, outcome);
                     return;
                 }
+                Some(ClientChromeDrag::FootSection(handle)) => {
+                    let handle = *handle;
+                    self.drag_foot_handle(handle, mouse.row, outcome);
+                    return;
+                }
                 Some(ClientChromeDrag::WorkspaceScrollbar { grab_row_offset }) => {
                     if let Some(metrics) = self.hits.workspace_scroll_metrics {
                         let offset = crate::ui::scrollbar_offset_from_drag_row(
@@ -1357,7 +1362,9 @@ impl ClientShellState {
                             );
                         }
                     }
-                    ClientChromeDrag::SidebarWidth | ClientChromeDrag::SidebarSection => {
+                    ClientChromeDrag::SidebarWidth
+                    | ClientChromeDrag::SidebarSection
+                    | ClientChromeDrag::FootSection(_) => {
                         self.persist_chrome_preferences(outcome);
                     }
                     ClientChromeDrag::WorkspaceScrollbar { .. }
@@ -1969,6 +1976,16 @@ impl ClientShellState {
                     }
                     return;
                 }
+                if let Some(handle) = self
+                    .hits
+                    .foot_handles
+                    .iter()
+                    .find(|handle| super::contains(handle.rect, point))
+                    .copied()
+                {
+                    self.chrome_drag = Some(ClientChromeDrag::FootSection(handle));
+                    return;
+                }
                 if super::contains(self.hits.sidebar_section_divider, point) {
                     self.chrome_drag = Some(ClientChromeDrag::SidebarSection);
                     self.set_sidebar_section_from_row(mouse.row, outcome);
@@ -2030,6 +2047,9 @@ impl ClientShellState {
                     .map(|(_, section)| *section)
                 {
                     self.toggle_sidebar_section(section, outcome);
+                    return;
+                }
+                if self.click_tool(point, outcome) {
                     return;
                 }
                 if super::contains(self.hits.agent_sort_toggle, point) {

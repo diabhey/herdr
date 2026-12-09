@@ -3020,3 +3020,14 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
         }] if activated == &endpoint_id && workspace_id == "ws_1"
     ));
 }
+
+#[test]
+fn local_machine_takes_its_configured_name() {
+    let named: Config = toml::from_str("[ui]\nmachine_name = 'mamba'\n").expect("named config");
+    let state = ClientShellState::new(ClientShellConfig::from_config(&named));
+    assert_eq!(state.endpoint_label(&ClientEndpointId::Local), "mamba");
+
+    let blank: Config = toml::from_str("[ui]\nmachine_name = '  '\n").expect("blank config");
+    let state = ClientShellState::new(ClientShellConfig::from_config(&blank));
+    assert_eq!(state.endpoint_label(&ClientEndpointId::Local), "Local");
+}
