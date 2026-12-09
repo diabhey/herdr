@@ -1,7 +1,7 @@
 //! Scans that outlive the grid.
 //!
 //! herdr ends every process in a pane's session when the pane closes. So the
-//! grid doesn't scan itself: it starts `sonar worker` in a session of its own,
+//! grid doesn't scan itself: it starts `atlas worker` in a session of its own,
 //! and the worker writes each [`Update`] to a log in the plugin state
 //! directory. The grid reads the log as it grows. A grid opened while a worker
 //! runs reads the log from the top and carries on from there.
@@ -69,7 +69,7 @@ impl Files {
         // Start the log here, so the grid can read it before the worker writes.
         File::create(&self.log).with_context(|| format!("creating {}", self.log.display()))?;
         remove(&self.stop)?;
-        let program = std::env::current_exe().context("finding the sonar binary")?;
+        let program = std::env::current_exe().context("finding the atlas binary")?;
         let mut command = Command::new(program);
         command
             .arg("worker")
@@ -192,7 +192,7 @@ impl Follower {
     }
 }
 
-/// `sonar worker`: run one scan with no terminal, log every update, and save
+/// `atlas worker`: run one scan with no terminal, log every update, and save
 /// the result. Started by [`Files::spawn`].
 pub fn work(depth: Depth, target: Target, files: &Files) -> anyhow::Result<()> {
     let pid = std::process::id().to_string();
@@ -251,7 +251,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
-            std::env::temp_dir().join(format!("sonar-background-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atlas-background-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory

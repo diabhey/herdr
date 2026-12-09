@@ -1,5 +1,5 @@
-id = "sonar"
-name = "Sonar"
+id = "atlas"
+name = "Atlas"
 version = "0.1.0"
 min_herdr_version = "0.9.5"
 description = "Port scanner for the Wi-Fi you're on: every device and every open port in one grid"
@@ -11,16 +11,16 @@ command = ["cargo", "build", "--release", "--locked"]
 
 # Opens in a new tab. Press t for a terminal on its right, for an agent to ask
 # about the scan. It shows the last scan straight away and closes with q. A scan
-# keeps running in the background after it closes; open sonar again to watch
+# keeps running in the background after it closes; open atlas again to watch
 # it or stop it.
 [[panes]]
 id = "scan"
-title = "sonar"
+title = "atlas"
 placement = "tab"
 command = ["sh", "run.sh"]
 
 [[actions]]
 id = "scan"
-title = "Open the sonar port scanner"
+title = "Open the atlas port scanner"
 contexts = ["workspace"]
 command = ["sh", "open-tab.sh"]

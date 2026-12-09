@@ -1,5 +1,5 @@
 [package]
-name = "sonar"
+name = "atlas"
 version = "0.1.0"
 edition = "2024"
 description = "Port scanner for the Wi-Fi you're on, packaged as a herdr plugin"
