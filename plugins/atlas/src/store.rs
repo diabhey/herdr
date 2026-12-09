@@ -35,7 +35,7 @@ impl Entry {
 
 impl Store {
     /// The store under a plugin state directory. Moves a scan saved by an
-    /// older sonar into it.
+    /// older atlas into it.
     pub fn open(state_directory: &Path) -> Store {
         let store = Store {
             directory: state_directory.join("networks"),
@@ -104,7 +104,7 @@ impl Store {
     }
 }
 
-/// The router's MAC, from the network or, for scans saved before sonar
+/// The router's MAC, from the network or, for scans saved before atlas
 /// recorded it there, from the router's row in the scan.
 fn router_mac<'a>(network: &'a Network, devices: &'a [Device]) -> Option<&'a str> {
     network.gateway_mac.as_deref().or_else(|| {
@@ -201,7 +201,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
-            std::env::temp_dir().join(format!("sonar-store-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atlas-store-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory

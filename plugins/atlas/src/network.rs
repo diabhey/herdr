@@ -28,7 +28,7 @@ pub struct Network {
     /// router, so this is what tells home from a cafe.
     #[serde(default)]
     pub gateway_mac: Option<String>,
-    /// The Wi-Fi name, when macOS tells sonar. It hides the name from apps
+    /// The Wi-Fi name, when macOS tells atlas. It hides the name from apps
     /// without Location Services access, which usually includes this one.
     #[serde(default)]
     pub ssid: Option<String>,
@@ -84,13 +84,13 @@ pub fn detect() -> anyhow::Result<Network> {
         let routes = parse_default_routes(&output("netstat", &["-rn", "-f", "inet"])?);
         let Some((physical, physical_gateway)) = route_beside(&routes, &interface) else {
             bail!(
-                "A VPN on {interface} is this Mac's only route, so sonar can't find the local network."
+                "A VPN on {interface} is this Mac's only route, so atlas can't find the local network."
             );
         };
         details = output("ifconfig", &[&physical])?;
         if is_tunnel(&details) {
             bail!(
-                "{interface} and {physical} are both VPN tunnels, so sonar can't find the local network."
+                "{interface} and {physical} are both VPN tunnels, so atlas can't find the local network."
             );
         }
         vpn = Some(std::mem::replace(&mut interface, physical));
@@ -144,7 +144,7 @@ fn build(
     network.base = Ipv4Addr::from(u32::from(own_address) & network.mask());
     if !own_address.is_private() {
         bail!(
-            "{} isn't a private network, so sonar won't scan it.",
+            "{} isn't a private network, so atlas won't scan it.",
             network.cidr()
         );
     }

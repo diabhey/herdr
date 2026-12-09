@@ -1,6 +1,6 @@
 #!/bin/sh
-# `t` in sonar → split a terminal off the right of sonar's pane, for an agent
-# to answer questions about the scan. Herdr runs sonar with $HERDR_PANE_ID
+# `t` in atlas → split a terminal off the right of atlas's pane, for an agent
+# to answer questions about the scan. Herdr runs atlas with $HERDR_PANE_ID
 # and the plugin's directories set.
 set -eu
 herdr="${HERDR_BIN_PATH:-herdr}"
@@ -22,5 +22,5 @@ if [ -n "${HERDR_PLUGIN_CONFIG_DIR:-}" ] && [ -f "$config" ]; then
     fi
 fi
 
-# Sonar keeps 60% of the width; the grid needs it more than the terminal does.
+# Atlas keeps 60% of the width; the grid needs it more than the terminal does.
 "$herdr" pane split "$HERDR_PANE_ID" --direction right --ratio 0.6 --cwd "$terminal_dir" --focus >/dev/null

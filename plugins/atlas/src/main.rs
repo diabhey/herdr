@@ -30,11 +30,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::Store;
 
-const HELP: &str = "sonar: port scanner for the Wi-Fi you're on
+const HELP: &str = "atlas: port scanner for the Wi-Fi you're on
 
-  sonar                          Open the grid: devices down the side, ports across the top
-  sonar scan                     Scan once and print the results as text
-  sonar workspace --root DIR     Make DIR/<router name> for the network this Mac is
+  atlas                          Open the grid: devices down the side, ports across the top
+  atlas scan                     Scan once and print the results as text
+  atlas workspace --root DIR     Make DIR/<router name> for the network this Mac is
                                  on, link its saved scan in, and print the path
 
 Scans started from the grid run in the background and keep going after it
@@ -45,7 +45,7 @@ Options:
   --state-dir DIR                Where scans are saved, one per network
                                  (default: $HERDR_PLUGIN_STATE_DIR)
 
-Inside herdr: herdr plugin action invoke sonar.scan
+Inside herdr: herdr plugin action invoke atlas.scan
 Keys: ↑/↓ device, ←/→ port, s scan network, r rescan device, d depth, x stop scan,
       p ping port, o open in browser, n networks, t terminal beside the grid, q close.";
 
@@ -60,10 +60,10 @@ pub(crate) fn now() -> i64 {
 
 struct Args {
     print: bool,
-    /// `sonar worker`: the background half of a scan the grid started.
+    /// `atlas worker`: the background half of a scan the grid started.
     worker: bool,
     device: Option<std::net::Ipv4Addr>,
-    /// `sonar workspace --root DIR`.
+    /// `atlas workspace --root DIR`.
     workspace: bool,
     workspace_root: Option<PathBuf>,
     depth: Depth,
@@ -117,7 +117,7 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("sonar {}", env!("CARGO_PKG_VERSION"));
+                println!("atlas {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             other => anyhow::bail!("unknown argument {other:?}\n\n{HELP}"),
@@ -141,7 +141,7 @@ fn main() -> anyhow::Result<()> {
     let directory = state_directory(args.state);
     if args.worker {
         let directory =
-            directory.ok_or_else(|| anyhow::anyhow!("sonar worker needs --state-dir"))?;
+            directory.ok_or_else(|| anyhow::anyhow!("atlas worker needs --state-dir"))?;
         let target = args
             .device
             .map_or(scan::Target::Network, scan::Target::Device);
@@ -150,7 +150,7 @@ fn main() -> anyhow::Result<()> {
     if args.workspace {
         let root = args
             .workspace_root
-            .ok_or_else(|| anyhow::anyhow!("sonar workspace needs --root DIR"))?;
+            .ok_or_else(|| anyhow::anyhow!("atlas workspace needs --root DIR"))?;
         let store = directory.as_deref().map(Store::open);
         println!("{}", workspace::prepare(&root, store.as_ref())?.display());
         return Ok(());
@@ -160,12 +160,12 @@ fn main() -> anyhow::Result<()> {
     }
     anyhow::ensure!(
         stdout().is_terminal() && std::io::stdin().is_terminal(),
-        "sonar needs an interactive terminal. Use sonar --help for usage."
+        "atlas needs an interactive terminal. Use atlas --help for usage."
     );
     run(args.depth, directory)
 }
 
-/// `sonar scan`: one network scan, progress on stderr, results on stdout.
+/// `atlas scan`: one network scan, progress on stderr, results on stdout.
 fn print_scan(depth: Depth, directory: Option<PathBuf>) -> anyhow::Result<()> {
     let (sender, updates) = mpsc::channel();
     // The scan's network update loads that network's last scan.

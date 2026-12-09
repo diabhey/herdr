@@ -729,7 +729,7 @@ impl App {
                     }
                     Err(error) => self.show_error(format!("Couldn't open a terminal: {error}")),
                 },
-                None => self.show_error("A terminal beside sonar needs herdr.".to_owned()),
+                None => self.show_error("A terminal beside atlas needs herdr.".to_owned()),
             },
             Action::OpenUrl => {
                 if let Some(url) = self.selected_url() {
@@ -770,7 +770,7 @@ impl App {
 
     fn draw_bar(&self, frame: &mut Frame, area: Rect) {
         let mut left = Line::from(vec![
-            Span::styled(" sonar ", theme::chip()),
+            Span::styled(" atlas ", theme::chip()),
             Span::raw("  "),
         ]);
         match &self.network {
@@ -1282,7 +1282,7 @@ impl App {
         }
     }
 
-    /// The scan as plain text, for `sonar scan`.
+    /// The scan as plain text, for `atlas scan`.
     pub fn report(&self) -> String {
         let mut text = String::new();
         if let Some(network) = &self.network {
@@ -1431,7 +1431,7 @@ fn pad(text: &str, width: usize) -> String {
     }
 }
 
-/// The script that splits a terminal off sonar's pane. Only inside herdr,
+/// The script that splits a terminal off atlas's pane. Only inside herdr,
 /// which tells a plugin pane where its plugin lives.
 fn terminal_script() -> Option<std::path::PathBuf> {
     let root = std::env::var_os("HERDR_PLUGIN_ROOT").filter(|root| !root.is_empty())?;
@@ -1932,7 +1932,7 @@ mod tests {
 
     fn scratch_store(name: &str) -> (std::path::PathBuf, Store) {
         let directory =
-            std::env::temp_dir().join(format!("sonar-app-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atlas-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let store = Store::open(&directory);

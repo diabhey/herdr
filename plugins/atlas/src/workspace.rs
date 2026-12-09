@@ -1,4 +1,4 @@
-//! `sonar workspace`: a directory per network, for the terminal that opens
+//! `atlas workspace`: a directory per network, for the terminal that opens
 //! beside the grid. Notes, scripts and agent sessions about a network stay
 //! together, and the network's saved scan is linked in for an agent to read.
 
@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 
 /// Written into each directory, so a second router with the same name gets a
 /// directory of its own instead of sharing this one.
-const MARKER: &str = ".sonar-network";
+const MARKER: &str = ".atlas-network";
+/// The marker atlas wrote while it was called sonar; such a directory is taken over.
+const LEGACY_MARKER: &str = ".sonar-network";
 /// The link to the network's saved scan.
-const SCAN_LINK: &str = "sonar-scan.json";
+const SCAN_LINK: &str = "atlas-scan.json";
+const LEGACY_SCAN_LINK: &str = "sonar-scan.json";
 /// Keeps the directory out of git when the root is a repository.
 const GITIGNORE: &str = ".gitignore";
 
@@ -69,10 +72,11 @@ fn claim(root: &Path, name: &str, identity: &str) -> anyhow::Result<PathBuf> {
             root.join(format!("{name}-{attempt}"))
         };
         let marker = directory.join(MARKER);
+        adopt_legacy_marker(&directory, &marker);
         match std::fs::read_to_string(&marker) {
             Ok(owner) if owner.trim() == identity => return Ok(directory),
             Ok(_) => continue,
-            // A directory sonar didn't make: someone else's, so leave it be.
+            // A directory atlas didn't make: someone else's, so leave it be.
             Err(_) if directory.exists() => continue,
             Err(_) => {
                 std::fs::create_dir_all(&directory)
@@ -86,6 +90,14 @@ fn claim(root: &Path, name: &str, identity: &str) -> anyhow::Result<PathBuf> {
     unreachable!("the loop only ends by returning")
 }
 
+/// Renames a sonar-era marker, so directories made before the rename stay claimed.
+fn adopt_legacy_marker(directory: &Path, marker: &Path) {
+    let legacy = directory.join(LEGACY_MARKER);
+    if !marker.exists() && legacy.exists() {
+        let _ = std::fs::rename(&legacy, marker);
+    }
+}
+
 /// A `.gitignore` of `*`, so git skips the directory and all it holds. One
 /// already there is left as it is.
 fn ignore_in_git(directory: &Path) -> anyhow::Result<()> {
@@ -95,19 +107,27 @@ fn ignore_in_git(directory: &Path) -> anyhow::Result<()> {
     }
     std::fs::write(
         &path,
-        "# Made by sonar: keep this network's directory out of git.\n*\n",
+        "# Made by atlas: keep this network's directory out of git.\n*\n",
     )
     .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Point `sonar-scan.json` at the network's saved scan. The link may dangle
+/// Point `atlas-scan.json` at the network's saved scan. The link may dangle
 /// until the first scan of the network is saved.
 fn link_scan(directory: &Path, scan: &Path) -> anyhow::Result<()> {
+    // The sonar-era link points at the old state directory; drop it if it is ours.
+    let legacy = directory.join(LEGACY_SCAN_LINK);
+    if legacy
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        let _ = std::fs::remove_file(&legacy);
+    }
     let link = directory.join(SCAN_LINK);
     if std::fs::read_link(&link).is_ok_and(|target| target == scan) {
         return Ok(());
     }
-    // Only replace a link sonar made, never a file someone saved there.
+    // Only replace a link atlas made, never a file someone saved there.
     if link
         .symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
@@ -139,7 +159,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
-            std::env::temp_dir().join(format!("sonar-workspace-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("atlas-workspace-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         directory
@@ -165,7 +185,7 @@ mod tests {
             claim(&root, "fortinet-router", "00:09:0f:11:22:33").unwrap(),
             home
         );
-        // A directory sonar didn't make is left alone.
+        // A directory atlas didn't make is left alone.
         std::fs::create_dir_all(root.join("attic")).unwrap();
         assert_eq!(
             claim(&root, "attic", "7c:10").unwrap(),
@@ -209,6 +229,27 @@ mod tests {
             std::fs::read_to_string(root.join(SCAN_LINK)).unwrap(),
             "mine"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directories_made_under_the_old_name_are_taken_over() {
+        let root = scratch("legacy");
+        let directory = root.join("fortinet-router");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join(LEGACY_MARKER), "00:09:0f:11:22:33\n").unwrap();
+        std::os::unix::fs::symlink(root.join("old.json"), directory.join(LEGACY_SCAN_LINK))
+            .unwrap();
+
+        let claimed = claim(&root, "fortinet-router", "00:09:0f:11:22:33").unwrap();
+        assert_eq!(claimed, directory);
+        assert!(directory.join(MARKER).exists());
+        assert!(!directory.join(LEGACY_MARKER).exists());
+
+        let scan = root.join("router-a.json");
+        link_scan(&directory, &scan).unwrap();
+        assert_eq!(std::fs::read_link(directory.join(SCAN_LINK)).unwrap(), scan);
+        assert!(directory.join(LEGACY_SCAN_LINK).symlink_metadata().is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
