@@ -1,3 +1,4 @@
+use super::super::sidebar_sections as sections;
 use super::*;
 use ratatui::{
     text::Line,
@@ -211,21 +212,85 @@ pub(crate) fn render_sidebar(
     } else {
         Rect::new(area.right().saturating_sub(1), area.y, 1, area.height)
     };
-    let (workspace_area, detail_area) =
-        crate::ui::expanded_sidebar_sections(area, state.sidebar_section_split);
-    hits.sidebar_section_divider =
-        crate::ui::sidebar_section_divider_rect(area, state.sidebar_section_split);
-    put_text(
+    let collapsed = state.collapsed_sidebar_sections;
+    let layout = sections::sidebar_section_layout(
+        area,
+        state.sidebar_section_split,
+        collapsed,
+        super::super::system_widgets::wanted_rows(state.system_widgets),
+    );
+    let workspace_area = layout.spaces;
+    hits.sidebar_section_divider = layout.divider;
+    let spaces_collapsed = collapsed.contains(sections::SidebarSection::Spaces);
+    sections::render_section_header(
         buffer,
         workspace_area.x,
         workspace_area.y,
         workspace_area.width,
-        " spaces",
-        Style::default()
-            .fg(palette.overlay0)
-            .add_modifier(Modifier::BOLD),
+        sections::SidebarSection::Spaces,
+        "spaces",
+        spaces_collapsed,
+        config,
+        hits,
     );
+    if spaces_collapsed {
+        sections::render_header_menu(
+            buffer,
+            workspace_area,
+            super::super::global_menu::global_menu_attention(snapshot),
+            config,
+            hits,
+        );
+    } else {
+        render_workspace_section(buffer, workspace_area, snapshot, config, state, hits);
+    }
 
+    super::render_agent_panel(
+        buffer,
+        layout.agents,
+        snapshot,
+        config,
+        collapsed.contains(sections::SidebarSection::Agents),
+        state.agent_scroll,
+        hits,
+    );
+    if let Some(system_area) = layout.system {
+        super::super::system_widgets::render_system_widgets(
+            buffer,
+            system_area,
+            state.system_widgets,
+            collapsed.contains(sections::SidebarSection::System),
+            config,
+            hits,
+        );
+    }
+
+    hits.sidebar_toggle = Rect::new(
+        area.right().saturating_sub(2),
+        area.bottom().saturating_sub(1),
+        u16::from(area.width > 1),
+        u16::from(area.height > 0),
+    );
+    put_text(
+        buffer,
+        hits.sidebar_toggle.x,
+        hits.sidebar_toggle.y,
+        hits.sidebar_toggle.width,
+        "«",
+        Style::default().fg(palette.overlay0),
+    );
+}
+
+/// The workspace list and its `new`/`menu` footer.
+fn render_workspace_section(
+    buffer: &mut Buffer,
+    workspace_area: Rect,
+    snapshot: &ClientShellSnapshot,
+    config: &ClientShellConfig,
+    state: &mut ShellRenderState<'_>,
+    hits: &mut ShellHitMap,
+) {
+    let palette = &config.palette;
     let entries = workspace_entries(snapshot, state.collapsed_groups);
     let body = Rect::new(
         workspace_area.x,
@@ -429,30 +494,6 @@ pub(crate) fn render_sidebar(
             );
         }
     }
-
-    super::render_agent_panel(
-        buffer,
-        detail_area,
-        snapshot,
-        config,
-        state.agent_scroll,
-        hits,
-    );
-
-    hits.sidebar_toggle = Rect::new(
-        area.right().saturating_sub(2),
-        area.bottom().saturating_sub(1),
-        u16::from(area.width > 1),
-        u16::from(area.height > 0),
-    );
-    put_text(
-        buffer,
-        hits.sidebar_toggle.x,
-        hits.sidebar_toggle.y,
-        hits.sidebar_toggle.width,
-        "«",
-        Style::default().fg(palette.overlay0),
-    );
 }
 
 pub(crate) fn workspace_entries(

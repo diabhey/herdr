@@ -89,6 +89,7 @@ impl ClientShellState {
                 .then_some(self.config.agent_panel_sort),
             collapsed_groups,
             remote_collapsed_groups,
+            collapsed_sidebar_sections: self.collapsed_sidebar_sections.names(),
         };
         if let Err(error) = preferences::store(path, preferences) {
             self.set_endpoint_error(error);

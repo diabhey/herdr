@@ -49,6 +49,7 @@ pub(super) fn render_expanded(
     endpoints: &[ClientShellEndpoint],
     active_endpoint_id: &ClientEndpointId,
     config: &ClientShellConfig,
+    collapsed: bool,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
@@ -56,6 +57,7 @@ pub(super) fn render_expanded(
         buffer,
         area,
         agent_view_label,
+        collapsed,
         config,
         hits,
     ) {

@@ -27,6 +27,7 @@ mod frame_output;
 #[cfg(test)]
 mod frame_output_tests;
 mod handshake;
+mod host_resources;
 mod image_files;
 mod input;
 mod loop_config;
@@ -667,6 +668,9 @@ async fn run_client_loop(
     if state.shell.is_some() && !is_remote_client && state.attach_escape.is_none() {
         catalog_reload::watch_profiles(event_tx.clone(), should_quit.clone());
     }
+    if state.shell.is_some() && state.attach_escape.is_none() {
+        host_resources::watch(event_tx.clone(), should_quit.clone());
+    }
 
     // This (foreground) client owns the prefix ASCII input-source switch
     // (implemented on macOS and Windows; a no-op on other platforms).
@@ -848,6 +852,18 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
+            ClientLoopEvent::SystemReadings(readings) => {
+                let frozen = state.presentation_frozen;
+                let size = state.reported_size;
+                let frame = state.shell.as_mut().and_then(|shell| {
+                    (shell.receive_system_readings(readings) && !frozen)
+                        .then(|| shell.compose(size.0, size.1))
+                        .flatten()
+                });
+                if let Some(frame) = frame {
+                    state.present_frame(frame);
+                }
+            }
             #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
                 let image_bridge_active = endpoint_accepts_local_images(
