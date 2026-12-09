@@ -245,6 +245,7 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) sidebar_collapsed: bool,
     pub(super) sidebar_section_split: f32,
     pub(super) collapsed_sidebar_sections: super::sidebar_sections::CollapsedSidebarSections,
+    pub(super) foot_row_limits: super::sidebar_sections::FootRowLimits,
     pub(super) tab_drag_insert_index: Option<usize>,
     pub(super) selected_workspace_id: Option<&'a WorkspaceNavigationTarget>,
     pub(super) reveal_navigation_workspace: &'a mut bool,

@@ -1,5 +1,5 @@
-//! Host CPU, GPU, memory, disk, network and battery widgets at the foot of the
-//! expanded sidebar.
+//! Host CPU, GPU, top app, memory, disk, network, battery and agent usage widgets at
+//! the foot of the expanded sidebar.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use ratatui::style::Color;
 
 use super::render::{display_width, put_text};
 use super::*;
-use crate::platform::{BatteryReading, HostResourceUsage, NetworkBytes, ResourceGauge};
+use crate::platform::{BatteryReading, HostResourceUsage, NetworkBytes, ResourceGauge, TopProcess};
 
 /// Columns left free on the right for the sidebar collapse toggle.
 const TOGGLE_GUTTER: u16 = 2;
@@ -18,8 +18,23 @@ const LABEL_WIDTH: u16 = 6;
 const SPARK_LEVELS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// One client-side view of host resources, with counters already turned into rates.
+/// Today's agent token use and the latest Codex rate-limit reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AgentUsage {
+    pub(crate) claude_tokens: u64,
+    pub(crate) codex_tokens: u64,
+    pub(crate) codex_limit: Option<RateLimit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RateLimit {
+    pub(crate) used_percent: u8,
+    /// Unix seconds.
+    pub(crate) resets_at: Option<i64>,
+}
+
+/// One client-side view of host resources, with counters already turned into rates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct SystemReadings {
     pub(crate) memory: ResourceGauge,
     pub(crate) swap: ResourceGauge,
@@ -29,12 +44,13 @@ pub(crate) struct SystemReadings {
     pub(crate) gpu_percent: Option<u8>,
     pub(crate) network_per_second: Option<NetworkBytes>,
     pub(crate) battery: Option<BatteryReading>,
+    pub(crate) top_process: Option<TopProcess>,
 }
 
 impl SystemReadings {
     /// Rates come from the previous sample; the first CPU reading averages since boot.
     pub(crate) fn derive(
-        previous: Option<(HostResourceUsage, Duration)>,
+        previous: Option<(&HostResourceUsage, Duration)>,
         current: HostResourceUsage,
     ) -> Self {
         let cpu_percent = current.cpu_ticks.and_then(|ticks| {
@@ -67,6 +83,7 @@ impl SystemReadings {
             gpu_percent: current.gpu_utilization,
             network_per_second,
             battery: current.battery,
+            top_process: current.top_process,
         }
     }
 }
@@ -74,6 +91,7 @@ impl SystemReadings {
 #[derive(Debug, Default)]
 pub(crate) struct SystemWidgets {
     readings: Option<SystemReadings>,
+    agent_usage: Option<AgentUsage>,
     cpu_history: VecDeque<u8>,
     gpu_history: VecDeque<u8>,
 }
@@ -86,7 +104,7 @@ impl SystemWidgets {
     }
 
     fn rows(&self) -> Vec<WidgetRow<'_>> {
-        let Some(readings) = self.readings else {
+        let Some(readings) = &self.readings else {
             return Vec::new();
         };
         let mut rows = Vec::new();
@@ -106,6 +124,9 @@ impl SystemWidgets {
                 temperature: None,
             });
         }
+        if let Some(top) = &readings.top_process {
+            rows.push(WidgetRow::Top(top));
+        }
         rows.push(WidgetRow::Gauge("ram", readings.memory));
         rows.push(WidgetRow::Gauge("swap", readings.swap));
         rows.push(WidgetRow::Gauge("disk", readings.disk));
@@ -114,6 +135,14 @@ impl SystemWidgets {
         }
         if let Some(battery) = readings.battery {
             rows.push(WidgetRow::Battery(battery));
+        }
+        if let Some(usage) = self.agent_usage {
+            if usage.claude_tokens > 0 || usage.codex_tokens > 0 {
+                rows.push(WidgetRow::Tokens(usage));
+            }
+            if let Some(limit) = usage.codex_limit {
+                rows.push(WidgetRow::Limit(limit));
+            }
         }
         rows
     }
@@ -138,6 +167,9 @@ enum WidgetRow<'a> {
     Gauge(&'static str, ResourceGauge),
     Network(NetworkBytes),
     Battery(BatteryReading),
+    Top(&'a TopProcess),
+    Tokens(AgentUsage),
+    Limit(RateLimit),
 }
 
 impl ClientShellState {
@@ -145,6 +177,13 @@ impl ClientShellState {
     pub(crate) fn receive_system_readings(&mut self, readings: SystemReadings) -> bool {
         self.system_widgets.receive(readings);
         true
+    }
+
+    /// Returns true when the shown usage changed.
+    pub(crate) fn receive_agent_usage(&mut self, usage: AgentUsage) -> bool {
+        let changed = self.system_widgets.agent_usage != Some(usage);
+        self.system_widgets.agent_usage = Some(usage);
+        changed
     }
 }
 
@@ -176,11 +215,12 @@ pub(super) fn render_system_widgets(
         &"─".repeat(area.width as usize),
         Style::default().fg(palette.surface_dim),
     );
-    super::sidebar_sections::render_section_header(
+    let header = Rect::new(area.x, area.y, area.width.saturating_sub(TOGGLE_GUTTER), 1);
+    let label_width = super::sidebar_sections::render_section_header(
         buffer,
-        area.x,
-        area.y,
-        area.width.saturating_sub(TOGGLE_GUTTER),
+        header.x,
+        header.y,
+        header.width,
         super::sidebar_sections::SidebarSection::System,
         "system",
         collapsed,
@@ -189,6 +229,16 @@ pub(super) fn render_system_widgets(
     );
     if collapsed {
         return;
+    }
+    if config.mouse_capture {
+        super::sidebar_sections::register_foot_handle(
+            hits,
+            header,
+            label_width,
+            area,
+            super::sidebar_sections::SidebarSection::System,
+            wanted_rows(widgets),
+        );
     }
     for (offset, row) in widgets.rows().iter().enumerate() {
         let y = area.y + 1 + offset as u16;
@@ -200,6 +250,9 @@ pub(super) fn render_system_widgets(
             WidgetRow::Spark { label, .. } | WidgetRow::Gauge(label, _) => label,
             WidgetRow::Network(_) => "net",
             WidgetRow::Battery(_) => "bat",
+            WidgetRow::Top(_) => "top",
+            WidgetRow::Tokens(_) => "tok",
+            WidgetRow::Limit(_) => "lim",
         };
         put_text(
             buffer,
@@ -245,6 +298,67 @@ pub(super) fn render_system_widgets(
                     palette,
                 );
             }
+            WidgetRow::Top(top) => render_top_row(buffer, rect, top, palette),
+            WidgetRow::Tokens(usage) => render_tokens_row(buffer, rect, *usage, palette),
+            WidgetRow::Limit(limit) => {
+                let ratio = f64::from(limit.used_percent) / 100.0;
+                render_bar_row(
+                    buffer,
+                    rect,
+                    Some(ratio),
+                    &limit_value(*limit, now_unix()),
+                    load_color(Some(ratio), palette),
+                    palette,
+                );
+            }
+        }
+    }
+}
+
+/// `Google Chrome` then its load flush right; 100% is one full core.
+fn render_top_row(buffer: &mut Buffer, rect: Rect, top: &TopProcess, palette: &Palette) {
+    let percent = format!(" {}%", top.cpu_percent);
+    let color = load_color(Some((f64::from(top.cpu_percent) / 100.0).min(1.0)), palette);
+    let Some(value_x) = put_value(buffer, rect, &[(percent, color)]) else {
+        return;
+    };
+    let name_x = rect.x + LABEL_WIDTH;
+    let name_width = value_x.saturating_sub(name_x);
+    put_text(
+        buffer,
+        name_x,
+        rect.y,
+        name_width,
+        &crate::ui::truncate_end(&top.name, name_width as usize),
+        Style::default().fg(palette.text),
+    );
+}
+
+/// `claude 1.2M codex 340K`, shortened to `cl 1.2M cx 340K` when narrow.
+fn render_tokens_row(buffer: &mut Buffer, rect: Rect, usage: AgentUsage, palette: &Palette) {
+    let room = rect.width.saturating_sub(LABEL_WIDTH);
+    for (claude, codex) in [("claude ", " codex "), ("cl ", " cx ")] {
+        let mut value = Vec::new();
+        if usage.claude_tokens > 0 {
+            value.push((claude.to_string(), palette.overlay0));
+            value.push((token_count(usage.claude_tokens), palette.text));
+        }
+        if usage.codex_tokens > 0 {
+            let label = if value.is_empty() {
+                codex.trim_start()
+            } else {
+                codex
+            };
+            value.push((label.to_string(), palette.overlay0));
+            value.push((token_count(usage.codex_tokens), palette.text));
+        }
+        let width = value
+            .iter()
+            .map(|(text, _)| display_width(text))
+            .sum::<u16>();
+        if width <= room {
+            put_value(buffer, rect, &value);
+            return;
         }
     }
 }
@@ -399,6 +513,41 @@ fn battery_value(battery: BatteryReading) -> String {
     format!("{}%{source}", battery.percent)
 }
 
+/// `950`, `12K`, `1.2M`.
+fn token_count(tokens: u64) -> String {
+    let (value, unit) = match tokens {
+        0..1_000 => return tokens.to_string(),
+        1_000..1_000_000 => (tokens as f64 / 1e3, "K"),
+        1_000_000..1_000_000_000 => (tokens as f64 / 1e6, "M"),
+        _ => (tokens as f64 / 1e9, "B"),
+    };
+    if value < 10.0 {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("{value:.0}{unit}")
+    }
+}
+
+/// `cx 16% 3d`: Codex's share of its window used and the time until it resets.
+fn limit_value(limit: RateLimit, now: i64) -> String {
+    let reset = limit
+        .resets_at
+        .map(|at| at.saturating_sub(now).max(0))
+        .map(|seconds| match seconds {
+            0..3_600 => format!(" {}m", seconds / 60),
+            3_600..86_400 => format!(" {}h", seconds / 3_600),
+            _ => format!(" {}d", seconds / 86_400),
+        })
+        .unwrap_or_default();
+    format!("cx {}%{reset}", limit.used_percent)
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
 fn gib(bytes: u64) -> String {
     let value = bytes as f64 / GIB;
     if value < 10.0 {
@@ -445,13 +594,17 @@ mod tests {
                 charging: true,
                 external_power: true,
             }),
+            top_process: Some(TopProcess {
+                name: "Google Chrome".into(),
+                cpu_percent: 140,
+            }),
         }
     }
 
     fn widgets_with(readings: &[SystemReadings]) -> SystemWidgets {
         let mut widgets = SystemWidgets::default();
         for reading in readings {
-            widgets.receive(*reading);
+            widgets.receive(reading.clone());
         }
         widgets
     }
@@ -477,7 +630,7 @@ mod tests {
         assert_eq!(first.cpu_percent, Some(25));
         assert_eq!(first.network_per_second, Some(NetworkBytes::default()));
         let second = SystemReadings::derive(
-            Some((usage(25, 100, 1000), Duration::from_secs(2))),
+            Some((&usage(25, 100, 1000), Duration::from_secs(2))),
             usage(85, 200, 5000),
         );
         assert_eq!(second.cpu_percent, Some(60));
@@ -507,8 +660,36 @@ mod tests {
     #[test]
     fn wants_a_header_plus_one_row_per_reading() {
         assert_eq!(wanted_rows(&SystemWidgets::default()), 0);
-        let widgets = widgets_with(&[SystemReadings::derive(None, usage(1, 2, 0))]);
-        assert_eq!(wanted_rows(&widgets), 8);
+        let mut widgets = widgets_with(&[SystemReadings::derive(None, usage(1, 2, 0))]);
+        assert_eq!(wanted_rows(&widgets), 9);
+        widgets.agent_usage = Some(AgentUsage {
+            claude_tokens: 0,
+            codex_tokens: 0,
+            codex_limit: None,
+        });
+        assert_eq!(wanted_rows(&widgets), 9, "no usage yet adds no rows");
+    }
+
+    #[test]
+    fn formats_agent_usage() {
+        assert_eq!(token_count(950), "950");
+        assert_eq!(token_count(12_400), "12K");
+        assert_eq!(token_count(1_230_000), "1.2M");
+        let limit = RateLimit {
+            used_percent: 16,
+            resets_at: Some(1_000 + 3 * 86_400 + 60),
+        };
+        assert_eq!(limit_value(limit, 1_000), "cx 16% 3d");
+        assert_eq!(
+            limit_value(
+                RateLimit {
+                    resets_at: Some(1_000 + 600),
+                    ..limit
+                },
+                1_000
+            ),
+            "cx 16% 10m"
+        );
     }
 
     #[test]
@@ -521,15 +702,27 @@ mod tests {
             }),
             ..SystemReadings::derive(None, usage(1, 2, 0))
         });
-        let lines = render_lines(&widgets_with(&readings), 28);
+        let mut widgets = widgets_with(&readings);
+        widgets.agent_usage = Some(AgentUsage {
+            claude_tokens: 1_230_000,
+            codex_tokens: 340_000,
+            codex_limit: Some(RateLimit {
+                used_percent: 16,
+                resets_at: None,
+            }),
+        });
+        let lines = render_lines(&widgets, 28);
         let lines = lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>();
         assert!(lines[0].starts_with(" ▾ system───"));
         assert_eq!(lines[1], " cpu          ▁▅█ 100% 41°");
         assert!(lines[2].starts_with(" gpu ") && lines[2].ends_with(" 34%"));
-        assert!(lines[3].starts_with(" ram  ━") && lines[3].ends_with("8.0/16G"));
-        assert!(lines[4].ends_with("off"));
-        assert!(lines[5].ends_with("450/500G"));
-        assert_eq!(lines[6], " net         ↓ 1.2K ↑  35M");
-        assert!(lines[7].starts_with(" bat  ━") && lines[7].ends_with("82% chg"));
+        assert_eq!(lines[3], " top  Google Chrome   140%");
+        assert!(lines[4].starts_with(" ram  ━") && lines[4].ends_with("8.0/16G"));
+        assert!(lines[5].ends_with("off"));
+        assert!(lines[6].ends_with("450/500G"));
+        assert_eq!(lines[7], " net         ↓ 1.2K ↑  35M");
+        assert!(lines[8].starts_with(" bat  ━") && lines[8].ends_with("82% chg"));
+        assert_eq!(lines[9], " tok       cl 1.2M cx 340K");
+        assert!(lines[10].starts_with(" lim  ━") && lines[10].ends_with("cx 16%"));
     }
 }

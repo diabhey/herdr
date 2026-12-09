@@ -63,6 +63,7 @@ pub(super) fn render_agent_panel(
         area,
         snapshot.agent_view_label.as_deref(),
         collapsed,
+        AgentAttention::count(&snapshot.agents),
         config,
         hits,
     ) {
@@ -89,11 +90,58 @@ pub(super) fn render_agent_panel(
     );
 }
 
+/// Agents waiting on the user, shown on the header while the list is folded away.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AgentAttention {
+    pub(super) blocked: usize,
+    pub(super) done: usize,
+}
+
+impl AgentAttention {
+    pub(super) fn count<'a>(
+        agents: impl IntoIterator<Item = &'a crate::protocol::ClientShellAgent>,
+    ) -> Self {
+        agents
+            .into_iter()
+            .fold(Self::default(), |mut attention, agent| {
+                match agent.agent_status {
+                    crate::api::schema::AgentStatus::Blocked => attention.blocked += 1,
+                    crate::api::schema::AgentStatus::Done => attention.done += 1,
+                    _ => {}
+                }
+                attention
+            })
+    }
+
+    fn spans(self, config: &ClientShellConfig) -> Vec<(String, Style)> {
+        let icon = |status| status_icon(status, config.status_indicators);
+        let mut spans = Vec::new();
+        for (count, status) in [
+            (self.blocked, crate::api::schema::AgentStatus::Blocked),
+            (self.done, crate::api::schema::AgentStatus::Done),
+        ] {
+            if count > 0 {
+                if !spans.is_empty() {
+                    spans.push((" ".to_string(), Style::default()));
+                }
+                spans.push((
+                    format!("{}{count}", icon(status)),
+                    Style::default()
+                        .fg(status_color(status, &config.palette))
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+        spans
+    }
+}
+
 pub(super) fn render_agent_panel_header(
     buffer: &mut Buffer,
     area: Rect,
     agent_view_label: Option<&str>,
     collapsed: bool,
+    attention: AgentAttention,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) -> bool {
@@ -122,6 +170,22 @@ pub(super) fn render_agent_panel_header(
         config,
         hits,
     );
+    if collapsed {
+        hits.agent_sort_toggle = Rect::default();
+        let spans = attention.spans(config);
+        let width = spans
+            .iter()
+            .map(|(text, _)| display_width(text))
+            .sum::<usize>()
+            .min(area.width as usize) as u16;
+        let mut x = area.right().saturating_sub(width + 2);
+        for (text, style) in spans {
+            let text_width = display_width(&text) as u16;
+            put_text(buffer, x, area.y + 1, text_width, &text, style);
+            x += text_width;
+        }
+        return false;
+    }
     let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
         crate::config::AgentPanelSortConfig::Spaces => "grouped",
         crate::config::AgentPanelSortConfig::Priority => "priority",

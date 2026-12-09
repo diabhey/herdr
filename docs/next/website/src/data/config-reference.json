@@ -1061,6 +1061,12 @@
           ]
         },
         {
+          "key": "ui.machine_name",
+          "type": "string",
+          "default": "\"Local\"",
+          "description": "Name this machine in the sidebar and machine lists."
+        },
+        {
           "key": "ui.sidebar.agents.row_gap",
           "type": "integer",
           "default": "0",

@@ -31,6 +31,7 @@ pub(crate) use shutdown::monitor_host_shutdown;
 mod power;
 pub(crate) use power::monitor_host_power;
 mod host_resources;
+mod top_process;
 pub(crate) use host_resources::HostResourceSampler;
 
 mod launchd_spawn;

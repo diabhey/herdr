@@ -70,6 +70,7 @@ impl ClientShellState {
             sidebar_collapsed: false,
             sidebar_section_split: self.sidebar_section_split,
             collapsed_sidebar_sections: self.collapsed_sidebar_sections,
+            foot_row_limits: self.foot_row_limits,
             tab_drag_insert_index: None,
             selected_workspace_id: self
                 .navigate_workspace_id
@@ -228,6 +229,7 @@ impl ClientShellState {
                 sidebar_collapsed: self.sidebar_collapsed,
                 sidebar_section_split: self.sidebar_section_split,
                 collapsed_sidebar_sections: self.collapsed_sidebar_sections,
+                foot_row_limits: self.foot_row_limits,
                 tab_drag_insert_index,
                 selected_workspace_id: self
                     .navigate_workspace_id

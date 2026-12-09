@@ -347,9 +347,16 @@ pub(crate) struct BatteryReading {
     pub(crate) external_power: bool,
 }
 
+/// The app using the most CPU since the previous sample; 100% is one full core.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct TopProcess {
+    pub(crate) name: String,
+    pub(crate) cpu_percent: u16,
+}
+
 /// One raw sample of host resources for the client's system widgets. Counters are
 /// cumulative; the client turns them into rates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct HostResourceUsage {
     pub(crate) memory: ResourceGauge,
     pub(crate) swap: ResourceGauge,
@@ -360,6 +367,7 @@ pub(crate) struct HostResourceUsage {
     pub(crate) gpu_utilization: Option<u8>,
     pub(crate) network: Option<NetworkBytes>,
     pub(crate) battery: Option<BatteryReading>,
+    pub(crate) top_process: Option<TopProcess>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

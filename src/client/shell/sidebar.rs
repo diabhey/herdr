@@ -217,7 +217,16 @@ pub(crate) fn render_sidebar(
         area,
         state.sidebar_section_split,
         collapsed,
-        super::super::system_widgets::wanted_rows(state.system_widgets),
+        sections::FootRows {
+            tools: state.foot_row_limits.apply(
+                sections::SidebarSection::Tools,
+                super::super::tools_section::wanted_rows(Some(snapshot)),
+            ),
+            system: state.foot_row_limits.apply(
+                sections::SidebarSection::System,
+                super::super::system_widgets::wanted_rows(state.system_widgets),
+            ),
+        },
     );
     let workspace_area = layout.spaces;
     hits.sidebar_section_divider = layout.divider;
@@ -254,6 +263,16 @@ pub(crate) fn render_sidebar(
         state.agent_scroll,
         hits,
     );
+    if let Some(tools_area) = layout.tools {
+        super::super::tools_section::render_tools(
+            buffer,
+            tools_area,
+            Some(snapshot),
+            collapsed.contains(sections::SidebarSection::Tools),
+            config,
+            hits,
+        );
+    }
     if let Some(system_area) = layout.system {
         super::super::system_widgets::render_system_widgets(
             buffer,

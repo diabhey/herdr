@@ -12,6 +12,7 @@
 //! - Forwards OSC 52 clipboard writes from server to its own stdout
 //! - Displays sound/toast notifications forwarded from server
 
+mod agent_usage;
 mod attach;
 mod catalog_reload;
 mod clipboard_forwarding;
@@ -670,6 +671,7 @@ async fn run_client_loop(
     }
     if state.shell.is_some() && state.attach_escape.is_none() {
         host_resources::watch(event_tx.clone(), should_quit.clone());
+        agent_usage::watch(event_tx.clone(), should_quit.clone());
     }
 
     // This (foreground) client owns the prefix ASCII input-source switch
@@ -852,6 +854,18 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
+            ClientLoopEvent::AgentUsage(usage) => {
+                let frozen = state.presentation_frozen;
+                let size = state.reported_size;
+                let frame = state.shell.as_mut().and_then(|shell| {
+                    (shell.receive_agent_usage(usage) && !frozen)
+                        .then(|| shell.compose(size.0, size.1))
+                        .flatten()
+                });
+                if let Some(frame) = frame {
+                    state.present_frame(frame);
+                }
+            }
             ClientLoopEvent::SystemReadings(readings) => {
                 let frozen = state.presentation_frozen;
                 let size = state.reported_size;

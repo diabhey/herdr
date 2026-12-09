@@ -30,6 +30,10 @@ pub(super) struct ClientChromePreferences {
     pub(super) remote_collapsed_groups: Vec<ClientRemoteCollapsedGroups>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) collapsed_sidebar_sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sidebar_tools_rows: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sidebar_system_rows: Option<u16>,
 }
 
 pub(super) fn path_for_local_endpoint(socket_path: &Path) -> PathBuf {

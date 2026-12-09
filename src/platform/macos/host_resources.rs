@@ -211,12 +211,14 @@ fn registry_property(entry: IoObject, key: &str) -> Option<Cf> {
 /// Keeps the HID sensor list between samples; enumerating it is the expensive part.
 pub(crate) struct HostResourceSampler {
     temperature: Option<TemperatureSensors>,
+    top_process: super::top_process::TopProcessTracker,
 }
 
 impl HostResourceSampler {
     pub(crate) fn new() -> Self {
         Self {
             temperature: TemperatureSensors::open(),
+            top_process: Default::default(),
         }
     }
 
@@ -236,6 +238,7 @@ impl HostResourceSampler {
             gpu_utilization: gpu_utilization(),
             network: network_bytes(),
             battery: battery(),
+            top_process: self.top_process.sample(),
         })
     }
 }
