@@ -629,12 +629,23 @@ fn total_size(sessions: &[Session]) -> String {
 fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     let warn = color(Status::Blocked).bold();
     match board.pending.clone() {
-        Some(Pending::Close(target)) => {
+        Some(Pending::Close { session, .. }) => {
             let name = board
                 .selected_lane()
                 .map_or_else(|| "the agent".into(), |lane| lane.name.clone());
-            let prompt = format!(" Close pane {} and end {name}? ", target.pane_id);
-            return draw_prompt(board, frame, area, &prompt, yes_no());
+            let prompt = format!(" End {name} and close its pane? ");
+            let mut buttons = vec![(" y End ".to_owned(), Hit::Confirm)];
+            if let Some(session) = session {
+                buttons.push((
+                    format!(
+                        " t End and delete its session ({}) ",
+                        sessions::trash::format_size(session.size)
+                    ),
+                    Hit::ConfirmWithSession,
+                ));
+            }
+            buttons.push((" n Cancel ".to_owned(), Hit::Cancel));
+            return draw_prompt(board, frame, area, &prompt, buttons);
         }
         Some(Pending::Trash(session)) => {
             let prompt = format!(
@@ -739,11 +750,20 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
     let key = Style::new().fg(ACCENT).bold();
     let text = Style::new().fg(MUTED);
     let mut x = area.x + 1;
-    for (label, hit) in [
-        ("⏎ jump", Hit::Open),
-        ("n next waiting", Hit::Key('n')),
-        ("? keys", Hit::Key('?')),
-    ] {
+    // `d` says what it does to the selection: end a live agent, or delete a
+    // past session. Closed panes have nothing to remove.
+    let remove = if board.selected_agent().is_some() {
+        Some(("d end", Hit::Key('d')))
+    } else if board.selected_past().is_some() {
+        Some(("d delete", Hit::Key('d')))
+    } else {
+        None
+    };
+    let essentials = [("⏎ jump", Hit::Open), ("n next waiting", Hit::Key('n'))]
+        .into_iter()
+        .chain(remove)
+        .chain([("? keys", Hit::Key('?'))]);
+    for (label, hit) in essentials {
         let width = label.chars().count() as u16;
         let rect = Rect::new(x, area.y, width, 1).intersection(area);
         let (k, rest) = label.split_once(' ').unwrap_or((label, ""));

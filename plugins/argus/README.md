@@ -10,7 +10,7 @@ A herdr plugin with two screens. Agents lists every coding agent you have runnin
   ∿ fix copilot detection on windows                             thinking 3m
   ─ docs  review the install page                                 resting 2h
 
- ⏎ jump   n next waiting   ? keys                                     q close
+ ⏎ jump   n next waiting   d end   ? keys                              q close
 ```
 
 Herdr tells you an agent's status. Argus puts them all on one screen, keeps score of how quickly you answer the ones waiting on you, and gets you to the one that needs you in one key. Press `h` to read sessions too: what you asked and what the agent replied, without switching panes.
@@ -79,7 +79,7 @@ The number then becomes an energy meter: four bars that go out as the day's budg
 
 `h` adds sessions. The screen splits: agents on the left, and on the right the selected agent's transcript as it happens, the conversation only until `f` shows tool calls and reasoning too. Under the live agents, "recent sessions" lists the last eight Claude, Codex and Cursor sessions from the past three days that no open pane is running. Select one to read it. Press `h` again to list every session on disk, and once more to hide them. Closed panes stay hidden; press `c` to list them.
 
-The footer shows three keys. `?` shows the rest.
+The footer shows the keys you need most: jump, next waiting, and `d`, which reads `d end` on a live agent and `d delete` on a past session. `?` shows the rest.
 
 Agents on your saved SSH machines get a section per machine, but only while the machine has agents. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known agents and its section says `unreachable, last known`. Transcripts stay on that machine, so the right side says so instead of showing one.
 
@@ -90,7 +90,7 @@ Agents on your saved SSH machines get a section per machine, but only while the 
 | `n` / `Tab` | Next agent waiting on you |
 | `p` | Suspend the agent with Ctrl+Z |
 | `r` | Bring it back with `fg` |
-| `d` / `Delete` | Close the agent's pane, or move a past session to the Trash. Asks first: `y` or a click on Yes |
+| `d` / `Delete` | End the agent and close its pane, or move a past session to the Trash. Asks first: `y` ends the agent, `t` ends it and moves its session to the Trash too |
 | `X` | Clean up old sessions |
 | `c` | Show or hide closed panes |
 | `h` | Show recent sessions and the transcript, then every session, then neither |

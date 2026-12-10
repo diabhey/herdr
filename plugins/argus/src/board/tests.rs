@@ -115,7 +115,7 @@ fn deletion_stays_on_the_confirmed_agent_across_reordering() {
     assert_eq!(board.key(KeyCode::Char('r')), Outcome::Stay);
     assert_eq!(
         board.key(KeyCode::Char('y')),
-        Outcome::Delete(agent("a", Status::Working).target)
+        Outcome::Delete(agent("a", Status::Working).target, None)
     );
     assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
 }
@@ -166,7 +166,10 @@ fn shortcuts_and_mouse_controls_target_the_selected_live_agent() {
     click(&mut board, Hit::Key('d'));
     assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
     click(&mut board, Hit::Key('d'));
-    assert_eq!(click(&mut board, Hit::Confirm), Outcome::Delete(target));
+    assert_eq!(
+        click(&mut board, Hit::Confirm),
+        Outcome::Delete(target, None)
+    );
 }
 
 #[test]
@@ -708,4 +711,26 @@ fn h_lists_every_session_not_only_recent_ones() {
     board.key(KeyCode::Char('h'));
     assert_eq!(board.entries()[0], Entry::Section("all sessions".into()));
     assert_eq!(board.entries().len(), 3);
+}
+
+#[test]
+fn ending_an_agent_can_delete_its_session_too() {
+    let mut board = board();
+    let mut claude = agent("a", Status::Idle);
+    claude.target.agent = Some("claude".into());
+    claude.target.agent_session = Some(serde_json::json!({"kind": "id", "value": "c1"}));
+    let target = claude.target.clone();
+    board.ingest(agents(vec![claude]), 1000);
+    let transcript = session(Provider::Claude, "c1", "/w", 990);
+    board.set_catalog(vec![transcript.clone()]);
+    // The footer offers `d` without `?`.
+    assert!(render(&mut board, 120, 10).contains("d end"));
+    board.key(KeyCode::Char('d'));
+    let screen = render(&mut board, 160, 10);
+    assert!(screen.contains("t End and delete its session"), "{screen}");
+    assert_eq!(
+        board.key(KeyCode::Char('t')),
+        Outcome::Delete(target, Some(transcript))
+    );
+    assert!(board.pending.is_none());
 }

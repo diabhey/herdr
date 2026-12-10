@@ -621,12 +621,29 @@ impl App {
                     Err(err) => format!("Could not resume {pane_id}: {err:#}"),
                 });
             }
-            Outcome::Delete(target) => {
-                board.notice = Some(match herdr::delete(&target) {
-                    Ok(()) => format!("Closed pane {}.", target.pane_id),
-                    Err(err) => format!("Could not delete {}: {err:#}", target.pane_id),
-                });
-            }
+            Outcome::Delete(target, session) => match herdr::delete(&target) {
+                Ok(()) => match session {
+                    Some(session) => {
+                        board.notice = Some(format!(
+                            "Ended the agent in pane {}. Moving its session to the Trash…",
+                            target.pane_id
+                        ));
+                        let sessions = vec![session];
+                        board.forget(&sessions);
+                        let updates = self.updates.clone();
+                        std::thread::spawn(move || {
+                            // Give the agent a moment to finish its last write.
+                            std::thread::sleep(Duration::from_millis(500));
+                            let _ = updates.send(Update::Notice(trash_sessions(&sessions)));
+                        });
+                    }
+                    None => board.notice = Some(format!("Closed pane {}.", target.pane_id)),
+                },
+                Err(err) => {
+                    board.notice =
+                        Some(format!("Could not close pane {}: {err:#}", target.pane_id));
+                }
+            },
             Outcome::Digest { name, text } => board.notice = Some(save_digest(&name, &text)),
             Outcome::Trash(sessions) => {
                 board.notice = Some(format!(
