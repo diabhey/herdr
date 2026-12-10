@@ -199,6 +199,7 @@ mod tests {
             path: "/t/abc.jsonl".into(),
             cwd: Some("/w".into()),
             title: None,
+            last_prompt: None,
             modified: 0,
             project: String::new(),
             size: 0,

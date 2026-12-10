@@ -1,19 +1,21 @@
 //! Draws the Agents screen. Reads the board, writes nothing but click targets.
 //!
 //! ```text
-//!  2 agents  ● 1 working  ◆ 1 waiting on you                           c closed panes
-//! ▸ ◆ Herd notification sound    blocked 41s │ Herd notification sound          claude 6a0879ae
-//!     claude · herdr/1          ━━━━━━──···  │ ~/code/diabhey/herdr · opus · 156 events
-//!   ● Fix copilot detection      working 3m  │ [f] everything [a] every agent [e] expand [/] …
-//!     codex · experiments/1     ···━━━━━━━━  │ 10:15 ❯ herd notification sound
-//! ── recent sessions ───────────────────────  │ 10:15 ▸ Bash grep -rniE "sound|bell" src
-//!   · Docs review request               2d   │         ⎿ src/events.rs:178: TerminalBell
-//!     cursor · ~/hive/evaligator-v2          │ 10:16 ⏺ Herdr plays notification sounds…
-//!  ⏎ Jump  p Pause  r Resume  d Close                 j/k select · J/K scroll · D docker · q close
+//!  3 agents   ◌ 1 waiting on you   sync ▂▄▆█
+//!
+//! ▸ ◌ Herd notification sound                                      waiting 41s
+//!   ∿ Fix copilot detection                                        thinking 3m
+//!   ─ Docs review                                                   resting 2h
+//!
+//!  ⏎ jump   n next waiting   ? keys                                     q close
 //! ```
+//!
+//! `h` adds past sessions under the agents and the selected one's transcript
+//! on the right.
 
 use super::{
-    clean_title, fit, model, Board, Entry, Hit, Lane, Pending, Selected, CLEANUP_DAYS, MACHINE,
+    clean_title, fit, model, Board, Entry, Hit, Lane, Pending, Selected, SessionsView,
+    CLEANUP_DAYS, MACHINE,
 };
 use crate::sessions::{self, Session};
 use crate::theme;
@@ -23,8 +25,9 @@ use ratatui::widgets::{Block, Paragraph};
 
 const ACCENT: Color = theme::ACCENT;
 const MUTED: Color = theme::SUBDUED;
-/// Cells in each row's activity sparkline.
-const SPARK: usize = 14;
+/// The agent list stops growing past this, so a title and its state stay
+/// close enough to read as one line on a wide screen.
+const LIST_MAX: u16 = 88;
 
 pub fn draw(board: &mut Board, frame: &mut Frame, area: Rect) {
     board.hits.clear();
@@ -36,8 +39,17 @@ pub fn draw(board: &mut Board, frame: &mut Frame, area: Rect) {
     ])
     .areas(area);
     draw_header(board, frame, header);
+    // A blank line under the header and above the footer lets the list breathe.
+    let body = Rect {
+        y: body.y + 1,
+        height: body.height.saturating_sub(2),
+        ..body
+    };
     if board.entries().is_empty() {
         draw_empty(board, frame, body);
+    } else if board.sessions == SessionsView::Hidden {
+        let width = body.width.min(LIST_MAX);
+        draw_list(board, frame, Rect { width, ..body });
     } else if body.width >= 100 {
         let list_width = (body.width * 2 / 5).clamp(40, 64);
         let [list, gap, trace] = Layout::horizontal([
@@ -51,9 +63,7 @@ pub fn draw(board: &mut Board, frame: &mut Frame, area: Rect) {
         frame.render_widget(Paragraph::new(rule), gap);
         draw_trace(board, frame, trace);
     } else {
-        let rows = (board.entries().len() as u16 * 2)
-            .min(body.height / 2)
-            .max(4);
+        let rows = (board.entries().len() as u16).min(body.height / 2).max(4);
         let [list, trace] =
             Layout::vertical([Constraint::Length(rows), Constraint::Min(1)]).areas(body);
         draw_list(board, frame, list);
@@ -71,77 +81,108 @@ fn color(status: Status) -> Style {
     })
 }
 
+/// A working agent is a live waveform, a blocked one an open thought bubble
+/// waiting for your answer, an idle one a flat line.
 fn glyph(status: Status) -> &'static str {
     match status {
-        Status::Working => "●",
-        Status::Blocked => "◆",
+        Status::Working => "∿",
+        Status::Blocked => "◌",
         Status::Done => "✓",
-        Status::Idle => "○",
+        Status::Idle => "─",
         Status::Unknown => "·",
     }
 }
 
-/// Thin marks, so a quiet agent reads as a dotted line, not a slab.
-fn spark_glyph(status: Status) -> char {
+/// The status as the board says it.
+fn word(status: Status) -> &'static str {
     match status {
-        Status::Working => '━',
-        Status::Blocked => '━',
-        Status::Done => '─',
-        Status::Idle | Status::Unknown => '·',
+        Status::Working => "thinking",
+        Status::Blocked => "waiting",
+        Status::Done => "done",
+        Status::Idle => "resting",
+        Status::Unknown => "unknown",
     }
+}
+
+/// Four rising bars, heartbyte's waveform, lit in proportion to `score`.
+fn meter(label: &str, score: Option<f64>) -> Vec<Span<'static>> {
+    const BARS: [&str; 4] = ["▂", "▄", "▆", "█"];
+    let lit = score.map_or(0, |score| (score * 4.0).round() as usize);
+    let tone = match score {
+        Some(score) if score >= 0.75 => ACCENT,
+        Some(score) if score >= 0.5 => theme::WARN,
+        Some(_) => theme::DANGER,
+        None => MUTED,
+    };
+    let mut spans = vec![Span::styled(format!("   {label} "), Style::new().fg(MUTED))];
+    spans.extend(BARS.iter().enumerate().map(|(index, bar)| {
+        let fg = if index < lit { tone } else { MUTED };
+        Span::styled(*bar, Style::new().fg(fg))
+    }));
+    spans
 }
 
 fn draw_header(board: &mut Board, frame: &mut Frame, area: Rect) {
-    let live: Vec<&Lane> = board.lanes.iter().filter(|l| l.live.is_some()).collect();
-    let count = |pick: fn(Status) -> bool| live.iter().filter(|l| l.live.is_some_and(pick)).count();
-    let working = count(|s| s == Status::Working);
-    let waiting = count(Status::waiting);
-    let mut spans = vec![
-        Span::styled(format!(" {} agents  ", live.len()), Style::new().bold()),
-        Span::styled(glyph(Status::Working), color(Status::Working)),
-        Span::raw(format!(" {working} working  ")),
-    ];
+    let live = board.lanes.iter().filter(|l| l.live.is_some()).count();
+    let waiting = board
+        .lanes
+        .iter()
+        .filter(|l| l.live.is_some_and(Status::waiting))
+        .count();
+    let mut spans = vec![Span::styled(
+        format!(" {live} agent{}", if live == 1 { "" } else { "s" }),
+        Style::new().bold(),
+    )];
     if waiting > 0 {
         spans.push(Span::styled(
-            format!("{} {waiting} waiting on you", glyph(Status::Blocked)),
+            format!("   {} {waiting} waiting on you", glyph(Status::Blocked)),
             color(Status::Blocked).bold(),
         ));
-    } else {
-        spans.push(Span::styled("nobody waiting", Style::new().fg(MUTED)));
+    }
+    if board.sync.is_some() {
+        spans.extend(meter("sync", board.sync));
+    }
+    match board.energy {
+        // Lit bars are what is left of the day's budget.
+        Some((used, Some(budget))) => {
+            let left = 1.0 - used as f64 / budget as f64;
+            spans.extend(meter("energy", Some(left.max(0.0))));
+        }
+        Some((used, None)) if used > 0 => spans.push(Span::styled(
+            format!(
+                "   {} tokens today",
+                crate::sessions::usage::format_tokens(used)
+            ),
+            Style::new().fg(MUTED),
+        )),
+        _ => {}
+    }
+    if board.streak >= 2 {
+        spans.push(Span::styled(
+            format!("   {} days in sync", board.streak),
+            Style::new().fg(MUTED),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    let toggle = if board.show_closed {
-        "c hide closed panes "
-    } else {
-        "c show closed panes "
-    };
-    let window = format!("activity: last {}  ", model::format_short(board.window()));
-    let right = format!("{window}{toggle}");
-    let width = right.chars().count() as u16;
-    if area.width > width + 40 {
-        let rect = Rect::new(area.right() - width, area.y, width, 1);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(window, Style::new().fg(MUTED)),
-                Span::styled("c", Style::new().fg(ACCENT).bold()),
-                Span::styled(&toggle[1..], Style::new().fg(MUTED)),
-            ])),
-            rect,
-        );
-        board.hits.push((rect, Hit::Key('c')));
-    }
 }
 
-/// Rows each entry takes: two for agents and sessions, one for a section title.
-fn height(entry: &Entry) -> usize {
-    match entry {
-        Entry::Section(_) => 1,
-        _ => 2,
-    }
+/// Rows each entry takes. One each, so the list reads at a glance.
+fn height(_entry: &Entry) -> usize {
+    1
 }
 
 fn draw_list(board: &mut Board, frame: &mut Frame, area: Rect) {
     let entries = board.entries();
+    // Rows that would read the same get their place added so they tell apart.
+    let mut seen: std::collections::HashMap<(String, Option<String>), usize> =
+        std::collections::HashMap::new();
+    for entry in &entries {
+        if let Entry::Lane(index) = entry {
+            *seen
+                .entry(row_text(board, &board.lanes[*index]))
+                .or_default() += 1;
+        }
+    }
     let rows = area.height as usize;
     // Keep the selection in view, with its section title when it opens one.
     let mut top = 0usize;
@@ -187,7 +228,8 @@ fn draw_list(board: &mut Board, frame: &mut Frame, area: Rect) {
             Entry::Lane(lane) => {
                 let lane = board.lanes[*lane].clone();
                 let selected = board.selected == Some(Selected::Lane(lane.id.clone()));
-                draw_lane(board, frame, rect, &lane, selected);
+                let same = seen.get(&row_text(board, &lane)).is_some_and(|n| *n > 1);
+                draw_lane(board, frame, rect, &lane, selected, same);
                 board
                     .hits
                     .push((rect, Hit::Pick(Selected::Lane(lane.id.clone()))));
@@ -240,12 +282,13 @@ fn split_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize)
     Line::from(spans)
 }
 
-fn draw_lane(board: &Board, frame: &mut Frame, rect: Rect, lane: &Lane, selected: bool) {
-    let width = rect.width as usize;
-    let status = lane.live.unwrap_or(Status::Unknown);
+/// A row's name and, dimmed after it, what the agent is on. The name is the
+/// tab's when the tab has one; otherwise the latest prompt leads.
+fn row_text(board: &Board, lane: &Lane) -> (String, Option<String>) {
     let session = board.session_for(lane);
-    let title = session
-        .and_then(|s| board.trace_title(s))
+    let doing = session
+        .and_then(|s| s.last_prompt.clone())
+        .or_else(|| session.and_then(|s| board.trace_title(s)))
         .or_else(|| {
             lane.title
                 .as_deref()
@@ -253,17 +296,41 @@ fn draw_lane(board: &Board, frame: &mut Frame, rect: Rect, lane: &Lane, selected
                 .filter(|t| !t.is_empty())
         })
         .unwrap_or_else(|| lane.name.clone());
+    match &lane.tab {
+        Some(tab) => (tab.clone(), Some(doing).filter(|doing| doing != tab)),
+        None => (doing, None),
+    }
+}
+
+fn draw_lane(
+    board: &Board,
+    frame: &mut Frame,
+    rect: Rect,
+    lane: &Lane,
+    selected: bool,
+    same_as_another: bool,
+) {
+    let width = rect.width as usize;
+    let status = lane.live.unwrap_or(Status::Unknown);
+    let (title, mut doing) = row_text(board, lane);
+    if same_as_another && !lane.place.is_empty() {
+        doing = Some(match doing {
+            Some(doing) => format!("{} · {doing}", lane.place),
+            None => lane.place.clone(),
+        });
+    }
     let title_style = match (lane.live, selected) {
         (None, _) => Style::new().fg(MUTED),
         (Some(_), true) => Style::new().fg(ACCENT).bold(),
         (Some(_), false) => Style::new().bold(),
     };
     let state = match lane.live {
-        Some(status) => format!(
+        Some(status) if lane.since_known => format!(
             "{} {}",
-            status.label(),
+            word(status),
             model::format_short(lane.current_for(board.now))
         ),
+        Some(status) => word(status).to_owned(),
         None => "closed".into(),
     };
     let state_style = match lane.live {
@@ -276,35 +343,14 @@ fn draw_lane(board: &Board, frame: &mut Frame, rect: Rect, lane: &Lane, selected
             marker(selected),
             Span::styled(format!("{} ", glyph(status)), color(status)),
             Span::styled(title, title_style),
-        ],
+        ]
+        .into_iter()
+        .chain(doing.map(|doing| Span::styled(format!("  {doing}"), Style::new().fg(MUTED))))
+        .collect(),
         vec![Span::styled(state, state_style)],
         width,
     );
-    let mut detail = lane.name.clone();
-    if !lane.place.is_empty() {
-        detail.push_str(&format!(" · {}", lane.place));
-    }
-    if let Some(machine) = lane.session.strip_prefix(MACHINE) {
-        detail.push_str(&format!(" · {}", board.machine_label(machine)));
-    }
-    let from = board.now - board.window();
-    let cells = model::buckets(&lane.segments, from, board.now, SPARK);
-    let spark: Vec<Span> = cells
-        .into_iter()
-        .map(|cell| match cell {
-            Some(status) => Span::styled(spark_glyph(status).to_string(), color(status)),
-            None => Span::raw(" "),
-        })
-        .collect();
-    let second = split_line(
-        vec![
-            Span::raw("    "),
-            Span::styled(detail, Style::new().fg(MUTED)),
-        ],
-        spark,
-        width,
-    );
-    frame.render_widget(Paragraph::new(vec![first, second]), rect);
+    frame.render_widget(Paragraph::new(first), rect);
 }
 
 fn draw_past(board: &Board, frame: &mut Frame, rect: Rect, session: &Session, selected: bool) {
@@ -324,23 +370,10 @@ fn draw_past(board: &Board, frame: &mut Frame, rect: Rect, session: &Session, se
             Span::styled("· ", Style::new().fg(MUTED)),
             Span::styled(title, title_style),
         ],
-        vec![Span::styled(format!("{age} ago"), Style::new().fg(MUTED))],
+        vec![Span::styled(age, Style::new().fg(MUTED))],
         width,
     );
-    let mut detail = session.agent();
-    let place = session.place();
-    if !place.is_empty() {
-        detail.push_str(&format!(" · {place}"));
-    }
-    let second = split_line(
-        vec![
-            Span::raw("    "),
-            Span::styled(detail, Style::new().fg(MUTED)),
-        ],
-        Vec::new(),
-        width,
-    );
-    frame.render_widget(Paragraph::new(vec![first, second]), rect);
+    frame.render_widget(Paragraph::new(first), rect);
 }
 
 impl Board {
@@ -368,10 +401,11 @@ fn draw_trace(board: &mut Board, frame: &mut Frame, area: Rect) {
         );
         return;
     };
+    let chips = u16::from(board.show_keys);
     let [title_row, meta_row, chips_row, body] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Length(1),
+        Constraint::Length(chips),
         Constraint::Min(1),
     ])
     .areas(area);
@@ -414,7 +448,9 @@ fn draw_trace(board: &mut Board, frame: &mut Frame, area: Rect) {
         meta.push("large file: recent part only".into());
     }
     frame.render_widget(Paragraph::new(meta.join(" · ")).style(muted), meta_row);
-    draw_chips(board, frame, chips_row);
+    if board.show_keys {
+        draw_chips(board, frame, chips_row);
+    }
 
     if let Some(error) = &board.trace.error {
         frame.render_widget(
@@ -650,6 +686,9 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     }
     let key = Style::new().fg(ACCENT).bold();
     let text = Style::new().fg(MUTED);
+    if !board.show_keys {
+        return draw_essentials(board, frame, area);
+    }
     let mut x = area.x + 1;
     let buttons: Vec<(&str, Hit)> = if board.selected_agent().is_some() {
         vec![
@@ -663,10 +702,10 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     } else {
         Vec::new()
     };
-    let history = if board.show_history {
-        "h recent only"
-    } else {
-        "h all sessions"
+    let history = match board.sessions {
+        SessionsView::Hidden => "h sessions",
+        SessionsView::Recent => "h all sessions",
+        SessionsView::All => "h hide sessions",
     };
     for (label, hit) in buttons
         .into_iter()
@@ -685,11 +724,47 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
         board.hits.push((rect, hit));
         x += width + 3;
     }
-    let hints = "j/k select · J/K scroll · n next waiting · D docker · q close ";
+    let hints = "j/k select · J/K scroll · c closed · +/- window · D docker · ? less ";
     let width = hints.chars().count() as u16;
     if area.right().saturating_sub(x) > width {
         frame.render_widget(
             Paragraph::new(hints).style(text),
+            Rect::new(area.right() - width, area.y, width, 1),
+        );
+    }
+}
+
+/// The footer most of the time: three keys and a way to the rest.
+fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
+    let key = Style::new().fg(ACCENT).bold();
+    let text = Style::new().fg(MUTED);
+    let mut x = area.x + 1;
+    for (label, hit) in [
+        ("⏎ jump", Hit::Open),
+        ("n next waiting", Hit::Key('n')),
+        ("? keys", Hit::Key('?')),
+    ] {
+        let width = label.chars().count() as u16;
+        let rect = Rect::new(x, area.y, width, 1).intersection(area);
+        let (k, rest) = label.split_once(' ').unwrap_or((label, ""));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(k.to_owned(), key),
+                Span::styled(format!(" {rest}"), text),
+            ])),
+            rect,
+        );
+        board.hits.push((rect, hit));
+        x += width + 3;
+    }
+    let close = "q close ";
+    let width = close.chars().count() as u16;
+    if area.right().saturating_sub(x) > width {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("q", key),
+                Span::styled(" close ", text),
+            ])),
             Rect::new(area.right() - width, area.y, width, 1),
         );
     }

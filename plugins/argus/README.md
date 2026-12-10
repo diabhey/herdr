@@ -1,22 +1,19 @@
 # argus
 
-A herdr plugin with two screens. Agents lists every coding agent you have running, with whoever needs you at the top, and shows the selected agent's session as it happens: what you asked, what it thought, every tool call and its result. Docker is a Rust rewrite of my LazyDocker fork, with a live map of which containers talk to which.
+A herdr plugin with two screens. Agents lists every coding agent you have running, with whoever needs you at the top. Docker is a Rust rewrite of my LazyDocker fork, with a live map of which containers talk to which.
 
 ```
- argus   1 Agents   2 Docker                                                                     docker: default
- 3 agents  ● 1 working  ◆ 1 waiting on you                                activity: last 30m  c show closed panes
-▸ ◆ Herd notification sound              blocked 41s │ Herd notification sound                           claude 6a0879ae
-    claude · herdr/1                    ━━━━━━━━━━━━ │ ~/code/diabhey/herdr · claude-opus-5-5 · 209 events
-  ● Fix copilot detection                 working 3m │ f everything   a every agent   e compact   / search   S digest
-    codex · experiments/1               ···━━━━━━━━━ │ 10:15 ❯ herd notification sound
- ── recent sessions ──────────────────────────────── │       ✻ Find where sounds play
-  · Docs review request                       2h ago │ 10:15 ▸ Bash grep -rn sound src
-    cursor · ~/hive/evaligator-v2                    │         ⎿ src/sound.rs:1: Sound notifications
-                                                     │ 10:16 ⏺ Herdr plays two built-in sounds: done and request.
- ⏎ Jump   p Pause   r Resume   d Close                    j/k select · J/K scroll · n next waiting · D docker · q close
+ argus   1 Agents   2 Docker
+ 3 agents   ◌ 1 waiting on you   sync ▂▄▆█   2.2M tokens today   4 days in sync
+
+▸ ◌ herdr  which sound plays when an agent finishes?             waiting 41s
+  ∿ fix copilot detection on windows                             thinking 3m
+  ─ docs  review the install page                                 resting 2h
+
+ ⏎ jump   n next waiting   ? keys                                     q close
 ```
 
-Herdr tells you an agent's status. Argus tells you what it's doing. A blocked agent shows the question it's stuck on without you switching panes, and a finished one shows its last reply.
+Herdr tells you an agent's status. Argus puts them all on one screen, keeps score of how quickly you answer the ones waiting on you, and gets you to the one that needs you in one key. Press `h` to read sessions too: what you asked and what the agent replied, without switching panes.
 
 ## Install
 
@@ -54,11 +51,35 @@ To keep the Agents screen open next to your work, open it in a split: `herdr plu
 
 ## The Agents screen
 
-The left side lists live agents, most urgent first: blocked, then done with output you haven't read, then working, then idle. Each row shows the agent's title, its status and how long it has held it, which agent and tab it is, and a sparkline of its status over the activity window. The selection follows the most urgent agent until you move it, so opening argus and pressing Enter takes you to whoever has waited longest.
+The screen lists live agents, one row each, most urgent first: blocked, then done with output you haven't read, then working, then idle. Each row shows the agent's tab name when you named the tab, then, dimmed, the last thing you asked it. A tab still called by its number shows the last thing you asked on its own. Slash commands and one-word replies like `exit` or `yes` are skipped, since they don't say what the session is about. Two rows that would read the same get their workspace and tab added. On the right is the status and how long it has held it. When argus has no record of when the status began, because the agent was already idle before the journal saw it, the row shows the status without a time rather than guess. The selection follows the most urgent agent until you move it, so opening argus and pressing Enter takes you to whoever has waited longest.
+
+Each agent's mark shows its state: `∿` thinking (working), `◌` waiting on you (blocked, an open thought bubble), `✓` done with output you haven't read, `─` resting (idle).
+
+### Sync
+
+The header keeps score of how quickly you answer an agent that is blocked on you. An answer within a minute scores in full, and the score falls to nothing at ten minutes. A question still open counts once it is a minute old, so an ignored agent costs you before you answer it. Done agents don't count: unread output isn't a question, and an agent left done overnight shouldn't sink the score.
+
+Each day's score is saved to `days.json` beside the journal. A day at three bars or more is in sync, and once two days in a row are, the header says how many. Days with nothing to score don't break the run, and a slow morning doesn't end it either: today only counts once it is in sync.
+
+The meter is four rising bars that light up as the score climbs: green from three bars, yellow at two, red below. It shows up once there is a question to score. It covers the last 30 minutes; `+` and `-` widen or narrow that from 5 minutes to 24 hours.
 
 The title comes from the session: Claude's generated title, a Cursor or Codex session's first prompt, or the pane's terminal title when argus can't find a transcript.
 
-Under the live agents, "recent sessions" lists Claude, Codex and Cursor sessions from the last three days that no open pane is running. Select one to read it. `h` lists every session on disk instead. Closed panes stay hidden; press `c` to list them.
+### Energy
+
+The header shows the tokens your agents used today: input, cache writes and output, read from Claude and Codex transcripts. Cache reads are left out; they cost a fraction of the rest and would swamp the number. Cursor transcripts don't record usage. To play against a daily budget, put one in `budget.toml` in the plugin config directory (`herdr plugin config-dir argus`):
+
+```toml
+daily_tokens = 5_000_000
+```
+
+The number then becomes an energy meter: four bars that go out as the day's budget is used.
+
+### Sessions
+
+`h` adds sessions. The screen splits: agents on the left, and on the right the selected agent's transcript as it happens, the conversation only until `f` shows tool calls and reasoning too. Under the live agents, "recent sessions" lists the last eight Claude, Codex and Cursor sessions from the past three days that no open pane is running. Select one to read it. Press `h` again to list every session on disk, and once more to hide them. Closed panes stay hidden; press `c` to list them.
+
+The footer shows three keys. `?` shows the rest.
 
 Agents on your saved SSH machines get a section per machine, but only while the machine has agents. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known agents and its section says `unreachable, last known`. Transcripts stay on that machine, so the right side says so instead of showing one.
 
@@ -72,8 +93,9 @@ Agents on your saved SSH machines get a section per machine, but only while the 
 | `d` / `Delete` | Close the agent's pane, or move a past session to the Trash. Asks first: `y` or a click on Yes |
 | `X` | Clean up old sessions |
 | `c` | Show or hide closed panes |
-| `h` | List every session, or only the last three days' |
-| `+` `-` | Zoom the sparklines from 5m to 24h |
+| `h` | Show recent sessions and the transcript, then every session, then neither |
+| `+` `-` | Widen or narrow the window sync covers, from 5m to 24h |
+| `?` | Show every key in the footer, or only the essentials |
 | `D` / `2` | Docker screen |
 | `q` / `Esc` | Close |
 
@@ -85,7 +107,7 @@ The right side follows the selected agent's transcript and adds new lines as the
 
 | Key | Does |
 | --- | --- |
-| `f` | Show everything, the conversation only, tool calls, or reasoning |
+| `f` | Show the conversation, everything, tool calls, or reasoning |
 | `a` | Show every agent, the main one, or one subagent at a time |
 | `e` | Expand: full reasoning, replies and tool output instead of the first lines |
 | `/` | Search. Keeps only matching lines. `Enter` keeps the search, `Esc` clears it |
@@ -169,7 +191,7 @@ Placeholders are `{id}`, `{name}`, `{project}`, `{service}`, `{container}` (the 
 
 ## History
 
-An event hook appends every agent status change to a journal in the plugin state directory, so the sparklines have history even while argus is closed.
+An event hook appends every agent status change to a journal in the plugin state directory, so sync has history even while argus is closed.
 
 For a standup or a script, print the agent numbers as text:
 
@@ -188,8 +210,8 @@ Inside a plugin pane `--journal` defaults to `$HERDR_PLUGIN_STATE_DIR/journal.js
 | `open-pane.sh` | Action that opens the pane with the same name |
 | `record.sh` | Event hook for `pane.agent_status_changed`, `pane.moved` and `pane.closed`. Appends one JSON line with a timestamp and the server socket. Rotates at 1 MiB, keeping one old file. A `mkdir` lock covers the size check, rotation and append, because hooks run concurrently |
 | `src/main.rs` | Arguments, terminal setup, the tab bar, pollers and screen switching |
-| `src/board/` | The Agents screen. `mod.rs` builds the list and handles keys, `view.rs` draws it, `trace.rs` lays out a session for the right side, `model.rs` is pure timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines |
-| `src/sessions/` | Transcripts. `catalog.rs` finds Claude, Codex and Cursor sessions from each file's first and last few hundred kilobytes, `parse.rs` turns their lines into events and follows a file as it grows, `digest.rs` writes the markdown hand-off |
+| `src/board/` | The Agents screen. `mod.rs` builds the list and handles keys, `view.rs` draws it, `trace.rs` lays out a session for the right side, `model.rs` is pure timeline math, `journal.rs` reads the journal, `days.rs` keeps each day's sync score and the streak, `host.rs` talks to herdr and saved machines |
+| `src/sessions/` | Transcripts. `catalog.rs` finds Claude, Codex and Cursor sessions from each file's first and last few hundred kilobytes, `parse.rs` turns their lines into events and follows a file as it grows, `digest.rs` writes the markdown hand-off, `usage.rs` adds up the tokens used today |
 | `src/workspace.rs` | The Docker screen and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 

@@ -20,8 +20,9 @@ pub struct TraceUpdate {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Filter {
-    #[default]
     All,
+    /// Prompts and replies: the default, so the trace reads as a conversation.
+    #[default]
     Talk,
     Tools,
     Thinking,
@@ -30,10 +31,10 @@ pub enum Filter {
 impl Filter {
     pub fn next(self) -> Self {
         match self {
-            Self::All => Self::Talk,
-            Self::Talk => Self::Tools,
+            Self::Talk => Self::All,
+            Self::All => Self::Tools,
             Self::Tools => Self::Thinking,
-            Self::Thinking => Self::All,
+            Self::Thinking => Self::Talk,
         }
     }
 
@@ -392,6 +393,7 @@ mod tests {
             path: "/t/s.jsonl".into(),
             cwd: None,
             title: None,
+            last_prompt: None,
             modified: 0,
             project: String::new(),
             size: 0,
@@ -429,6 +431,7 @@ mod tests {
     #[test]
     fn filters_actors_and_search_narrow_the_trace() {
         let mut trace = trace();
+        trace.filter = Filter::All;
         assert_eq!(trace.shown(), 4);
         trace.filter = Filter::Tools;
         assert_eq!(trace.shown(), 2);
@@ -448,6 +451,7 @@ mod tests {
     #[test]
     fn lines_wrap_under_their_text_and_compact_thinking_to_one_line() {
         let mut trace = trace();
+        trace.filter = Filter::All;
         let lines = text(trace.lines(40));
         assert!(
             lines.iter().any(|l| l.ends_with("❯ fix the bug")),

@@ -2,6 +2,7 @@
 //! session transcript on the right. `Board::ingest*` turns feeds into lanes;
 //! `view.rs` only reads them and records click targets.
 
+pub mod days;
 pub mod host;
 pub mod journal;
 pub mod model;
@@ -17,12 +18,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use trace::{Filter, Trace, TraceUpdate};
 
-/// Activity windows for the sparklines, narrowest first. `+` zooms in, `-` out.
+/// Windows sync can cover, narrowest first. `+` zooms in, `-` out.
 pub const WINDOWS: [i64; 7] = [300, 900, 1800, 3600, 3 * 3600, 8 * 3600, 24 * 3600];
 const DEFAULT_WINDOW: usize = 2;
 /// Past sessions listed under the live agents.
 const RECENT_SECONDS: i64 = 3 * 24 * 3600;
-const RECENT_MAX: usize = 40;
+const RECENT_MAX: usize = 8;
 /// With `h`, every session on disk, up to this many.
 const HISTORY_MAX: usize = 1000;
 /// Ages offered by the cleanup chooser, in days.
@@ -84,11 +85,13 @@ fn observe(
                 agent: agent.agent.clone(),
                 change: Change::Status(agent.status),
             });
+            let first_seen = !observed.contains_key(&agent.target.pane_id);
             observed.insert(
                 agent.target.pane_id.clone(),
                 Observed {
                     status: agent.status,
                     since: now,
+                    first_seen,
                 },
             );
         }
@@ -113,8 +116,12 @@ pub struct Lane {
     pub name: String,
     pub place: String,
     pub title: Option<String>,
+    /// The tab's name, when someone gave it one.
+    pub tab: Option<String>,
     /// Current status while the pane still exists.
     pub live: Option<Status>,
+    /// Whether the journal says when the current status began.
+    pub since_known: bool,
     pub segments: Vec<Segment>,
 }
 
@@ -162,7 +169,13 @@ pub fn build_lanes(
             .unwrap_or(Observed {
                 status: agent.status,
                 since: now,
+                first_seen: true,
             });
+        let segments = model::segments(past, Some(live), now, horizon);
+        // Without a journaled start, the status began some time before argus
+        // first saw it; how long it has held is unknown.
+        let since_known =
+            !live.first_seen || segments.last().is_some_and(|last| last.start < live.since);
         lanes.push(Lane {
             id: format!("{}\u{0}{}", key.session, key.pane_id),
             session: key.session,
@@ -174,8 +187,15 @@ pub fn build_lanes(
                 .unwrap_or_else(|| "agent".into()),
             place: labels.place(Some(&agent.workspace_id), agent.tab_id.as_deref()),
             title: agent.title.clone(),
+            tab: agent
+                .tab_id
+                .as_deref()
+                .and_then(|id| labels.tabs.get(id))
+                .filter(|label| is_named(label))
+                .cloned(),
             live: Some(agent.status),
-            segments: model::segments(past, Some(live), now, horizon),
+            since_known,
+            segments,
         });
     }
     for (index, (key, past)) in grouped.panes.iter().enumerate() {
@@ -206,12 +226,19 @@ pub fn build_lanes(
                 None,
             ),
             title: None,
+            tab: None,
             live: None,
+            since_known: true,
             segments,
         });
     }
     sort_lanes(&mut lanes, now);
     lanes
+}
+
+/// Herdr labels an unnamed tab with its number; only a name says anything.
+fn is_named(label: &str) -> bool {
+    !label.trim().is_empty() && !label.trim().chars().all(|c| c.is_ascii_digit())
 }
 
 fn sort_lanes(lanes: &mut [Lane], now: i64) {
@@ -285,6 +312,27 @@ pub enum Entry {
     Past(usize),
 }
 
+/// How much of the session history the board shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionsView {
+    /// Live agents only.
+    Hidden,
+    /// Live agents, the last few days' sessions and the transcript.
+    Recent,
+    /// Every session on disk.
+    All,
+}
+
+impl SessionsView {
+    fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::Recent,
+            Self::Recent => Self::All,
+            Self::All => Self::Hidden,
+        }
+    }
+}
+
 pub struct Board {
     feed: Feed,
     /// Socket of the server this board watches; live agents belong to it.
@@ -296,6 +344,15 @@ pub struct Board {
     labels: Labels,
     observed: HashMap<String, Observed>,
     lanes: Vec<Lane>,
+    /// How quickly you answered blocked agents over the activity window,
+    /// closed panes included.
+    sync: Option<f64>,
+    /// Each day's sync score, saved beside the journal. None when not recording.
+    days: Option<days::Days>,
+    /// Days in a row you kept in sync, today included once it qualifies.
+    streak: usize,
+    /// Tokens your agents used today, and the daily budget when one is set.
+    pub energy: Option<(u64, Option<u64>)>,
     selected: Option<Selected>,
     /// Until the user picks, the selection follows the most urgent lane so
     /// Enter always opens whoever has waited longest.
@@ -310,8 +367,11 @@ pub struct Board {
     /// Saved SSH machines by profile id.
     remotes: BTreeMap<String, Remote>,
     show_closed: bool,
-    /// List every session on disk, not only the last few days'.
-    show_history: bool,
+    /// Whether past sessions and the transcript show. Off by default: the
+    /// board is the live agents.
+    sessions: SessionsView,
+    /// Show every key in the footer, not just the essentials.
+    show_keys: bool,
     /// Transcripts on disk, newest first.
     catalog: Vec<Session>,
     pub trace: Trace,
@@ -327,6 +387,10 @@ impl Board {
             labels: Labels::default(),
             observed: HashMap::new(),
             lanes: Vec::new(),
+            sync: None,
+            days: None,
+            streak: 0,
+            energy: None,
             selected: None,
             pinned: false,
             pending: None,
@@ -338,10 +402,16 @@ impl Board {
             notice: None,
             remotes: BTreeMap::new(),
             show_closed: false,
-            show_history: false,
+            sessions: SessionsView::Hidden,
+            show_keys: false,
             catalog: Vec::new(),
             trace: Trace::default(),
         }
+    }
+
+    /// Keep each day's sync score in `path` and count a streak from it.
+    pub fn keep_days(&mut self, path: PathBuf) {
+        self.days = Some(days::Days::load(path));
     }
 
     fn window(&self) -> i64 {
@@ -438,6 +508,10 @@ impl Board {
     pub fn tick(&mut self, now: i64) {
         self.now = now;
         let from = now - self.window();
+        let (today, midnight) = days::local_day(now);
+        // Today's score needs every pane active since midnight, even ones the
+        // window would leave out.
+        let reach = from.min(midnight);
         let mut lanes = build_lanes(
             &self.history,
             self.feed.agents.as_deref(),
@@ -445,7 +519,7 @@ impl Board {
             &self.observed,
             &self.labels,
             now,
-            from,
+            reach,
         );
         for (id, remote) in &self.remotes {
             lanes.extend(build_lanes(
@@ -455,12 +529,22 @@ impl Board {
                 &remote.observed,
                 &remote.labels,
                 now,
-                from,
+                reach,
             ));
         }
-        if !self.show_closed {
-            lanes.retain(|lane| lane.live.is_some());
+        let segments = || lanes.iter().map(|lane| lane.segments.as_slice());
+        self.sync = model::sync(segments(), from, now);
+        if let (Some(days), Some(score)) = (&mut self.days, model::sync(segments(), midnight, now))
+        {
+            days.record(&today, score);
         }
+        self.streak = self
+            .days
+            .as_ref()
+            .map_or(0, |days| days::streak(&days.scores, &today));
+        lanes.retain(|lane| {
+            lane.live.is_some() || (self.show_closed && lane.last_activity() >= from)
+        });
         self.lanes = lanes;
         let entries = self.entries();
         let still_there = self
@@ -537,10 +621,10 @@ impl Board {
             entries.extend(closed);
         }
         let linked = self.linked();
-        let (since, max, title) = if self.show_history {
-            (i64::MIN, HISTORY_MAX, "all sessions")
-        } else {
-            (self.now - RECENT_SECONDS, RECENT_MAX, "recent sessions")
+        let (since, max, title) = match self.sessions {
+            SessionsView::Hidden => return entries,
+            SessionsView::All => (i64::MIN, HISTORY_MAX, "all sessions"),
+            SessionsView::Recent => (self.now - RECENT_SECONDS, RECENT_MAX, "recent sessions"),
         };
         let past: Vec<Entry> = self
             .catalog
@@ -643,6 +727,9 @@ impl Board {
 
     /// The session the trace should show for the current selection.
     fn wanted_session(&self) -> Option<Session> {
+        if self.sessions == SessionsView::Hidden {
+            return None;
+        }
         match &self.selected {
             Some(Selected::Past(_)) => self.selected_past().cloned(),
             Some(Selected::Lane(_)) => self
@@ -855,9 +942,10 @@ impl Board {
                 self.tick(self.now);
             }
             KeyCode::Char('h') => {
-                self.show_history = !self.show_history;
+                self.sessions = self.sessions.next();
                 self.tick(self.now);
             }
+            KeyCode::Char('?') => self.show_keys = !self.show_keys,
             KeyCode::Char('X') => self.pending = Some(Pending::Choose),
             KeyCode::Char('f') => {
                 self.trace.filter = self.trace.filter.next();

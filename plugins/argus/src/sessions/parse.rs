@@ -720,6 +720,7 @@ mod tests {
             path: path.clone(),
             cwd: None,
             title: None,
+            last_prompt: None,
             modified: 0,
             project: String::new(),
             size: 0,

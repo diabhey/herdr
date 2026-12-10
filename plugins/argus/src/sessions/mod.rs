@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod digest;
 pub mod parse;
 pub mod trash;
+pub mod usage;
 
 pub use catalog::Catalog;
 
@@ -48,6 +49,8 @@ pub struct Session {
     pub cwd: Option<String>,
     /// The provider's own title, or the first prompt.
     pub title: Option<String>,
+    /// The most recent thing you asked, from the end of the transcript.
+    pub last_prompt: Option<String>,
     /// Last write, seconds since the epoch.
     pub modified: i64,
     /// Cursor keys transcripts by a folder name derived from the cwd.
@@ -344,6 +347,7 @@ mod tests {
             path: PathBuf::from(format!("/t/{id}.jsonl")),
             cwd: Some(cwd.into()),
             title: None,
+            last_prompt: None,
             modified,
             project: cursor_key(cwd),
             size: 0,

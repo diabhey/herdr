@@ -255,6 +255,8 @@ enum Update {
     Herdr(Feed),
     /// Transcripts on disk, newest first.
     Catalog(Vec<Session>),
+    /// Tokens used today, and the daily budget when one is set.
+    Energy(u64, Option<u64>),
     /// New lines of the open transcript.
     Trace(TraceUpdate),
     /// A background job finished; show this.
@@ -360,16 +362,33 @@ fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
     });
 }
 
+/// `daily_tokens` from `budget.toml` in the plugin config directory, if set.
+fn daily_budget() -> Option<u64> {
+    let dir = std::env::var_os("HERDR_PLUGIN_CONFIG_DIR").filter(|dir| !dir.is_empty())?;
+    let text = std::fs::read_to_string(PathBuf::from(dir).join("budget.toml")).ok()?;
+    let table: toml::Table = text.parse().ok()?;
+    table
+        .get("daily_tokens")?
+        .as_integer()
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
 fn spawn_catalog_poller(updates: Sender<Update>) {
     std::thread::spawn(move || {
         let Some(home) = dirs::home_dir() else {
             return;
         };
         let mut catalog = Catalog::new(home);
+        let mut meter = sessions::usage::Meter::default();
         loop {
             // Every session on disk: the list shows recent ones, cleanup needs all.
             let sessions = catalog.scan(0);
-            if updates.send(Update::Catalog(sessions)).is_err() {
+            let (_, midnight) = board::days::local_day(now());
+            let used = meter.update(&sessions, midnight);
+            if updates.send(Update::Catalog(sessions)).is_err()
+                || updates.send(Update::Energy(used, daily_budget())).is_err()
+            {
                 return;
             }
             std::thread::sleep(CATALOG_POLL);
@@ -633,6 +652,7 @@ impl App {
             match update {
                 Update::Herdr(feed) => self.board.ingest(feed, now()),
                 Update::Catalog(sessions) => self.board.set_catalog(sessions),
+                Update::Energy(used, budget) => self.board.energy = Some((used, budget)),
                 Update::Trace(update) => self.board.ingest_trace(update),
                 Update::Notice(notice) => self.board.notice = Some(notice),
                 Update::Machines(machines) => self.board.set_machines(machines, now()),
@@ -768,6 +788,10 @@ fn suspend<T>(term: &mut Tui, run: impl FnOnce() -> T) -> anyhow::Result<T> {
 
 fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Result<()> {
     let (sender, updates) = mpsc::channel();
+    let days = journal
+        .as_ref()
+        .and_then(|journal| journal.path().parent())
+        .map(|dir| dir.join("days.json"));
     let mut app = App {
         screen,
         board: Board::new(journal.is_some(), session),
@@ -778,6 +802,9 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         trace_path: None,
         updates: sender.clone(),
     };
+    if let Some(days) = days {
+        app.board.keep_days(days);
+    }
     spawn_herdr_poller(journal, sender.clone());
     spawn_machine_pollers(sender.clone());
     spawn_catalog_poller(sender);
