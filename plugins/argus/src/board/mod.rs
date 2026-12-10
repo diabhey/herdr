@@ -262,6 +262,8 @@ pub enum Hit {
     /// A button that does what pressing its key does.
     Key(char),
     Confirm,
+    /// End the agent and trash its session too.
+    ConfirmWithSession,
     Cancel,
     Trace,
 }
@@ -273,7 +275,8 @@ pub enum Outcome {
     Jump(AgentTarget),
     Pause(AgentTarget),
     Resume(AgentTarget),
-    Delete(AgentTarget),
+    /// Close the agent's pane, and move its session to the Trash when given.
+    Delete(AgentTarget, Option<Session>),
     Docker,
     /// Save this markdown digest; the name is a file stem.
     Digest {
@@ -287,7 +290,11 @@ pub enum Outcome {
 /// Something waiting for `y`, or for a choice.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pending {
-    Close(AgentTarget),
+    /// Ending an agent. `session` is its transcript, offered for the Trash too.
+    Close {
+        target: AgentTarget,
+        session: Option<Session>,
+    },
     Trash(Session),
     /// Picking how old a session must be to clean it up.
     Choose,
@@ -557,7 +564,7 @@ impl Board {
                 .map(|lane| Selected::Lane(lane.id.clone()))
                 .or_else(|| entries.iter().find_map(|entry| self.selection_of(entry)));
         }
-        if let Some(Pending::Close(target)) = &self.pending {
+        if let Some(Pending::Close { target, .. }) = &self.pending {
             if self
                 .selected_agent()
                 .is_none_or(|agent| &agent.target != target)
@@ -756,21 +763,39 @@ impl Board {
             return Outcome::Stay;
         };
         let target = agent.target.clone();
+        let session = self
+            .selected_lane()
+            .and_then(|lane| self.session_for(lane))
+            .cloned();
         self.pinned = true;
         match key {
             'p' => Outcome::Pause(target),
             'r' => Outcome::Resume(target),
             'd' => {
-                self.pending = Some(Pending::Close(target));
+                self.pending = Some(Pending::Close { target, session });
                 Outcome::Stay
             }
             _ => Outcome::Stay,
         }
     }
 
+    /// `t` while ending an agent: end it and trash its session too.
+    fn confirm_with_session(&mut self) -> Outcome {
+        match self.pending.take() {
+            Some(Pending::Close {
+                target,
+                session: Some(session),
+            }) => Outcome::Delete(target, Some(session)),
+            other => {
+                self.pending = other;
+                Outcome::Stay
+            }
+        }
+    }
+
     fn confirm(&mut self) -> Outcome {
         match self.pending.take() {
-            Some(Pending::Close(target)) => Outcome::Delete(target),
+            Some(Pending::Close { target, .. }) => Outcome::Delete(target, None),
             Some(Pending::Trash(session)) => Outcome::Trash(vec![session]),
             Some(Pending::Cleanup { sessions, .. }) => Outcome::Trash(sessions),
             Some(Pending::Choose) => {
@@ -917,6 +942,7 @@ impl Board {
         if self.pending.is_some() {
             match code {
                 KeyCode::Char('y') => return self.confirm(),
+                KeyCode::Char('t') => return self.confirm_with_session(),
                 KeyCode::Char('n' | 'q') | KeyCode::Esc => self.pending = None,
                 _ => {}
             }
@@ -975,6 +1001,7 @@ impl Board {
             .map(|(_, hit)| hit.clone());
         match hit {
             Some(Hit::Confirm) => return self.confirm(),
+            Some(Hit::ConfirmWithSession) => return self.confirm_with_session(),
             Some(Hit::Cancel) => self.pending = None,
             Some(Hit::Key(key)) if self.pending == Some(Pending::Choose) => {
                 return self.key(KeyCode::Char(key))
