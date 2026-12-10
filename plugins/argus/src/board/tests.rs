@@ -94,6 +94,7 @@ fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
         path: PathBuf::from(format!("/t/{id}.jsonl")),
         cwd: Some(cwd.into()),
         title: Some(format!("title {id}")),
+        last_prompt: None,
         modified,
         project: sessions::cursor_key(cwd),
         size: 1024,
@@ -143,6 +144,7 @@ fn delete_is_cancelled_when_the_target_changes() {
 #[test]
 fn shortcuts_and_mouse_controls_target_the_selected_live_agent() {
     let mut board = board();
+    board.key(KeyCode::Char('?'));
     board.ingest(agents(vec![agent("a", Status::Working)]), 10);
     let target = agent("a", Status::Working).target;
     assert_eq!(
@@ -397,6 +399,7 @@ fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
     shell.target.agent = Some("aider".into());
     shell.agent = Some("aider".into());
     board.ingest(agents(vec![claude, codex, shell]), now);
+    board.key(KeyCode::Char('h'));
     board.set_catalog(vec![
         session(Provider::Claude, "c1", "/elsewhere", now - 10),
         session(Provider::Codex, "x-old", "/w", now - 500),
@@ -443,6 +446,7 @@ fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
 #[test]
 fn the_trace_shows_events_filters_searches_and_digests() {
     let mut board = board();
+    board.key(KeyCode::Char('h'));
     let mut claude = agent("a", Status::Working);
     claude.target.agent = Some("claude".into());
     claude.target.agent_session = Some(serde_json::json!({"kind": "id", "value": "c1"}));
@@ -475,20 +479,21 @@ fn the_trace_shows_events_filters_searches_and_digests() {
         ],
         error: None,
     });
+    // The conversation by default; tool calls wait behind `f`.
     let screen = render(&mut board, 140, 16);
     for needle in [
         "Fix the login",
         "❯ please fix login",
-        "▸ Bash cargo test",
         "⏺ fixed",
-        "3 events",
+        "2 of 3 events",
     ] {
         assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
     }
+    assert!(!screen.contains("cargo test"), "{screen}");
     board.key(KeyCode::Char('f'));
     let screen = render(&mut board, 140, 16);
-    assert!(!screen.contains("cargo test"), "{screen}");
-    assert!(screen.contains("2 of 3 events"), "{screen}");
+    assert!(screen.contains("▸ Bash cargo test"), "{screen}");
+    assert!(screen.contains("3 events"), "{screen}");
     board.key(KeyCode::Char('f'));
     board.key(KeyCode::Char('/'));
     assert!(board.editing());
@@ -620,6 +625,7 @@ fn print_live_board() {
 #[test]
 fn a_past_session_goes_to_the_trash_only_after_yes() {
     let mut board = board();
+    board.key(KeyCode::Char('h'));
     let now = 100_000;
     board.ingest(agents(vec![]), now);
     let old = session(Provider::Codex, "old", "/w", now - 60);
@@ -690,6 +696,8 @@ fn cleanup_picks_an_age_counts_first_and_spares_open_panes() {
 #[test]
 fn h_lists_every_session_not_only_recent_ones() {
     let mut board = board();
+    assert!(board.entries().is_empty());
+    board.key(KeyCode::Char('h'));
     let now = 100 * 86_400;
     board.ingest(agents(vec![]), now);
     board.set_catalog(vec![

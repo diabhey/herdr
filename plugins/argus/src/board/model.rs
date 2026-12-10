@@ -1,4 +1,4 @@
-//! Pure timeline math: transitions in, segments, buckets and stats out.
+//! Pure timeline math: transitions in, segments and stats out.
 //! Nothing here touches the terminal, the clock or herdr.
 
 use std::collections::{HashMap, HashSet};
@@ -100,6 +100,9 @@ impl Segment {
 pub struct Observed {
     pub status: Status,
     pub since: i64,
+    /// The status was already set when this process first saw the pane, so
+    /// `since` is when argus looked, not when the status began.
+    pub first_seen: bool,
 }
 
 /// Fold one pane's transitions (in journal order) into contiguous segments.
@@ -166,41 +169,6 @@ pub fn segments(
     out
 }
 
-/// Status that fills each of `columns` equal slices of `[from, to)`.
-/// Any blocked time wins its slice so short waits never disappear when zoomed out.
-pub fn buckets(segments: &[Segment], from: i64, to: i64, columns: usize) -> Vec<Option<Status>> {
-    let span = (to - from).max(1);
-    (0..columns)
-        .map(|column| {
-            let start = from + span * column as i64 / columns.max(1) as i64;
-            let end = (from + span * (column as i64 + 1) / columns.max(1) as i64).max(start + 1);
-            let mut time: HashMap<Status, i64> = HashMap::new();
-            for segment in segments {
-                let overlap = segment.overlap(start, end);
-                if overlap > 0 {
-                    *time.entry(segment.status).or_default() += overlap;
-                }
-            }
-            if time.contains_key(&Status::Blocked) {
-                return Some(Status::Blocked);
-            }
-            time.into_iter()
-                .max_by_key(|(status, spent)| (*spent, rank(*status)))
-                .map(|(status, _)| status)
-        })
-        .collect()
-}
-
-fn rank(status: Status) -> u8 {
-    match status {
-        Status::Blocked => 4,
-        Status::Done => 3,
-        Status::Working => 2,
-        Status::Idle => 1,
-        Status::Unknown => 0,
-    }
-}
-
 /// A stretch during which an agent waited on a human, adjacent blocked and
 /// done segments merged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +220,42 @@ pub fn lane_stats(segments: &[Segment], from: i64, to: i64) -> LaneStats {
             .count(),
         longest_wait: waits.iter().map(clipped).max().unwrap_or(0),
     }
+}
+
+/// An answer this quick keeps you fully in sync.
+pub const SYNC_GRACE: i64 = 60;
+/// An answer this slow, or a question still open this long, scores nothing.
+pub const SYNC_LIMIT: i64 = 600;
+
+/// Score one answer: full marks up to `SYNC_GRACE`, falling to nothing at
+/// `SYNC_LIMIT`.
+fn answer_score(seconds: i64) -> f64 {
+    let late = (seconds - SYNC_GRACE).max(0) as f64;
+    (1.0 - late / (SYNC_LIMIT - SYNC_GRACE) as f64).clamp(0.0, 1.0)
+}
+
+/// How quickly you answered agents blocked on you over `[from, to)`, from 0.0
+/// to 1.0, or `None` when no question needs scoring yet.
+///
+/// It counts blocked stretches that started in the window. Done is left out:
+/// output nobody has read yet is not a question, and an agent left done
+/// overnight should not sink the score. A question still open counts once it
+/// is past `SYNC_GRACE`, so ignoring one hurts before it is answered.
+pub fn sync<'a>(lanes: impl IntoIterator<Item = &'a [Segment]>, from: i64, to: i64) -> Option<f64> {
+    let mut answers = Vec::new();
+    for segments in lanes {
+        for segment in segments
+            .iter()
+            .filter(|s| s.status == Status::Blocked && s.start >= from && s.start < to)
+        {
+            let seconds = segment.end.min(to) - segment.start;
+            let still_open = segment.end >= to;
+            if !still_open || seconds > SYNC_GRACE {
+                answers.push(answer_score(seconds));
+            }
+        }
+    }
+    (!answers.is_empty()).then(|| answers.iter().sum::<f64>() / answers.len() as f64)
 }
 
 /// Transitions grouped into one history per pane, in journal order.
@@ -374,7 +378,11 @@ mod tests {
     }
 
     fn observed(status: Status, since: i64) -> Option<Observed> {
-        Some(Observed { status, since })
+        Some(Observed {
+            status,
+            since,
+            first_seen: false,
+        })
     }
 
     #[test]
@@ -536,21 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn short_block_survives_a_wide_bucket() {
-        let segments = [seg(0, 98, Status::Working), seg(98, 100, Status::Blocked)];
-        assert_eq!(buckets(&segments, 0, 100, 1), vec![Some(Status::Blocked)]);
-    }
-
-    #[test]
-    fn buckets_pick_the_dominant_status_and_leave_gaps_empty() {
-        let segments = [seg(0, 30, Status::Idle), seg(30, 50, Status::Working)];
-        assert_eq!(
-            buckets(&segments, 0, 100, 4),
-            vec![Some(Status::Idle), Some(Status::Working), None, None,]
-        );
-    }
-
-    #[test]
     fn waits_merge_blocked_then_done() {
         let segments = [
             seg(0, 10, Status::Working),
@@ -582,6 +575,49 @@ mod tests {
             }
         );
         assert_eq!(lane_stats(&segments, 0, 100).handoffs, 1);
+    }
+
+    #[test]
+    fn quick_answers_keep_you_in_sync() {
+        let lane = [
+            seg(0, 100, Status::Working),
+            seg(100, 130, Status::Blocked),
+            seg(130, 400, Status::Working),
+        ];
+        assert_eq!(sync([&lane[..]], 0, 400), Some(1.0));
+    }
+
+    #[test]
+    fn slow_answers_cost_sync_in_proportion() {
+        // 330s is halfway from the grace period to the limit.
+        let slow = [seg(0, 330, Status::Blocked), seg(330, 400, Status::Working)];
+        let lost = [seg(0, 900, Status::Blocked), seg(900, 1000, Status::Idle)];
+        assert_eq!(sync([&slow[..]], 0, 1000), Some(0.5));
+        assert_eq!(sync([&slow[..], &lost[..]], 0, 1000), Some(0.25));
+    }
+
+    #[test]
+    fn an_open_question_counts_only_once_it_is_late() {
+        let fresh = [seg(0, 50, Status::Working), seg(50, 80, Status::Blocked)];
+        assert_eq!(sync([&fresh[..]], 0, 80), None);
+        let ignored = [seg(0, 50, Status::Working), seg(50, 700, Status::Blocked)];
+        assert_eq!(sync([&ignored[..]], 0, 700), Some(0.0));
+    }
+
+    #[test]
+    fn unread_output_is_not_a_question() {
+        let lane = [seg(0, 10, Status::Working), seg(10, 5000, Status::Done)];
+        assert_eq!(sync([&lane[..]], 0, 5000), None);
+    }
+
+    #[test]
+    fn sync_only_scores_questions_asked_in_the_window() {
+        let lane = [
+            seg(0, 900, Status::Blocked),
+            seg(900, 1000, Status::Working),
+        ];
+        assert_eq!(sync([&lane[..]], 500, 1000), None);
+        assert_eq!(sync(std::iter::empty::<&[Segment]>(), 0, 10), None);
     }
 
     #[test]

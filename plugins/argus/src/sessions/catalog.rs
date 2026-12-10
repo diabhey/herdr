@@ -11,8 +11,18 @@ use std::time::UNIX_EPOCH;
 
 /// Enough of the start for the cwd and the first prompt.
 const HEAD_BYTES: u64 = 1024 * 1024;
-/// Claude rewrites its generated title near the end as the session goes on.
-const TITLE_TAIL_BYTES: u64 = 256 * 1024;
+/// How far back from the end to look for the latest prompt, nearest first.
+/// Claude also rewrites its generated title inside the first window.
+const PROMPT_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
+
+/// Whether a prompt tells you what the session is about: not a slash command,
+/// a wrapped command output, or a one-word reply like `exit` or `yes`.
+fn says_something(prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    !prompt.starts_with('/')
+        && !prompt.starts_with('<')
+        && prompt.split_whitespace().nth(1).is_some()
+}
 
 pub struct Catalog {
     home: PathBuf,
@@ -148,15 +158,33 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
             break;
         }
     }
-    if provider == Provider::Claude {
-        let len = std::fs::metadata(path).map_or(0, |m| m.len());
-        let mut tail_meta = Meta::default();
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut tail_meta = Meta::default();
+    let mut last_prompt = None;
+    // Long tool output can bury the last prompt, so look further back until
+    // one turns up. The title only needs the first, nearest window.
+    for (step, window) in PROMPT_WINDOWS.into_iter().enumerate() {
         let mut parser = Parser::new(provider, None);
-        for line in lines(path, len.saturating_sub(TITLE_TAIL_BYTES), TITLE_TAIL_BYTES) {
-            if line.contains("\"ai-title\"") || line.contains("\"custom-title\"") {
-                parser.line(&line, &mut tail_meta, &mut Vec::new());
+        let mut meta = Meta::default();
+        for line in lines(path, len.saturating_sub(window), window) {
+            let mut events = Vec::new();
+            parser.line(&line, &mut meta, &mut events);
+            if let Some(prompt) = events
+                .iter()
+                .rev()
+                .find(|event| event.kind == Kind::Prompt && says_something(&event.text))
+            {
+                last_prompt = Some(super::first_line(&prompt.text, 120));
             }
         }
+        if step == 0 {
+            tail_meta = meta;
+        }
+        if last_prompt.is_some() || window >= len {
+            break;
+        }
+    }
+    if provider == Provider::Claude {
         meta.title = tail_meta.title.or(meta.title);
     }
     let cwd = meta.cwd.or_else(|| {
@@ -167,7 +195,8 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
         id,
         path: path.to_owned(),
         cwd,
-        title: meta.title.or(first_prompt),
+        title: meta.title.or(first_prompt.clone()),
+        last_prompt: last_prompt.or(first_prompt.filter(|p| says_something(p))),
         modified,
         project,
         size: 0,
@@ -233,6 +262,30 @@ fn lines(path: &Path, start: u64, max: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latest_prompt_skips_commands_and_one_word_replies() {
+        let path = std::env::temp_dir().join(format!("argus-prompt-{}.jsonl", std::process::id()));
+        let user = |text: &str| {
+            format!("{{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{{\"content\":{text:?}}}}}\n")
+        };
+        let text = [
+            user("fix the login page"),
+            user("now add a test for it"),
+            user("/clear"),
+            user("exit"),
+        ]
+        .concat();
+        std::fs::write(&path, text).expect("write");
+        let session = summarise(Provider::Claude, &path, String::new(), 0);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            session.last_prompt.as_deref(),
+            Some("now add a test for it")
+        );
+        assert!(says_something("how to test"));
+        assert!(!says_something("yes"));
+    }
 
     #[test]
     fn scan_finds_all_three_providers_with_titles_and_folders() {

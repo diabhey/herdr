@@ -126,6 +126,7 @@ mod tests {
             path,
             cwd: None,
             title: None,
+            last_prompt: None,
             modified: 0,
             project: String::new(),
             size: 0,

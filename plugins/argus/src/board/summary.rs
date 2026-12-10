@@ -30,6 +30,7 @@ pub fn print(
                 model::Observed {
                     status: agent.status,
                     since: now,
+                    first_seen: true,
                 },
             )
         })
