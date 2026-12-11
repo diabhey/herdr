@@ -731,7 +731,7 @@ fn render_navigator_overlay(
         format!(
             " / {}",
             match f {
-                ClientNavigatorFilter::Blocked => "blocked",
+                ClientNavigatorFilter::Blocked => "waiting",
                 ClientNavigatorFilter::Working => "working",
                 ClientNavigatorFilter::Idle => "idle",
                 ClientNavigatorFilter::Done => "done",

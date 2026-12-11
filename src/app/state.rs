@@ -627,6 +627,34 @@ impl Palette {
         }
     }
 
+    /// Heartbyte — deep plum with blush text and rose accents. The state
+    /// colors stay in one family: muted for idle, brighter for working,
+    /// the strongest rose for an agent that is waiting on you.
+    pub fn heartbyte() -> Self {
+        Self {
+            accent_fg: None,
+            accent: Color::Rgb(207, 132, 162),
+            panel_bg: Color::Rgb(49, 28, 48),
+            sidebar_bg: Color::Reset,
+            active_row_bg: Color::Rgb(74, 32, 55),
+            selection_bg: Color::Rgb(81, 33, 57),
+            surface0: Color::Rgb(60, 35, 56),
+            surface1: Color::Rgb(80, 33, 58),
+            surface_dim: Color::Rgb(194, 50, 90),
+            overlay0: Color::Rgb(177, 153, 162),
+            overlay1: Color::Rgb(207, 175, 187),
+            text: Color::Rgb(237, 212, 216),
+            subtext0: Color::Rgb(214, 182, 194),
+            mauve: Color::Rgb(219, 156, 179),
+            green: Color::Rgb(174, 152, 162),
+            yellow: Color::Rgb(222, 172, 192),
+            red: Color::Rgb(240, 138, 165),
+            blue: Color::Rgb(232, 189, 201),
+            teal: Color::Rgb(237, 212, 216),
+            peach: Color::Rgb(231, 162, 182),
+        }
+    }
+
     /// Resolve a theme by name. Returns None for unknown names.
     pub fn from_name(name: &str) -> Option<Self> {
         match crate::config::canonical_theme_name(name)? {
@@ -648,6 +676,7 @@ impl Palette {
             "rose-pine" => Some(Self::rose_pine()),
             "rose-pine-dawn" => Some(Self::rose_pine_dawn()),
             "vesper" => Some(Self::vesper()),
+            "heartbyte" => Some(Self::heartbyte()),
             _ => None,
         }
     }
