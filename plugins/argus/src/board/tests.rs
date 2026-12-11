@@ -234,12 +234,16 @@ fn a_floor_opens_to_fill_the_office_and_esc_steps_back_out() {
     board.key(KeyCode::Char('['));
     assert_eq!(board.zoom(), Some(0));
     assert!(board.floor_is_selected(0));
+    // Under the ground floor is the server room: the lift goes there, the
+    // open floor closes, and Enter walks in.
     assert_eq!(board.key(KeyCode::Char('[')), Outcome::Stay);
-    assert_eq!(
-        board.zoom(),
-        Some(0),
-        "there is no floor under the ground floor"
-    );
+    assert_eq!(board.zoom(), None);
+    assert_eq!(board.selected_floor(), 2);
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Docker);
+    board.key(KeyCode::Char(']'));
+    assert!(board.floor_is_selected(0));
+    board.key(KeyCode::Char('z'));
+    assert_eq!(board.zoom(), Some(0));
     // Esc leaves the floor first, and the office only after that.
     assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
     assert_eq!(board.zoom(), None);
@@ -722,8 +726,16 @@ fn saved_machines_with_sessions_get_a_section_and_route_actions_there() {
             Entry::Lane(remote_lane)
         ]
     );
-    assert!(board.occupants().iter().all(|seat| seat.pane_id == "w1:p1"));
-    assert_eq!(board.occupants().len(), 1);
+    // It sits on its machine's level instead, under the server room, known
+    // to the office by its own id since pane ids repeat across machines.
+    let seats = board.occupants();
+    assert_eq!(seats.len(), 2);
+    let below = seats
+        .iter()
+        .find(|seat| seat.floor == 2)
+        .expect("the remote session");
+    assert_eq!(below.pane_id, board.lanes[remote_lane].id);
+    assert_eq!(board.underground_levels(), [("laptop".to_owned(), true)]);
     // The blocked remote session is the most urgent; acting on it carries the
     // machine so herdr routes the call there.
     assert_eq!(
@@ -1320,4 +1332,41 @@ fn the_arrows_walk_a_floor_desk_by_desk_and_take_the_lift_between_floors() {
     board.key(KeyCode::Down);
     assert_ne!(board.selected_pane(), Some("a"));
     assert!(!board.floor_is_selected(0));
+}
+
+#[test]
+fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1000);
+    board.set_machines(
+        vec![Machine {
+            id: "m1".into(),
+            label: "laptop".into(),
+            enabled: true,
+            ..Machine::default()
+        }],
+        1000,
+    );
+    let mut remote = agent("w9:p1", Status::Idle);
+    remote.target.machine = Some("m1".into());
+    board.ingest_remote("m1", Ok((vec![remote.clone()], None)), 1000);
+    board.select_pane("w1:p1");
+    // Down from the ground floor is the server room. Enter goes in.
+    board.key(KeyCode::Down);
+    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_pane(), None);
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Docker);
+    // Down again is the machine's level, at its first desk.
+    board.key(KeyCode::Down);
+    assert_eq!(board.selected_floor(), 2);
+    assert_eq!(
+        board.key(KeyCode::Enter),
+        Outcome::Jump(remote.target.clone())
+    );
+    board.key(KeyCode::Down);
+    assert_eq!(board.selected_floor(), 2, "nothing is deeper");
+    board.key(KeyCode::Up);
+    assert_eq!(board.selected_floor(), 1);
+    board.key(KeyCode::Up);
+    assert!(board.floor_is_selected(0));
 }

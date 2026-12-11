@@ -64,6 +64,16 @@ pub fn draw_strip(board: &mut Board, frame: &mut Frame, area: Rect) {
             draw_lane(board, frame, selection, &lane, true, false);
         }
         Some(Entry::Knock(index)) => draw_knock(board, frame, selection, *index, true),
+        _ if board.selected == Some(Selected::ServerRoom) => {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    marker(true),
+                    Span::styled("B · Server room", Style::new().fg(ACCENT).bold()),
+                    Span::styled("  ⏎ goes in", Style::new().fg(MUTED)),
+                ])),
+                selection,
+            );
+        }
         _ => {}
     }
     draw_footer(board, frame, footer);
@@ -1246,6 +1256,7 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
     let open = match &board.selected {
         Some(Selected::Floor(floor)) if board.zoom == Some(*floor) => Some("⏎ whole building"),
         Some(Selected::Floor(_)) => Some("⏎ open floor"),
+        Some(Selected::ServerRoom) => Some("⏎ server room"),
         _ if board.selected_agent().is_some() => Some("⏎ inspect"),
         _ => None,
     };

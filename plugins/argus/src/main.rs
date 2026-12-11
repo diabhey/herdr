@@ -1136,6 +1136,7 @@ fn draw_building(
             (folder, request.command.clone())
         })
         .collect();
+    let under = board.underground_levels();
     let hosts = board.hosts();
     let scene = Scene {
         building: &board.building,
@@ -1145,6 +1146,7 @@ fn draw_building(
         zoom: board.zoom(),
         racks: room.racks,
         hosts: &hosts,
+        under: &under,
         docker_trouble: room.trouble,
         docker_context: room.context,
         strays: &strays,
@@ -1558,11 +1560,10 @@ impl App {
     /// inspects it; a floor selects and a second click opens it.
     fn click_office(&mut self, hit: Hit) -> anyhow::Result<bool> {
         match hit {
+            // A second click is Enter: inspect it, here or on its machine.
             Hit::Session(pane) if self.board.selected_pane() == Some(pane.as_str()) => {
-                match self.board.local_target(&pane) {
-                    Some(target) => return self.apply(Outcome::Jump(target)),
-                    None => self.board.notice = Some("That session has just ended.".into()),
-                }
+                let outcome = self.board.key(KeyCode::Enter);
+                return self.apply(outcome);
             }
             Hit::Session(pane) => {
                 self.board.select_pane(&pane);

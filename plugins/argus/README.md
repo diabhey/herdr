@@ -194,7 +194,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 
 The building fills the screen, drawn in half-block pixels, two to a terminal cell. It descends from [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). Three lines under it say how many sessions there are and who is waiting, show the selected session as one row, and hold prompts and key hints. `l` puts the session list beside the building, and `h` does too when it opens transcripts.
 
-Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in yellow, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
+Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. A machine that has sessions also gets a level of its own under the server room, marked `U1`, `U2` and so on, with a desk for each of its sessions. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in yellow, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
 
 | You see | It means |
 | --- | --- |
@@ -226,7 +226,7 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | Key | Does |
 | --- | --- |
 | `←` `→` | Walk along the floor, desk to desk. Past the last desk is the lift |
-| `↑` `↓` / `[` `]` | Take the lift to the floor above or below |
+| `↑` `↓` / `[` `]` | Take the lift to the floor above or below. Under the ground floor it stops at the server room, where `Enter` goes in, and then at each remote machine's level |
 | `j` `k` / wheel | Select the next floor or session in list order. With the list open the arrows do this too |
 | `z` | Open the floor, or go back to the building |
 | `i` / `Enter` / click a selected row | Inspect: go to the session's terminal |

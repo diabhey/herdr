@@ -202,7 +202,7 @@ fn paint_lift(canvas: &mut Canvas, plan: Plan, busy: bool, frame: u64) {
 
 /// You: a human left half and an alien right half, an antenna on the alien
 /// side, and a name tag overhead.
-fn paint_walker(canvas: &mut Canvas, walker: Walker, frame: u64) {
+pub fn paint_walker(canvas: &mut Canvas, walker: Walker, frame: u64) {
     let (x, y) = (walker.x, walker.y);
     if !walker.riding {
         let blink = (frame / 6).is_multiple_of(5);

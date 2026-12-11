@@ -44,6 +44,10 @@ pub struct Scene<'a> {
     pub racks: &'a [Rack],
     /// Saved remote machines, for the far end of the server room.
     pub hosts: &'a [basement::Host],
+    /// Machines with sessions: each is a level under the server room, with
+    /// its name and whether it answered the last time. Its sessions are in
+    /// `sessions`, on floor `floors + 1 + index`.
+    pub under: &'a [(String, bool)],
     /// Why Docker can't be read, when it can't.
     pub docker_trouble: Option<&'a str>,
     pub docker_context: &'a str,
@@ -274,14 +278,35 @@ impl Office {
         } else {
             0
         };
-        let [top, above, below] = Layout::vertical([
+        // Under the server room, a level for every machine with sessions,
+        // while the floors above still get their strips.
+        let under_rows = STRIP_ROWS * scene.under.len() as u16;
+        let under_rows = if scene.zoom.is_none()
+            && basement_rows > 0
+            && area.height >= basement_rows + under_rows + STRIP_ROWS * strips
+        {
+            under_rows
+        } else {
+            0
+        };
+        let top_rows = if area.height >= top_rows + basement_rows + under_rows + STRIP_ROWS * strips
+        {
+            top_rows
+        } else {
+            0
+        };
+        let [top, above, below, deep] = Layout::vertical([
             Constraint::Length(top_rows),
             Constraint::Min(0),
             Constraint::Length(basement_rows),
+            Constraint::Length(under_rows),
         ])
         .areas(area);
         if basement_rows > 0 {
             self.draw_basement(frame, below, scene);
+        }
+        if under_rows > 0 {
+            self.draw_underground(frame, deep, scene);
         }
         if top_rows > 0 {
             let view = boardroom::Strip {
@@ -307,7 +332,120 @@ impl Office {
         }
     }
 
+    /// A strip for each machine with sessions, the first just under the
+    /// server room: the machine's sessions at their desks, as on any floor.
+    fn draw_underground(&mut self, frame: &mut Frame, area: Rect, scene: &Scene) {
+        let floors = scene.building.floors.len();
+        let clock = time::local_clock();
+        let target_desk = scene.selected.and_then(|pane| {
+            on_floor(scene.sessions, scene.floor)
+                .iter()
+                .position(|session| session.pane_id == pane)
+        });
+        for (index, (name, reachable)) in scene.under.iter().enumerate() {
+            let level = floors + 1 + index;
+            let sessions = on_floor(scene.sessions, level);
+            let plan = Plan::fit(area.width as i32, STRIP_ROWS as i32 * 2);
+            let shown = paint::seats(&plan, sessions.len(), false).shown;
+            let (walker, lift_busy) = self.step_avatar(
+                level,
+                &plan,
+                scene.floor,
+                target_desk.map(|desk| desk.min(shown)),
+                &scene.building.avatar,
+            );
+            let mut summary = floor_summary(&sessions, None);
+            if !reachable {
+                summary.push_str(" · unreachable, last known");
+            }
+            let view = paint::View {
+                plan,
+                level: &format!("U{}", index + 1),
+                name,
+                style: level,
+                sessions: &sessions,
+                selected: scene.selected,
+                focused: scene.floor == level,
+                summary: &summary,
+                can_start: false,
+                frame: self.frame,
+                now: scene.now,
+                clock,
+                brands: &[],
+                walker,
+                lift_busy,
+            };
+            let target = Rect::new(
+                area.x,
+                area.y + index as u16 * STRIP_ROWS,
+                area.width,
+                STRIP_ROWS,
+            )
+            .intersection(area);
+            if target.is_empty() {
+                continue;
+            }
+            paint::paint(&view).blit(frame.buffer_mut(), target, 0);
+            let drawn = Drawn {
+                target,
+                skip: 0,
+                plan,
+            };
+            self.pod_hits(drawn, &sessions, false, level);
+        }
+    }
+
+    /// You in the server room: you stand just inside the door, and leave by
+    /// the lift when the selection is somewhere else.
+    fn step_avatar_basement<'a>(
+        &mut self,
+        level: usize,
+        target: usize,
+        name: &'a str,
+    ) -> Option<paint::Walker<'a>> {
+        let now = self.frame;
+        let (x, y) = basement::VISITOR;
+        let avatar = match &mut self.avatar {
+            Some(avatar) => avatar,
+            None if target == level => self.avatar.insert(Avatar {
+                floor: level,
+                x,
+                y,
+                riding: 0,
+                arrived: false,
+                frame: now,
+            }),
+            None => return None,
+        };
+        if avatar.floor != level {
+            return None;
+        }
+        let steps = now.saturating_sub(avatar.frame).min(3) as u8;
+        avatar.frame = now;
+        avatar.arrived = false;
+        if target == level {
+            avatar.riding = 0;
+        } else if avatar.riding == 0 {
+            avatar.riding = RIDE_FRAMES;
+        } else {
+            avatar.riding = avatar.riding.saturating_sub(steps);
+            if avatar.riding == 0 {
+                avatar.floor = target;
+                avatar.arrived = true;
+            }
+        }
+        Some(paint::Walker {
+            x,
+            y,
+            name,
+            moving: false,
+            riding: target != level,
+        })
+    }
+
     fn draw_basement(&mut self, frame: &mut Frame, area: Rect, scene: &Scene) {
+        let level = scene.building.floors.len();
+        let walker = self.step_avatar_basement(level, scene.floor, &scene.building.avatar);
         let mut waiting: Vec<(String, String, i64)> = scene
             .sessions
             .iter()
@@ -339,8 +477,9 @@ impl Office {
             waiting: &waiting,
             inside: &inside,
             rule: scene.building.server_room.access,
-            focused: scene.floor >= scene.building.floors.len(),
+            focused: scene.floor == level,
             frame: self.frame,
+            walker,
         };
         basement::paint(&view).blit(frame.buffer_mut(), area, 0);
         self.hits.push((area, Hit::Basement));
@@ -375,7 +514,7 @@ impl Office {
         let clock = time::local_clock();
         // Where the selection is: a desk on its floor, or the floor's lift.
         let target_desk = scene.selected.and_then(|pane| {
-            on_floor(scene.sessions, focused)
+            on_floor(scene.sessions, scene.floor)
                 .iter()
                 .position(|session| session.pane_id == pane)
         });
@@ -389,7 +528,7 @@ impl Office {
             let (walker, lift_busy) = self.step_avatar(
                 floor,
                 &plan,
-                focused,
+                scene.floor,
                 target_desk.map(|desk| desk.min(shown)),
                 &scene.building.avatar,
             );
@@ -600,6 +739,7 @@ id = "codex"
             zoom: None,
             racks: &[],
             hosts: &[],
+            under: &[],
             docker_trouble: None,
             docker_context: "default",
             strays: &[],
@@ -723,6 +863,75 @@ id = "codex"
                 ..arrived
             })
         );
+    }
+
+    #[test]
+    fn a_machines_sessions_sit_on_a_level_under_the_server_room() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let mut sessions = sessions();
+        let mut far = occupant("laptop/w1:p1", Status::Working);
+        far.name = "render-farm".into();
+        far.floor = 3;
+        sessions.push(far);
+        let under = [("laptop".to_owned(), true)];
+        let mut office = Office::default();
+        let mut scene = scene(&building, &sessions);
+        scene.under = &under;
+        let line_of = |drawn: &str, needle: &str| {
+            drawn
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is not drawn:\n{drawn}"))
+        };
+        let drawn = draw(&mut office, &scene, 100, 52);
+        // Top to bottom: the floors, the server room, then the machine.
+        assert!(line_of(&drawn, " B  Server room ") < line_of(&drawn, " U1  laptop "));
+        assert!(line_of(&drawn, "render-farm") > line_of(&drawn, " U1  laptop "));
+        let (row, line) = drawn
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("render-farm"))
+            .expect("drawn");
+        let column = line[..line.find("render-farm").expect("found")]
+            .chars()
+            .count();
+        assert_eq!(
+            office.hit(column as u16 + 1, row as u16),
+            Some(Hit::Session("laptop/w1:p1".into()))
+        );
+
+        // You may go into the server room: the lift takes you down, and you
+        // stand just inside the door.
+        scene.selected = None;
+        scene.floor = 2;
+        let mut drawn = String::new();
+        for _ in 0..60 {
+            office.tick();
+            drawn = draw(&mut office, &scene, 100, 52);
+        }
+        assert_eq!(office.avatar.map(|you| you.floor), Some(2));
+        let tag = line_of(&drawn, " zed");
+        assert!(
+            tag > line_of(&drawn, " B  Server room ") && tag < line_of(&drawn, " U1  laptop "),
+            "{drawn}"
+        );
+        // And on down to the machine's level, to the desk selected there.
+        scene.selected = Some("laptop/w1:p1");
+        scene.floor = 3;
+        for _ in 0..60 {
+            office.tick();
+            drawn = draw(&mut office, &scene, 100, 52);
+        }
+        assert_eq!(office.avatar.map(|you| you.floor), Some(3));
+        assert!(
+            line_of(&drawn, " zed") > line_of(&drawn, " U1  laptop "),
+            "{drawn}"
+        );
+
+        // A pane too short for it keeps the floors and the server room.
+        let drawn = draw(&mut office, &scene, 100, 36);
+        assert!(!drawn.contains(" U1  laptop "), "{drawn}");
+        assert!(drawn.contains(" B  Server room "), "{drawn}");
     }
 
     #[test]
