@@ -214,14 +214,117 @@ pub fn labels(machine: Option<&str>) -> anyhow::Result<Labels> {
     Ok(Labels { workspaces, tabs })
 }
 
-/// A new tab in argus's workspace, for an agent at a vacant office desk.
-pub fn new_tab() -> anyhow::Result<()> {
-    let workspace = std::env::var("HERDR_WORKSPACE_ID").ok();
-    let mut args = vec!["tab", "create", "--focus"];
-    if let Some(workspace) = workspace.as_deref() {
-        args.extend(["--workspace", workspace]);
+/// A pane as the launcher needs it: where it is and which folder it is in.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Pane {
+    pub pane_id: String,
+    pub workspace_id: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+}
+
+pub fn panes() -> anyhow::Result<Vec<Pane>> {
+    let value = call(None, &["pane", "list"])?;
+    serde_json::from_value(value["result"]["panes"].clone()).context("unexpected pane list shape")
+}
+
+pub fn pane(pane_id: &str) -> anyhow::Result<Pane> {
+    let value = call(None, &["pane", "get", pane_id])?;
+    serde_json::from_value(value["result"]["pane"].clone()).context("unexpected pane get shape")
+}
+
+/// A new place for a session to run: a pane with a shell in `cwd`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub pane_id: String,
+    pub tab_id: String,
+}
+
+fn opened(value: &serde_json::Value) -> anyhow::Result<Opened> {
+    let text = |path: [&str; 2]| {
+        value["result"][path[0]][path[1]]
+            .as_str()
+            .map(str::to_owned)
+            .with_context(|| format!("herdr did not say which {} it made", path[0]))
+    };
+    Ok(Opened {
+        pane_id: text(["root_pane", "pane_id"])?,
+        tab_id: text(["tab", "tab_id"])?,
+    })
+}
+
+/// A new tab in the workspace that already works in `cwd`, or a new workspace
+/// named after the folder when none does. Focus stays where it is.
+pub fn open_in(cwd: &str, tab_label: Option<&str>) -> anyhow::Result<Opened> {
+    let folder = cwd.trim_end_matches('/');
+    let workspace = panes()?
+        .into_iter()
+        .find(|pane| pane.cwd.as_deref().map(|cwd| cwd.trim_end_matches('/')) == Some(folder))
+        .map(|pane| pane.workspace_id);
+    match workspace {
+        Some(workspace) => {
+            let mut args = vec![
+                "tab",
+                "create",
+                "--workspace",
+                &workspace,
+                "--cwd",
+                cwd,
+                "--no-focus",
+            ];
+            if let Some(label) = tab_label {
+                args.extend(["--label", label]);
+            }
+            opened(&call(None, &args)?)
+        }
+        None => {
+            let label = std::path::Path::new(folder).file_name().map_or_else(
+                || folder.to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let made = opened(&call(
+                None,
+                &[
+                    "workspace",
+                    "create",
+                    "--cwd",
+                    cwd,
+                    "--label",
+                    &label,
+                    "--no-focus",
+                ],
+            )?)?;
+            if let Some(tab_label) = tab_label {
+                // The workspace is named after the folder; the tab says what runs in it.
+                let _ = run(None, &["tab", "rename", &made.tab_id, tab_label]);
+            }
+            Ok(made)
+        }
     }
-    call(None, &args).map(|_| ())
+}
+
+/// Type `command` into a pane's shell and submit it.
+pub fn run_in(pane_id: &str, command: &str) -> anyhow::Result<()> {
+    run(None, &["pane", "run", pane_id, command]).map(|_| ())
+}
+
+pub fn focus_tab(tab_id: &str) -> anyhow::Result<()> {
+    call(None, &["tab", "focus", tab_id]).map(|_| ())
+}
+
+/// Label a pane for herdr's own sidebar rows: `$floor`, `$persona`.
+pub fn tag(pane_id: &str, tokens: &[(&str, &str)]) {
+    let mut args = vec!["pane", "report-metadata", pane_id, "--source", "argus"];
+    let pairs: Vec<String> = tokens
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    for pair in &pairs {
+        args.extend(["--token", pair]);
+    }
+    let _ = run(None, &args);
 }
 
 pub fn focus(target: &AgentTarget) -> anyhow::Result<()> {

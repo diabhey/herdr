@@ -1,8 +1,9 @@
-//! The Agents screen: every coding agent on the left, the selected one's
-//! session transcript on the right. `Board::ingest*` turns feeds into lanes;
-//! `view.rs` only reads them and records click targets.
+//! The session list beside the office: every session, floor by floor, with
+//! the selected one's agents or transcript. `Board::ingest*` turns feeds into
+//! lanes; `view.rs` only reads them and records click targets.
+//!
+//! A lane is one session: a harness running in a herdr pane.
 
-pub mod days;
 pub mod host;
 pub mod journal;
 pub mod model;
@@ -10,18 +11,23 @@ pub mod summary;
 pub mod trace;
 mod view;
 
+use crate::boardroom::report::Summary;
+use crate::building::Building;
+use crate::gate::{self, Standing};
+use crate::office::session::{Door, Occupant, Status as DeskStatus};
+use crate::sessions::team::Team;
 use crate::sessions::{self, Provider, Session};
 use host::{Agent, AgentTarget, Labels, Machine};
 use model::{Change, Observed, PaneKey, Segment, Status, Transition};
 use ratatui::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use trace::{Filter, Trace, TraceUpdate};
 
-/// Windows sync can cover, narrowest first. `+` zooms in, `-` out.
-pub const WINDOWS: [i64; 7] = [300, 900, 1800, 3600, 3 * 3600, 8 * 3600, 24 * 3600];
-const DEFAULT_WINDOW: usize = 2;
-/// Past sessions listed under the live agents.
+/// How far back the board remembers a pane that closed.
+const MEMORY: i64 = 24 * 3600;
+/// Past sessions listed under the live ones.
 const RECENT_SECONDS: i64 = 3 * 24 * 3600;
 const RECENT_MAX: usize = 8;
 /// With `h`, every session on disk, up to this many.
@@ -29,20 +35,20 @@ const HISTORY_MAX: usize = 1000;
 /// Ages offered by the cleanup chooser, in days.
 pub const CLEANUP_DAYS: [i64; 3] = [7, 30, 90];
 
-/// Session key prefix for agents on a saved SSH machine: `machine:<id>`.
+/// Session key prefix for sessions on a saved SSH machine: `machine:<id>`.
 const MACHINE: &str = "machine:";
 
 fn machine_session(id: &str) -> String {
     format!("{MACHINE}{id}")
 }
 
-/// Agents on a saved SSH machine. No hook journals them here, so their
+/// Sessions on a saved SSH machine. No hook journals them here, so their
 /// history is what this board saw while open.
 #[derive(Default)]
 struct Remote {
     label: String,
     agents: Option<Vec<Agent>>,
-    /// Why the last poll failed. The last agents stay listed meanwhile.
+    /// Why the last poll failed. The last sessions stay listed meanwhile.
     error: Option<String>,
     labels: Labels,
     observed: HashMap<String, Observed>,
@@ -111,6 +117,7 @@ pub struct Feed {
 pub struct Lane {
     /// Stable identity for selection; unique even when a pane id was reused.
     pub id: String,
+    /// The herdr server the pane is on: its socket, or `machine:<id>`.
     pub session: String,
     pub pane_id: String,
     pub name: String,
@@ -118,6 +125,14 @@ pub struct Lane {
     pub title: Option<String>,
     /// The tab's name, when someone gave it one.
     pub tab: Option<String>,
+    /// The workspace's label.
+    pub workspace: Option<String>,
+    /// The pane's folder.
+    pub cwd: Option<String>,
+    /// The harness herdr detected: claude, codex, …
+    pub kind: Option<String>,
+    /// The floor it is on. None on another machine, or once the pane closed.
+    pub floor: Option<usize>,
     /// Current status while the pane still exists.
     pub live: Option<Status>,
     /// Whether the journal says when the current status began.
@@ -140,10 +155,32 @@ impl Lane {
     fn last_activity(&self) -> i64 {
         self.segments.last().map_or(0, |segment| segment.end)
     }
+
+    /// The short name under the session's desk: where it works, then what its
+    /// tab is called when someone named the tab. `shop · reviewer`.
+    pub fn desk_name(&self) -> String {
+        let place = self
+            .workspace
+            .clone()
+            .filter(|label| is_named(label))
+            .or_else(|| {
+                self.cwd.as_deref().and_then(|cwd| {
+                    std::path::Path::new(cwd)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+            });
+        match (place, &self.tab) {
+            (Some(place), Some(tab)) if tab != &place => format!("{place} · {tab}"),
+            (Some(place), _) => place,
+            (None, Some(tab)) => tab.clone(),
+            (None, None) => self.pane_id.clone(),
+        }
+    }
 }
 
-/// Lanes for every live agent plus every journaled pane active since `from`,
-/// most urgent first. Live agents belong to `session`.
+/// Lanes for every live session plus every journaled pane active since `from`,
+/// most urgent first. Live sessions belong to `session`.
 pub fn build_lanes(
     transitions: &[Transition],
     agents: Option<&[Agent]>,
@@ -184,7 +221,7 @@ pub fn build_lanes(
                 .agent
                 .clone()
                 .or_else(|| last_name(past))
-                .unwrap_or_else(|| "agent".into()),
+                .unwrap_or_else(|| "session".into()),
             place: labels.place(Some(&agent.workspace_id), agent.tab_id.as_deref()),
             title: agent.title.clone(),
             tab: agent
@@ -193,6 +230,10 @@ pub fn build_lanes(
                 .and_then(|id| labels.tabs.get(id))
                 .filter(|label| is_named(label))
                 .cloned(),
+            workspace: labels.workspaces.get(&agent.workspace_id).cloned(),
+            cwd: agent.cwd.clone(),
+            kind: agent.target.agent.clone().or_else(|| agent.agent.clone()),
+            floor: None,
             live: Some(agent.status),
             since_known,
             segments,
@@ -213,7 +254,7 @@ pub fn build_lanes(
             id: format!("{}\u{0}{}\u{0}{}", key.session, key.pane_id, first.start),
             session: key.session.clone(),
             pane_id: key.pane_id.clone(),
-            name: last_name(past).unwrap_or_else(|| "agent".into()),
+            name: last_name(past).unwrap_or_else(|| "session".into()),
             // Labels come from the current server; another session's ids
             // would pick up the wrong names, so show those raw.
             place: if key.session == session {
@@ -227,6 +268,10 @@ pub fn build_lanes(
             ),
             title: None,
             tab: None,
+            workspace: None,
+            cwd: None,
+            kind: None,
+            floor: None,
             live: None,
             since_known: true,
             segments,
@@ -254,6 +299,16 @@ fn last_name(past: &[&Transition]) -> Option<String> {
     past.iter().rev().find_map(|t| t.agent.clone())
 }
 
+/// A session the office started: which harness and persona it was given.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub floor: String,
+    pub harness: String,
+    #[serde(default)]
+    pub persona: Option<String>,
+    pub at: i64,
+}
+
 /// What a click landed on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
@@ -262,21 +317,40 @@ pub enum Hit {
     /// A button that does what pressing its key does.
     Key(char),
     Confirm,
-    /// End the agent and trash its session too.
+    /// End the session and trash its transcript too.
     ConfirmWithSession,
     Cancel,
     Trace,
+}
+
+/// An answer at the server-room door, for one pane of one herdr server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    LetIn {
+        socket: String,
+        pane: String,
+    },
+    Refuse {
+        socket: String,
+        pane: String,
+    },
+    /// Take back whatever was answered: the session asks again next time.
+    StartOver {
+        socket: String,
+        pane: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Stay,
     Quit,
+    /// Inspect: go to the session's terminal.
     Jump(AgentTarget),
     Pause(AgentTarget),
     Resume(AgentTarget),
-    /// Close the agent's pane, and move its session to the Trash when given.
-    Delete(AgentTarget, Option<Session>),
+    /// Close the session's pane, and move its transcript to the Trash when given.
+    Delete(AgentTarget, Option<Box<Session>>),
     Docker,
     /// Save this markdown digest; the name is a file stem.
     Digest {
@@ -285,12 +359,17 @@ pub enum Outcome {
     },
     /// Move these sessions' transcripts to the Trash.
     Trash(Vec<Session>),
+    /// Open the new-session dialog for this floor.
+    Launch(usize),
+    Door(Answer),
+    /// Point the office at this building file.
+    Load(String),
 }
 
 /// Something waiting for `y`, or for a choice.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pending {
-    /// Ending an agent. `session` is its transcript, offered for the Trash too.
+    /// Ending a session. `session` is its transcript, offered for the Trash too.
     Close {
         target: AgentTarget,
         session: Option<Session>,
@@ -302,29 +381,37 @@ pub enum Pending {
         days: i64,
         sessions: Vec<Session>,
     },
+    /// Typing the path of a building file to load.
+    Load(String),
 }
 
-/// The list's selection: a lane, or a past session with no pane.
+/// The list's selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selected {
+    Floor(usize),
     Lane(String),
+    /// A request at the door from a pane that isn't a session here, by its key.
+    Knock(String),
     Past(PathBuf),
 }
 
-/// One row group of the list.
+/// One row of the list.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
+    Floor(usize),
     Section(String),
     Lane(usize),
+    /// Index into the door's requests.
+    Knock(usize),
     Past(usize),
 }
 
 /// How much of the session history the board shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionsView {
-    /// Live agents only.
+    /// Live sessions only.
     Hidden,
-    /// Live agents, the last few days' sessions and the transcript.
+    /// Live sessions, the last few days' sessions and the transcript.
     Recent,
     /// Every session on disk.
     All,
@@ -342,7 +429,7 @@ impl SessionsView {
 
 pub struct Board {
     feed: Feed,
-    /// Socket of the server this board watches; live agents belong to it.
+    /// Socket of the server this board watches; live sessions belong to it.
     session: String,
     /// Changes this board saw itself, merged with the journal so the board
     /// still works when the hook lags or recording is off.
@@ -351,21 +438,16 @@ pub struct Board {
     labels: Labels,
     observed: HashMap<String, Observed>,
     lanes: Vec<Lane>,
-    /// How quickly you answered blocked agents over the activity window,
-    /// closed panes included.
-    sync: Option<f64>,
-    /// Each day's sync score, saved beside the journal. None when not recording.
-    days: Option<days::Days>,
-    /// Days in a row you kept in sync, today included once it qualifies.
-    streak: usize,
-    /// Tokens your agents used today, and the daily budget when one is set.
-    pub energy: Option<(u64, Option<u64>)>,
+    pub building: Building,
+    /// What is wrong with the building file. While set, nothing can start.
+    pub building_trouble: Option<String>,
+    /// The floor opened to fill the office.
+    zoom: Option<usize>,
     selected: Option<Selected>,
-    /// Until the user picks, the selection follows the most urgent lane so
+    /// Until the user picks, the selection follows the most urgent session so
     /// Enter always opens whoever has waited longest.
     pinned: bool,
     pending: Option<Pending>,
-    zoom: usize,
     scroll: usize,
     hits: Vec<(Rect, Hit)>,
     now: i64,
@@ -375,17 +457,25 @@ pub struct Board {
     remotes: BTreeMap<String, Remote>,
     show_closed: bool,
     /// Whether past sessions and the transcript show. Off by default: the
-    /// board is the live agents.
+    /// board is the live sessions.
     sessions: SessionsView,
     /// Show every key in the footer, not just the essentials.
     show_keys: bool,
     /// Transcripts on disk, newest first.
     catalog: Vec<Session>,
     pub trace: Trace,
+    /// The agents each session has started, by transcript.
+    teams: HashMap<PathBuf, Team>,
+    /// What was spent, once the transcripts have been read.
+    books: Option<Summary>,
+    /// Who is at the server-room door, who is inside and who was refused.
+    door: gate::Snapshot,
+    /// Sessions the office started, by door key.
+    started: HashMap<String, Started>,
 }
 
 impl Board {
-    pub fn new(recording: bool, session: String) -> Self {
+    pub fn new(recording: bool, session: String, building: Building) -> Self {
         Self {
             feed: Feed::default(),
             session,
@@ -394,14 +484,12 @@ impl Board {
             labels: Labels::default(),
             observed: HashMap::new(),
             lanes: Vec::new(),
-            sync: None,
-            days: None,
-            streak: 0,
-            energy: None,
+            building,
+            building_trouble: None,
+            zoom: None,
             selected: None,
             pinned: false,
             pending: None,
-            zoom: DEFAULT_WINDOW,
             scroll: 0,
             hits: Vec::new(),
             now: 0,
@@ -413,22 +501,17 @@ impl Board {
             show_keys: false,
             catalog: Vec::new(),
             trace: Trace::default(),
+            teams: HashMap::new(),
+            books: None,
+            door: gate::Snapshot::default(),
+            started: HashMap::new(),
         }
     }
 
-    /// Keep each day's sync score in `path` and count a streak from it.
-    pub fn keep_days(&mut self, path: PathBuf) {
-        self.days = Some(days::Days::load(path));
-    }
-
-    fn window(&self) -> i64 {
-        WINDOWS[self.zoom]
-    }
-
     fn cutoff(now: i64) -> i64 {
-        // Nothing older than the widest window is ever drawn, so an open board
-        // holds at most a day of its own observations.
-        now - WINDOWS[WINDOWS.len() - 1]
+        // Nothing older than a day is ever drawn, so an open board holds at
+        // most a day of its own observations.
+        now - MEMORY
     }
 
     pub fn ingest(&mut self, feed: Feed, now: i64) {
@@ -454,6 +537,21 @@ impl Board {
         self.tick(now);
     }
 
+    /// A new building: floors may have moved, so the zoom and a floor
+    /// selection start over.
+    pub fn set_building(&mut self, building: Building, trouble: Option<String>) {
+        let floors = building.floors.len();
+        self.building = building;
+        self.building_trouble = trouble;
+        if self.zoom.is_some_and(|floor| floor >= floors) {
+            self.zoom = None;
+        }
+        if matches!(self.selected, Some(Selected::Floor(floor)) if floor >= floors) {
+            self.selected = None;
+        }
+        self.tick(self.now);
+    }
+
     /// The saved machines to watch. Dropped machines lose their lanes.
     pub fn set_machines(&mut self, machines: Vec<Machine>, now: i64) {
         self.remotes
@@ -471,7 +569,7 @@ impl Board {
             .map_or_else(|| id.to_owned(), |remote| remote.label.clone())
     }
 
-    /// One poll of a saved machine: its agents and, now and then, its labels.
+    /// One poll of a saved machine: its sessions and, now and then, its labels.
     pub fn ingest_remote(
         &mut self,
         id: &str,
@@ -508,17 +606,100 @@ impl Board {
         self.tick(self.now);
     }
 
+    pub fn set_teams(&mut self, teams: HashMap<PathBuf, Team>) {
+        self.teams = teams;
+    }
+
+    pub fn set_books(&mut self, books: Option<Summary>) {
+        self.books = books;
+    }
+
+    pub fn books(&self) -> Option<&Summary> {
+        self.books.as_ref()
+    }
+
+    /// What a transcript spent today and over the days kept. None when the
+    /// transcripts aren't read yet, or it is one whose harness records no usage.
+    pub fn spent_by(&self, session: &Session) -> Option<(f64, f64)> {
+        if session.provider == Provider::Cursor {
+            return None;
+        }
+        let books = self.books.as_ref()?;
+        Some(
+            books
+                .sessions
+                .get(&session.path)
+                .copied()
+                .unwrap_or((0.0, 0.0)),
+        )
+    }
+
+    /// Sessions whose harness records no usage, so the books can say they
+    /// are left out: each one's floor and last write.
+    pub fn unread(&self) -> Vec<(usize, i64)> {
+        self.catalog
+            .iter()
+            .filter(|session| session.provider == Provider::Cursor)
+            .map(|session| {
+                (
+                    self.building.floor_of(session.cwd.as_deref()),
+                    session.modified,
+                )
+            })
+            .collect()
+    }
+
+    /// A local session is working, so money is being spent now.
+    pub fn anyone_working(&self) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| lane.floor.is_some() && lane.live == Some(Status::Working))
+    }
+
+    pub fn set_door(&mut self, door: gate::Snapshot) {
+        if self.door != door {
+            self.door = door;
+            self.tick(self.now);
+        }
+    }
+
+    pub fn set_started(&mut self, started: HashMap<String, Started>) {
+        self.started = started;
+    }
+
     pub fn ingest_trace(&mut self, update: TraceUpdate) {
         self.trace.ingest(update);
     }
 
+    /// What to call the session in a pane: its desk's name, or the pane's id
+    /// when it isn't a session on this board.
+    pub fn name_of(&self, socket: &str, pane: &str) -> String {
+        self.lanes
+            .iter()
+            .find(|lane| lane.live.is_some() && lane.session == socket && lane.pane_id == pane)
+            .map_or_else(|| pane.to_owned(), Lane::desk_name)
+    }
+
+    /// Where a lane stands at the server-room door.
+    fn standing(&self, lane: &Lane) -> Standing {
+        if lane.live.is_none() || lane.session.starts_with(MACHINE) {
+            return Standing::None;
+        }
+        self.door.standing(&lane.session, &lane.pane_id)
+    }
+
+    /// Triage order: sessions waiting on you first, longest wait first. A
+    /// knock at the server-room door waits on you like a question does.
+    fn rank(&self, lane: &Lane) -> (u8, i64) {
+        match self.standing(lane) {
+            Standing::Asking(request) => (0, -(self.now - request.at).max(0)),
+            _ => model::urgency(lane.live, lane.current_for(self.now)),
+        }
+    }
+
     pub fn tick(&mut self, now: i64) {
         self.now = now;
-        let from = now - self.window();
-        let (today, midnight) = days::local_day(now);
-        // Today's score needs every pane active since midnight, even ones the
-        // window would leave out.
-        let reach = from.min(midnight);
+        let from = Self::cutoff(now);
         let mut lanes = build_lanes(
             &self.history,
             self.feed.agents.as_deref(),
@@ -526,7 +707,7 @@ impl Board {
             &self.observed,
             &self.labels,
             now,
-            reach,
+            from,
         );
         for (id, remote) in &self.remotes {
             lanes.extend(build_lanes(
@@ -536,23 +717,28 @@ impl Board {
                 &remote.observed,
                 &remote.labels,
                 now,
-                reach,
+                from,
             ));
         }
-        let segments = || lanes.iter().map(|lane| lane.segments.as_slice());
-        self.sync = model::sync(segments(), from, now);
-        if let (Some(days), Some(score)) = (&mut self.days, model::sync(segments(), midnight, now))
-        {
-            days.record(&today, score);
+        lanes.retain(|lane| lane.live.is_some() || self.show_closed);
+        for lane in &mut lanes {
+            if lane.live.is_some() && !lane.session.starts_with(MACHINE) {
+                lane.floor = Some(self.building.floor_of(lane.cwd.as_deref()));
+            }
         }
-        self.streak = self
-            .days
-            .as_ref()
-            .map_or(0, |days| days::streak(&days.scores, &today));
-        lanes.retain(|lane| {
-            lane.live.is_some() || (self.show_closed && lane.last_activity() >= from)
-        });
         self.lanes = lanes;
+        let mut order: Vec<usize> = (0..self.lanes.len()).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&self.lanes[*a], &self.lanes[*b]);
+            self.rank(a)
+                .cmp(&self.rank(b))
+                .then_with(|| b.last_activity().cmp(&a.last_activity()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.lanes = order
+            .into_iter()
+            .map(|index| self.lanes[index].clone())
+            .collect();
         let entries = self.entries();
         let still_there = self
             .selected
@@ -560,8 +746,7 @@ impl Board {
             .is_some_and(|selected| entries.iter().any(|entry| self.entry_is(entry, selected)));
         if !still_there || !self.pinned {
             self.selected = self
-                .most_urgent()
-                .map(|lane| Selected::Lane(lane.id.clone()))
+                .most_urgent(&entries)
                 .or_else(|| entries.iter().find_map(|entry| self.selection_of(entry)));
         }
         if let Some(Pending::Close { target, .. }) = &self.pending
@@ -576,24 +761,58 @@ impl Board {
         self.trace.open(wanted);
     }
 
-    fn most_urgent(&self) -> Option<&Lane> {
-        self.lanes
+    /// The listed session that most needs you, if any is listed.
+    fn most_urgent(&self, entries: &[Entry]) -> Option<Selected> {
+        entries
             .iter()
-            .min_by_key(|lane| model::urgency(lane.live, lane.current_for(self.now)))
+            .filter_map(|entry| match entry {
+                Entry::Lane(index) if self.lanes[*index].live.is_some() => Some(*index),
+                _ => None,
+            })
+            .min_by_key(|index| self.rank(&self.lanes[*index]))
+            .map(|index| Selected::Lane(self.lanes[index].id.clone()))
     }
 
-    /// The list, top to bottom: this machine's agents, each saved machine with
-    /// agents, closed panes when shown, then recent sessions with no pane.
+    /// Requests at the door from panes that aren't sessions on this board.
+    pub fn strays(&self) -> Vec<(usize, &gate::Request)> {
+        self.door
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| {
+                !self.lanes.iter().any(|lane| {
+                    lane.live.is_some()
+                        && lane.session == request.socket
+                        && lane.pane_id == request.pane
+                })
+            })
+            .collect()
+    }
+
+    /// The list, top to bottom: each floor with its sessions, the top floor
+    /// first; then knocks at the door from elsewhere, each saved machine with
+    /// sessions, closed panes when shown, then past sessions.
     pub fn entries(&self) -> Vec<Entry> {
         let mut entries: Vec<Entry> = Vec::new();
-        let local = |lane: &Lane| !lane.session.starts_with(MACHINE);
-        entries.extend(
-            self.lanes
-                .iter()
-                .enumerate()
-                .filter(|(_, lane)| local(lane) && lane.live.is_some())
-                .map(|(index, _)| Entry::Lane(index)),
-        );
+        let floors: Vec<usize> = match self.zoom {
+            Some(floor) => vec![floor],
+            None => (0..self.building.floors.len()).rev().collect(),
+        };
+        for floor in floors {
+            entries.push(Entry::Floor(floor));
+            entries.extend(
+                self.lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, lane)| lane.floor == Some(floor))
+                    .map(|(index, _)| Entry::Lane(index)),
+            );
+        }
+        let strays = self.strays();
+        if !strays.is_empty() {
+            entries.push(Entry::Section("at the server-room door".into()));
+            entries.extend(strays.into_iter().map(|(index, _)| Entry::Knock(index)));
+        }
         for (id, remote) in &self.remotes {
             let session = machine_session(id);
             let lanes: Vec<Entry> = self
@@ -637,6 +856,11 @@ impl Board {
             .iter()
             .enumerate()
             .filter(|(_, session)| session.modified >= since && !linked.contains(&session.path))
+            // With a floor open, its own past sessions.
+            .filter(|(_, session)| {
+                self.zoom
+                    .is_none_or(|floor| self.building.floor_of(session.cwd.as_deref()) == floor)
+            })
             .take(max)
             .map(|(index, _)| Entry::Past(index))
             .collect();
@@ -653,6 +877,17 @@ impl Board {
             .iter()
             .filter_map(|lane| self.session_for(lane))
             .map(|session| session.path.clone())
+            .collect()
+    }
+
+    /// The transcripts of live sessions here, for the poller that reads
+    /// which agents each has started.
+    pub fn watched(&self) -> Vec<Session> {
+        self.lanes
+            .iter()
+            .filter(|lane| lane.live.is_some())
+            .filter_map(|lane| self.session_for(lane))
+            .cloned()
             .collect()
     }
 
@@ -676,7 +911,12 @@ impl Board {
 
     fn selection_of(&self, entry: &Entry) -> Option<Selected> {
         match entry {
+            Entry::Floor(floor) => Some(Selected::Floor(*floor)),
             Entry::Lane(index) => Some(Selected::Lane(self.lanes[*index].id.clone())),
+            Entry::Knock(index) => {
+                let request = self.door.requests.get(*index)?;
+                Some(Selected::Knock(gate::key(&request.socket, &request.pane)))
+            }
             Entry::Past(index) => Some(Selected::Past(self.catalog[*index].path.clone())),
             Entry::Section(_) => None,
         }
@@ -700,6 +940,17 @@ impl Board {
         }
     }
 
+    fn selected_knock(&self) -> Option<&gate::Request> {
+        match &self.selected {
+            Some(Selected::Knock(key)) => self
+                .door
+                .requests
+                .iter()
+                .find(|request| &gate::key(&request.socket, &request.pane) == key),
+            _ => None,
+        }
+    }
+
     fn agent_of(&self, lane: &Lane) -> Option<&Agent> {
         lane.live?;
         let agents = match lane.session.strip_prefix(MACHINE) {
@@ -717,6 +968,78 @@ impl Board {
         (lane.live.is_some() && !lane.session.starts_with(MACHINE)).then_some(lane.pane_id.as_str())
     }
 
+    /// The floor the selection is on. The basement, one past the top floor's
+    /// index, for a knock at the door from elsewhere.
+    pub fn selected_floor(&self) -> usize {
+        let floor = match &self.selected {
+            Some(Selected::Floor(floor)) => Some(*floor),
+            Some(Selected::Knock(_)) => Some(self.building.floors.len()),
+            Some(Selected::Past(_)) => self
+                .selected_past()
+                .map(|session| self.building.floor_of(session.cwd.as_deref())),
+            Some(Selected::Lane(_)) => self.selected_lane().and_then(|lane| lane.floor),
+            None => None,
+        };
+        floor
+            .or(self.zoom)
+            .unwrap_or_else(|| self.building.default_floor())
+    }
+
+    pub fn zoom(&self) -> Option<usize> {
+        self.zoom
+    }
+
+    /// Whether past sessions and the transcript are showing.
+    pub fn shows_transcripts(&self) -> bool {
+        self.sessions != SessionsView::Hidden
+    }
+
+    pub fn floor_is_selected(&self, floor: usize) -> bool {
+        self.selected == Some(Selected::Floor(floor))
+    }
+
+    /// The panes with a live session on this server. None when the server
+    /// didn't answer, which says nothing about who is gone.
+    pub fn live_panes(&self) -> Option<HashSet<String>> {
+        self.feed.agents.as_ref().map(|agents| {
+            agents
+                .iter()
+                .map(|agent| agent.target.pane_id.clone())
+                .collect()
+        })
+    }
+
+    /// Open a floor to fill the office, or go back to the whole building.
+    pub fn set_zoom(&mut self, zoom: Option<usize>) {
+        self.zoom = zoom.filter(|floor| *floor < self.building.floors.len());
+        self.scroll = 0;
+        self.tick(self.now);
+    }
+
+    /// Select the session in `pane`, as a click on its desk does.
+    pub fn select_pane(&mut self, pane: &str) -> bool {
+        let id = self
+            .lanes
+            .iter()
+            .find(|lane| {
+                lane.live.is_some() && lane.pane_id == pane && !lane.session.starts_with(MACHINE)
+            })
+            .map(|lane| lane.id.clone());
+        match id {
+            Some(id) => {
+                self.select(Selected::Lane(id));
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn select_floor(&mut self, floor: usize) {
+        if floor < self.building.floors.len() {
+            self.select(Selected::Floor(floor));
+        }
+    }
+
     /// The target to focus for a live local pane, if the board knows it.
     pub fn local_target(&self, pane_id: &str) -> Option<host::AgentTarget> {
         self.feed
@@ -727,7 +1050,7 @@ impl Board {
             .map(|agent| agent.target.clone())
     }
 
-    /// A question or a search has the keys.
+    /// A question or a text field has the keys.
     pub fn busy(&self) -> bool {
         self.editing() || self.pending.is_some()
     }
@@ -752,6 +1075,11 @@ impl Board {
         sessions::locate(&self.catalog, provider, reported, agent.cwd.as_deref())
     }
 
+    /// The agents a lane's session has started.
+    pub fn team_for(&self, lane: &Lane) -> Option<&Team> {
+        self.teams.get(&self.session_for(lane)?.path)
+    }
+
     /// The session the trace should show for the current selection.
     fn wanted_session(&self) -> Option<Session> {
         if self.sessions == SessionsView::Hidden {
@@ -763,14 +1091,106 @@ impl Board {
                 .selected_lane()
                 .and_then(|lane| self.session_for(lane))
                 .cloned(),
-            None => None,
+            _ => None,
         }
     }
 
-    /// Typing goes to the trace search, not to shortcuts.
+    /// Typing goes to a text field, not to shortcuts.
     pub fn editing(&self) -> bool {
-        self.trace.searching
+        self.trace.searching || matches!(self.pending, Some(Pending::Load(_)))
     }
+
+    /// Text pasted while a field is open.
+    pub fn paste(&mut self, text: &str) {
+        let line = text.lines().next().unwrap_or_default().trim();
+        if let Some(Pending::Load(path)) = &mut self.pending {
+            path.push_str(line);
+        } else if self.trace.searching {
+            self.trace.search.push_str(line);
+        }
+    }
+
+    // ---------- what the office draws ----------
+
+    /// Every local live session as the office seats it.
+    pub fn occupants(&self) -> Vec<Occupant> {
+        self.lanes
+            .iter()
+            .filter_map(|lane| {
+                let floor = lane.floor?;
+                let status = match lane.live? {
+                    Status::Working => DeskStatus::Working,
+                    Status::Blocked => DeskStatus::Blocked,
+                    Status::Done => DeskStatus::Done,
+                    Status::Idle | Status::Unknown => DeskStatus::Idle,
+                };
+                let team = self.team_for(lane);
+                let session = self.session_for(lane);
+                Some(Occupant {
+                    pane_id: lane.pane_id.clone(),
+                    name: lane.desk_name(),
+                    kind: lane.kind.clone().unwrap_or_else(|| lane.name.clone()),
+                    status,
+                    held: lane.since_known.then(|| lane.current_for(self.now)),
+                    floor,
+                    ask: session.and_then(|session| session.last_prompt.clone()),
+                    team: team.map_or_else(Vec::new, |team| team.at_work().cloned().collect()),
+                    finished: team.map_or(0, Team::finished),
+                    door: match self.standing(lane) {
+                        Standing::None => Door::Outside,
+                        Standing::Asking(request) => Door::Asking {
+                            command: request.command,
+                            since: request.at,
+                        },
+                        Standing::Granted(_) => Door::Inside,
+                        Standing::Denied => Door::Refused,
+                    },
+                    evidence: session
+                        .map(|session| session.evidence.clone())
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    /// The persona a lane's session was started as, by name.
+    fn persona_of(&self, lane: &Lane) -> Option<String> {
+        let started = self.started.get(&gate::key(&lane.session, &lane.pane_id))?;
+        let id = started.persona.as_deref()?;
+        Some(
+            self.building
+                .persona(id)
+                .map_or_else(|| id.to_owned(), |persona| persona.name.clone()),
+        )
+    }
+
+    /// Folders the new-session dialog offers first: the selected session's,
+    /// then the other live ones; then where sessions recently ran.
+    pub fn folders_in_use(&self) -> (Vec<String>, Vec<String>) {
+        let selected = self.selected_lane().and_then(|lane| lane.cwd.clone());
+        let live = selected
+            .into_iter()
+            .chain(
+                self.lanes
+                    .iter()
+                    .filter(|lane| lane.live.is_some() && lane.floor.is_some())
+                    .filter_map(|lane| lane.cwd.clone()),
+            )
+            .collect();
+        let recent = self
+            .catalog
+            .iter()
+            .filter_map(|session| session.cwd.clone())
+            .collect();
+        (live, recent)
+    }
+
+    /// The harness kind of the selected session, to start the dialog on.
+    pub fn selected_kind(&self) -> Option<String> {
+        self.selected_lane().and_then(|lane| lane.kind.clone())
+    }
+
+    // ---------- keys ----------
 
     fn verb(&mut self, key: char) -> Outcome {
         if let Some(session) = self.selected_past().cloned() {
@@ -799,13 +1219,13 @@ impl Board {
         }
     }
 
-    /// `t` while ending an agent: end it and trash its session too.
+    /// `t` while ending a session: end it and trash its transcript too.
     fn confirm_with_session(&mut self) -> Outcome {
         match self.pending.take() {
             Some(Pending::Close {
                 target,
                 session: Some(session),
-            }) => Outcome::Delete(target, Some(session)),
+            }) => Outcome::Delete(target, Some(Box::new(session))),
             other => {
                 self.pending = other;
                 Outcome::Stay
@@ -818,8 +1238,8 @@ impl Board {
             Some(Pending::Close { target, .. }) => Outcome::Delete(target, None),
             Some(Pending::Trash(session)) => Outcome::Trash(vec![session]),
             Some(Pending::Cleanup { sessions, .. }) => Outcome::Trash(sessions),
-            Some(Pending::Choose) => {
-                self.pending = Some(Pending::Choose);
+            Some(keep @ (Pending::Choose | Pending::Load(_))) => {
+                self.pending = Some(keep);
                 Outcome::Stay
             }
             None => Outcome::Stay,
@@ -840,12 +1260,15 @@ impl Board {
         };
     }
 
-    fn select_offset(&mut self, delta: isize) {
-        let selectable: Vec<Selected> = self
-            .entries()
+    fn selectable(&self) -> Vec<Selected> {
+        self.entries()
             .iter()
             .filter_map(|entry| self.selection_of(entry))
-            .collect();
+            .collect()
+    }
+
+    fn select_offset(&mut self, delta: isize) {
+        let selectable = self.selectable();
         if selectable.is_empty() {
             return;
         }
@@ -868,23 +1291,36 @@ impl Board {
         self.trace.open(wanted);
     }
 
-    /// Cycle through lanes that are waiting on a human, in list order.
+    /// Step to the floor above (`+1`) or below (`-1`) the selection's.
+    fn floor_step(&mut self, step: isize) {
+        let floors = self.building.floors.len() as isize;
+        let current = self.selected_floor().min(self.building.floors.len() - 1) as isize;
+        let next = (current + step).clamp(0, floors - 1) as usize;
+        if self.zoom.is_some() {
+            self.zoom = Some(next);
+            self.tick(self.now);
+        }
+        self.select(Selected::Floor(next));
+    }
+
+    /// Cycle through sessions that are waiting on a human, in list order.
     fn next_waiting(&mut self) {
         let waiting: Vec<Selected> = self
             .entries()
             .iter()
             .filter_map(|entry| match entry {
-                Entry::Lane(index) if self.lanes[*index].live.is_some_and(Status::waiting) => {
-                    self.selection_of(entry)
+                Entry::Lane(index) => {
+                    let lane = &self.lanes[*index];
+                    (lane.live.is_some_and(Status::waiting)
+                        || matches!(self.standing(lane), Standing::Asking(_)))
+                    .then(|| self.selection_of(entry))
+                    .flatten()
                 }
+                Entry::Knock(_) => self.selection_of(entry),
                 _ => None,
             })
             .collect();
-        let entries: Vec<Selected> = self
-            .entries()
-            .iter()
-            .filter_map(|entry| self.selection_of(entry))
-            .collect();
+        let entries = self.selectable();
         let current = self
             .selected
             .as_ref()
@@ -895,26 +1331,75 @@ impl Board {
             .find(|s| current.is_none_or(|current| position(s).is_some_and(|p| p > current)))
             .or(waiting.first())
             .cloned();
-        if let Some(next) = next {
-            self.select(next);
+        match next {
+            Some(next) => self.select(next),
+            None => self.notice = Some("Nobody is waiting on you.".into()),
         }
     }
 
-    /// Enter: jump to a live agent's pane.
+    /// Enter: inspect a live session, or open a floor.
     fn open(&mut self) -> Outcome {
         if let Some(agent) = self.selected_agent() {
             return Outcome::Jump(agent.target.clone());
         }
-        if self.selected_past().is_some() {
-            self.notice =
-                Some("No pane for this session. S saves a digest to pick it up elsewhere.".into());
+        match &self.selected {
+            Some(Selected::Floor(floor)) => {
+                let zoom = (self.zoom != Some(*floor)).then_some(*floor);
+                self.set_zoom(zoom);
+            }
+            Some(Selected::Past(_)) => {
+                self.notice = Some(
+                    "No pane for this session. S saves a digest to pick it up elsewhere.".into(),
+                );
+            }
+            Some(Selected::Knock(_)) => {
+                self.notice = Some("y lets it into the server room, x refuses.".into());
+            }
+            _ => {}
         }
         Outcome::Stay
     }
 
+    /// `y` and `x`: answer the door for the selection.
+    fn answer(&mut self, let_in: bool) -> Outcome {
+        let (socket, pane, standing) = if let Some(request) = self.selected_knock() {
+            (
+                request.socket.clone(),
+                request.pane.clone(),
+                Standing::Asking(request.clone()),
+            )
+        } else if let Some(lane) = self.selected_lane().filter(|lane| lane.live.is_some()) {
+            (
+                lane.session.clone(),
+                lane.pane_id.clone(),
+                self.standing(lane),
+            )
+        } else {
+            return Outcome::Stay;
+        };
+        self.pinned = true;
+        match (let_in, standing) {
+            (true, Standing::Asking(_) | Standing::Denied) => {
+                Outcome::Door(Answer::LetIn { socket, pane })
+            }
+            (false, Standing::Asking(_)) => Outcome::Door(Answer::Refuse { socket, pane }),
+            (false, Standing::Granted(_) | Standing::Denied) => {
+                Outcome::Door(Answer::StartOver { socket, pane })
+            }
+            (true, Standing::Granted(_)) => {
+                self.notice = Some("It is already inside. x takes that back.".into());
+                Outcome::Stay
+            }
+            (_, Standing::None) => {
+                self.notice = Some("This session hasn't asked for the server room.".into());
+                Outcome::Stay
+            }
+        }
+    }
+
     fn digest(&mut self) -> Outcome {
         let Some(session) = self.trace.session.clone() else {
-            self.notice = Some("Nothing to digest: select an agent with a transcript.".into());
+            self.notice = Some("Nothing to digest: select a session with a transcript.".into());
             return Outcome::Stay;
         };
         if !self.trace.loaded {
@@ -925,11 +1410,6 @@ impl Board {
             name: format!("{}-{}", session.provider.label(), session.short_id()),
             text: sessions::digest::render(&session, &self.trace.meta, &self.trace.events),
         }
-    }
-
-    fn zoom_by(&mut self, delta: isize) {
-        self.zoom = (self.zoom as isize + delta).clamp(0, WINDOWS.len() as isize - 1) as usize;
-        self.tick(self.now);
     }
 
     pub fn key(&mut self, code: crossterm::event::KeyCode) -> Outcome {
@@ -949,6 +1429,24 @@ impl Board {
                 _ => {}
             }
             self.trace.scroll = 0;
+            return Outcome::Stay;
+        }
+        if let Some(Pending::Load(path)) = &mut self.pending {
+            match code {
+                KeyCode::Enter => {
+                    let path = path.trim().to_owned();
+                    self.pending = None;
+                    if !path.is_empty() {
+                        return Outcome::Load(path);
+                    }
+                }
+                KeyCode::Esc => self.pending = None,
+                KeyCode::Backspace => {
+                    path.pop();
+                }
+                KeyCode::Char(c) => path.push(c),
+                _ => {}
+            }
             return Outcome::Stay;
         }
         if self.pending == Some(Pending::Choose) {
@@ -971,15 +1469,34 @@ impl Board {
         let page = 20;
         match code {
             KeyCode::Esc if !self.trace.search.is_empty() => self.trace.search.clear(),
+            // Esc steps back: out of a floor first, then out of the office.
+            KeyCode::Esc if self.zoom.is_some() => self.set_zoom(None),
             KeyCode::Char('q') | KeyCode::Esc => return Outcome::Quit,
             KeyCode::Up | KeyCode::Char('k') => self.select_offset(-1),
             KeyCode::Down | KeyCode::Char('j') => self.select_offset(1),
             KeyCode::Home | KeyCode::Char('g') => self.select_offset(isize::MIN / 2),
             KeyCode::End | KeyCode::Char('G') => self.select_offset(isize::MAX / 2),
-            KeyCode::Char('n') | KeyCode::Tab => self.next_waiting(),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom_by(-1),
-            KeyCode::Char('-') | KeyCode::Char('_') => self.zoom_by(1),
-            KeyCode::Enter | KeyCode::Char(' ') => return self.open(),
+            KeyCode::Right | KeyCode::Char(']') => self.floor_step(1),
+            KeyCode::Left | KeyCode::Char('[') => self.floor_step(-1),
+            KeyCode::Tab | KeyCode::Char('w') => self.next_waiting(),
+            KeyCode::Char('z') => {
+                let floor = self.selected_floor();
+                let zoom =
+                    (self.zoom.is_none() && floor < self.building.floors.len()).then_some(floor);
+                self.set_zoom(zoom);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('i') => return self.open(),
+            KeyCode::Char('n') => {
+                let floor = self.selected_floor();
+                let floor = if floor < self.building.floors.len() {
+                    floor
+                } else {
+                    self.building.default_floor()
+                };
+                return Outcome::Launch(floor);
+            }
+            KeyCode::Char('y') => return self.answer(true),
+            KeyCode::Char('x') => return self.answer(false),
             KeyCode::Char('D') => return Outcome::Docker,
             KeyCode::Char(key @ ('p' | 'r' | 'd')) => return self.verb(key),
             KeyCode::Delete => return self.verb('d'),
@@ -993,6 +1510,7 @@ impl Board {
             }
             KeyCode::Char('?') => self.show_keys = !self.show_keys,
             KeyCode::Char('X') => self.pending = Some(Pending::Choose),
+            KeyCode::Char('L') => self.pending = Some(Pending::Load(String::new())),
             KeyCode::Char('f') => {
                 self.trace.filter = self.trace.filter.next();
                 self.trace.scroll = 0;

@@ -131,6 +131,7 @@ mod tests {
             project: String::new(),
             size: 0,
             profile: String::new(),
+            evidence: Default::default(),
         }
     }
 

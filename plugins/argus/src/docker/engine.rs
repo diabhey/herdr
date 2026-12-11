@@ -15,6 +15,23 @@ pub(crate) struct Engine {
     context: Option<String>,
     label: String,
     stop: Arc<AtomicBool>,
+    /// `PATH` without the server-room door's stand-ins, when they are on it.
+    /// What you do on the Docker screen is you: it never waits at the door.
+    path: Option<std::ffi::OsString>,
+}
+
+/// `path` without `shims`, or None when `shims` isn't on it.
+fn without(path: &std::ffi::OsStr, shims: &std::path::Path) -> Option<std::ffi::OsString> {
+    let same = |dir: &std::path::Path| {
+        dir == shims
+            || std::fs::canonicalize(dir)
+                .is_ok_and(|dir| std::fs::canonicalize(shims).is_ok_and(|shims| dir == shims))
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+    if !dirs.iter().any(|dir| same(dir)) {
+        return None;
+    }
+    std::env::join_paths(dirs.into_iter().filter(|dir| !same(dir))).ok()
 }
 
 impl Engine {
@@ -44,10 +61,12 @@ impl Engine {
                 (Some(context.clone()), context)
             }
         };
+        let shims = crate::gate::Door::new(&crate::paths::state_dir()).bin();
         Self {
             context,
             label,
             stop: Arc::new(AtomicBool::new(false)),
+            path: std::env::var_os("PATH").and_then(|path| without(&path, &shims)),
         }
     }
 
@@ -65,6 +84,9 @@ impl Engine {
 
     pub fn command(&self, args: &[impl AsRef<std::ffi::OsStr>]) -> Command {
         let mut command = Command::new("docker");
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
         if let Some(context) = &self.context {
             command.args(["--context", context]);
         }
@@ -75,6 +97,9 @@ impl Engine {
     /// `sh -c script` pointed at the same engine, for custom commands.
     pub fn shell_command(&self, script: &str) -> Command {
         let mut command = Command::new("sh");
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
         command.args(["-c", script]);
         if let Some(context) = &self.context {
             command.env("DOCKER_CONTEXT", context);
@@ -262,4 +287,23 @@ pub(super) fn display_text(value: &str) -> String {
         }
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    #[test]
+    fn the_docker_screen_keeps_the_doors_stand_ins_off_its_own_path() {
+        let shims = Path::new("/state/gate/bin");
+        let with = OsString::from("/usr/local/bin:/state/gate/bin:/usr/bin");
+        assert_eq!(
+            without(&with, shims),
+            Some(OsString::from("/usr/local/bin:/usr/bin"))
+        );
+        // A PATH without them is left alone.
+        assert_eq!(without(&OsString::from("/usr/bin:/bin"), shims), None);
+    }
 }

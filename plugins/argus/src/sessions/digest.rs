@@ -10,24 +10,7 @@ const THOUGHTS: usize = 5;
 const COMMANDS: usize = 60;
 const ERRORS: usize = 15;
 
-/// Tools that write files, and the input field that names the file.
-const EDITORS: &[&str] = &[
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "apply_patch",
-    "edit_file",
-    "StrReplace",
-];
-const SHELLS: &[&str] = &[
-    "Bash",
-    "shell",
-    "exec",
-    "Shell",
-    "exec_command",
-    "run_terminal_cmd",
-];
+use super::evidence::{EDITORS, SHELLS};
 
 pub fn render(session: &Session, meta: &Meta, events: &[Event]) -> String {
     let mut out = String::new();
@@ -188,6 +171,7 @@ mod tests {
             kind,
             label: label.into(),
             text: text.into(),
+            call: String::new(),
         }
     }
 
@@ -204,6 +188,7 @@ mod tests {
             project: String::new(),
             size: 0,
             profile: String::new(),
+            evidence: Default::default(),
         };
         let meta = Meta {
             title: Some("Fix login".into()),

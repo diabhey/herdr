@@ -4,9 +4,11 @@
 
 pub mod catalog;
 pub mod digest;
+pub mod evidence;
 pub mod parse;
+pub mod spend;
+pub mod team;
 pub mod trash;
-pub mod usage;
 
 pub use catalog::Catalog;
 
@@ -60,6 +62,8 @@ pub struct Session {
     /// The Claude config folder it came from: empty for `~/.claude`, `work`
     /// for `~/.claude-work`.
     pub profile: String,
+    /// What the session ran to back up its work since the last ask.
+    pub evidence: evidence::Evidence,
 }
 
 impl Session {
@@ -99,9 +103,20 @@ pub struct Event {
     /// None for the main agent, else the subagent's name.
     pub actor: Option<String>,
     pub kind: Kind,
-    /// The tool's name for `Tool`; empty otherwise.
+    /// The tool's name for `Tool` and for its `Result` or `Error`; empty otherwise.
     pub label: String,
     pub text: String,
+    /// For a `Result` or `Error`: the first line of the call it answers.
+    pub call: String,
+}
+
+/// Whether a prompt tells you what the session is about: not a slash command,
+/// a wrapped command output, or a one-word reply like `exit` or `yes`.
+pub fn says_something(prompt: &str) -> bool {
+    let prompt = prompt.trim();
+    !prompt.starts_with('/')
+        && !prompt.starts_with('<')
+        && prompt.split_whitespace().nth(1).is_some()
 }
 
 /// What a transcript says about itself, beyond its events.
@@ -267,6 +282,30 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// The local calendar day holding `at`: its `YYYY-MM-DD` name and the epoch
+/// second it began.
+pub fn local_day(at: i64) -> (String, i64) {
+    // SAFETY: `localtime_r` and `mktime` only read and write the `tm` we own.
+    unsafe {
+        let time = at as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() {
+            return (String::new(), at - at.rem_euclid(86_400));
+        }
+        let name = format!(
+            "{:04}-{:02}-{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        );
+        tm.tm_hour = 0;
+        tm.tm_min = 0;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        (name, libc::mktime(&mut tm) as i64)
+    }
+}
+
 /// `14:05` in the local time zone.
 pub fn clock(epoch: i64) -> String {
     // SAFETY: localtime_r only writes the tm we pass it.
@@ -327,6 +366,14 @@ mod tests {
     }
 
     #[test]
+    fn a_day_starts_at_local_midnight() {
+        let (name, start) = local_day(1_796_900_000);
+        assert_eq!(name.len(), 10);
+        assert!(start <= 1_796_900_000 && 1_796_900_000 - start < 86_400 + 3600);
+        assert_eq!(local_day(start).0, name);
+    }
+
+    #[test]
     fn cursor_stamps_respect_the_clock_and_zone() {
         let afternoon = parse_cursor_stamp("Sunday, Aug 2, 2026, 3:01 PM (UTC+2)");
         assert_eq!(afternoon, parse_rfc3339("2026-08-02T13:01:00Z"));
@@ -348,6 +395,7 @@ mod tests {
             project: cursor_key(cwd),
             size: 0,
             profile: String::new(),
+            evidence: Default::default(),
         }
     }
 

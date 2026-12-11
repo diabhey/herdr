@@ -1,17 +1,24 @@
 id = "argus"
 name = "Argus"
-version = "0.6.0"
+version = "0.7.0"
 min_herdr_version = "0.9.5"
-description = "Your coding agents in an office idle game beside their live sessions, plus a full Docker workspace"
+description = "One office for every coding session: floors per account, a desk per session with its agents, a Docker server room sessions ask to enter, and a board room for what it all costs"
 platforms = ["linux", "macos"]
 
 [[build]]
 command = ["cargo", "build", "--release", "--locked"]
 
-# ── Agent recorder ───────────────────────────────────────────────────────
-# Every agent status change, pane move and pane close becomes one line in the
-# journal under HERDR_PLUGIN_STATE_DIR, so agent history exists even while
-# argus is shut, and the office pays agents for work done while it was.
+# ── Home ─────────────────────────────────────────────────────────────────
+# The office opens with herdr, so the first thing on screen is the building.
+# A file called `no-home` in the plugin config folder turns this off.
+[[startup]]
+command = ["sh", "open-pane.sh", "home"]
+
+# ── Session recorder ─────────────────────────────────────────────────────
+# Every session status change, pane move and pane close becomes one line in
+# the journal under HERDR_PLUGIN_STATE_DIR, so history exists while argus is
+# shut. The same hook plays a floor's sound when a session is done or waiting,
+# and clears a closed pane's place at the server-room door.
 [[events]]
 on = "pane.agent_status_changed"
 command = ["sh", "record.sh"]
@@ -27,10 +34,11 @@ on = "pane.closed"
 command = ["sh", "record.sh"]
 
 # ── Panes ────────────────────────────────────────────────────────────────
-# One app, three ways in. All have the Office and Docker screens; press 1
-# or 2 to switch. The Office screen is the office room beside the agent board.
+# One app, four ways in. All have the Office, Server room and Board room
+# screens; press 1, 2 or 3 to switch. The Office screen is the building beside
+# the session list.
 
-# Quick look: a popup on the Office screen that closes once you jump to an agent.
+# Quick look: a popup on the Office screen that closes once you inspect a session.
 [[panes]]
 id = "board"
 title = "argus"
@@ -53,10 +61,17 @@ title = "argus"
 placement = "tab"
 command = ["sh", "run.sh", "docker"]
 
+# The books: its own tab, opened on the Board room screen.
+[[panes]]
+id = "boardroom"
+title = "argus"
+placement = "tab"
+command = ["sh", "run.sh", "boardroom"]
+
 # ── Actions (bindable to keys; each opens the matching pane) ─────────────
 [[actions]]
 id = "board"
-title = "Open argus agents"
+title = "Open the argus office in a popup"
 contexts = ["workspace"]
 command = ["sh", "open-pane.sh", "board"]
 
@@ -68,6 +83,12 @@ command = ["sh", "open-pane.sh", "office"]
 
 [[actions]]
 id = "docker"
-title = "Open Docker in argus"
+title = "Open the argus server room"
 contexts = ["workspace"]
 command = ["sh", "open-pane.sh", "docker"]
+
+[[actions]]
+id = "boardroom"
+title = "Open the argus board room"
+contexts = ["workspace"]
+command = ["sh", "open-pane.sh", "boardroom"]

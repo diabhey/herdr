@@ -1,1 +1,6 @@
 /target
+# A building file holds account names and private paths. Keep yours in the
+# plugin config directory, or point at it with `argus load`.
+/building.toml
+*.local.toml
+/income.toml

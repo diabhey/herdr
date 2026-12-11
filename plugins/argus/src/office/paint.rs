@@ -1,13 +1,22 @@
-//! Draws the office into a pixel canvas: wall and floor, desks with laptops,
-//! furniture, and the people, back to front.
+//! Draws one floor into a pixel canvas: the wall with its sign, then a pod for
+//! every session, with the session at its desk and its agents beside it.
+//!
+//! What a pod says:
+//!
+//! | You see | It means |
+//! | --- | --- |
+//! | Typing, code scrolling up the laptop | Working |
+//! | Standing and waving under a blinking `!` | Waiting on you |
+//! | Standing under a blinking `▤` | Waiting at the server-room door |
+//! | Seated, a `✓` over the desk | Done, with output you haven't read |
+//! | Seated, the laptop dark | Idle |
+//! | Small figures beside the desk | The agents the session has started |
+//! | Lights running along the rail above them | Those agents are writing right now |
 
-use crate::office::agent::{Agent, Status};
-use crate::office::canvas::{Canvas, Rgb};
-use crate::office::catalog::Item;
-use crate::office::engine::{Engine, Piece};
-use crate::office::people::{FloorSpot, Goal, Person, Scene, hash};
-use crate::office::room::{self, DESK_W, Desk, Pose, ROOM_W, WALL_H};
-use std::collections::HashMap;
+use super::canvas::{Canvas, Rgb};
+use super::floor::{DESK_W, HUDDLE, Plan, Pod};
+use super::session::{Door, Occupant, Status};
+use crate::sessions::team::Member;
 
 const fn c(hex: u32) -> Rgb {
     Rgb::hex(hex)
@@ -17,30 +26,65 @@ const DESK: Rgb = c(0xa87444);
 const DESK_FRONT: Rgb = c(0x7d5434);
 const DESK_EDGE: Rgb = c(0x6b462b);
 const PANEL: Rgb = c(0x3d5a80);
-const MONITOR: Rgb = c(0x262a35);
 const SCREEN: Rgb = c(0x1c1f26);
+const LAPTOP: Rgb = c(0x4a4f5a);
 const CHAIR: Rgb = c(0x3b3f4c);
-const ERGO: Rgb = c(0x2d3e5c);
 const LEGS: Rgb = c(0x2b2f3a);
 const KEYS: Rgb = c(0x9aa0aa);
-const GOLD: Rgb = c(0xd4a017);
 const WHITE: Rgb = c(0xececec);
-const LEAF: Rgb = c(0x4caf50);
-const LEAF_DARK: Rgb = c(0x2e7d32);
-const POT: Rgb = c(0xb5651d);
 const TEXT: Rgb = c(0xe6e6e6);
 const MUTED: Rgb = c(0x8a8f98);
 const GREEN: Rgb = c(0x7bd88f);
 const YELLOW: Rgb = c(0xffd166);
+const AMBER: Rgb = c(0xffb340);
 const RED: Rgb = c(0xff6b6b);
 const BLUE: Rgb = c(0x8ec5ff);
+const PLATE: Rgb = c(0x15181e);
+const PANTS: Rgb = c(0x2b2f3a);
 
-pub fn floor_colors(style: &str) -> (Rgb, Rgb) {
+const SKIN: &[u32] = &[0xf2c9a0, 0xe0ac7e, 0xc68b59, 0x8d5b3c, 0xf7d7b5];
+const HAIR: &[u32] = &[0x2b1d14, 0x5a3a22, 0xa0643a, 0xd9b25f, 0x1c1c1c, 0x7a7a7a];
+/// Shirts follow the harness.
+const SHIRTS: &[(&str, u32)] = &[
+    ("claude", 0xd97757),
+    ("codex", 0x10a37f),
+    ("cursor", 0x4b7bec),
+    ("gemini", 0x8e75b2),
+    ("copilot", 0x6e40c9),
+    ("opencode", 0xe5a00d),
+];
+/// An agent's shirt follows what kind of agent it is.
+const AGENT_SHIRTS: &[u32] = &[0x4dd0c4, 0xf06292, 0xffd54f, 0x64b5f6, 0xaed581, 0xf0a04b];
+/// Floors look different so you know where you are: (floor, wall).
+const STYLES: [(&str, &str); 4] = [
+    ("wood", "navy"),
+    ("carpet", "sage"),
+    ("tiles", "terracotta"),
+    ("concrete", "charcoal"),
+];
+
+pub fn hash(text: &str) -> u32 {
+    text.bytes()
+        .fold(0u32, |h, byte| h.wrapping_mul(31).wrapping_add(byte as u32))
+}
+
+pub fn shirt_for(kind: &str) -> Rgb {
+    let kind = kind.to_lowercase();
+    SHIRTS
+        .iter()
+        .find(|(name, _)| kind.contains(name))
+        .map_or(Rgb::hex(0x8a93a6), |(_, color)| Rgb::hex(*color))
+}
+
+fn agent_shirt(kind: &str) -> Rgb {
+    Rgb::hex(AGENT_SHIRTS[hash(kind) as usize % AGENT_SHIRTS.len()])
+}
+
+fn floor_colors(style: &str) -> (Rgb, Rgb) {
     match style {
         "carpet" => (c(0x39465a), c(0x3e4c61)),
         "tiles" => (c(0x5b6068), c(0x6b7079)),
         "concrete" => (c(0x545759), c(0x4a4d4f)),
-        "garage" => (c(0x6b6b68), c(0x5f5f5c)),
         _ => (c(0x4a4036), c(0x40372e)),
     }
 }
@@ -49,555 +93,8 @@ fn wall_colors(style: &str) -> (Rgb, Rgb) {
     match style {
         "sage" => (c(0x4b5e51), c(0x3a4a3f)),
         "terracotta" => (c(0x7a4b3c), c(0x5e392d)),
-        "cream" => (c(0xb9ae98), c(0x8f8673)),
         "charcoal" => (c(0x2b2b2e), c(0x1c1c1e)),
         _ => (c(0x2f3447), c(0x22252f)),
-    }
-}
-
-/// What the room shows besides the people and the furniture.
-pub struct View<'a> {
-    pub engine: &'a Engine,
-    pub agents: &'a [Agent],
-    pub scene: &'a Scene,
-    pub spots: &'a [FloorSpot],
-    pub desks: usize,
-    pub depth: i32,
-    /// The desk the keyboard is on.
-    pub cursor: Option<usize>,
-    /// A desk item being placed: desks that can take it light up.
-    pub placing: Option<&'a Item>,
-    /// A piece following the pointer: item, x, y, fits.
-    pub ghost: Option<(&'a str, i32, i32, bool)>,
-    /// The piece selected while arranging, and whether it is picked up.
-    pub selected: Option<u64>,
-    pub clock: (u32, u32, u32),
-}
-
-enum Drawable<'a> {
-    Desk(usize),
-    Chair(usize),
-    Piece(&'a Piece),
-    PieceFront(&'a Piece),
-    Person(&'a Person),
-}
-
-pub fn paint(view: &View) -> Canvas {
-    let engine = view.engine;
-    let garage = engine.level().garage;
-    let floor_style = if garage {
-        "garage"
-    } else {
-        engine.state.office.floor.as_str()
-    };
-    let (floor, _) = floor_colors(floor_style);
-    let mut canvas = Canvas::new(ROOM_W, view.depth, floor);
-    paint_floor(&mut canvas, floor_style, view.depth);
-    if garage {
-        paint_garage_wall(&mut canvas);
-    } else {
-        paint_wall(&mut canvas, &engine.state.office.wall, view.clock.0);
-    }
-
-    let placed: Vec<&Piece> = engine.placed().collect();
-    let hidden = view.ghost.and(view.selected);
-    for piece in placed.iter().filter(|piece| Some(piece.uid) != hidden) {
-        if room::is_wall(&piece.item) {
-            paint_wall_piece(&mut canvas, piece, view.clock);
-        } else if room::shape(&piece.item).flat {
-            paint_piece(&mut canvas, piece, &Use::default(), view.scene.frame);
-        }
-    }
-
-    // Who uses what: furniture only comes alive with someone at it.
-    let mut uses: HashMap<u64, Use> = HashMap::new();
-    for (spot_id, person) in view.scene.occupied() {
-        if let Some(spot) = view.spots.iter().find(|spot| spot.id == spot_id)
-            && let Some(uid) = spot.piece
-        {
-            let entry = uses.entry(uid).or_default();
-            entry.count += 1;
-            entry.people.push((person.x, person.y));
-        }
-    }
-
-    let mut drawables: Vec<(i32, Drawable)> = Vec::new();
-    for desk in 0..view.desks {
-        let at = Desk::at(desk);
-        drawables.push((at.y * 4 + 16, Drawable::Desk(desk)));
-        drawables.push((at.y * 4 + 37, Drawable::Chair(desk)));
-    }
-    for piece in placed.iter().filter(|piece| Some(piece.uid) != hidden) {
-        let shape = room::shape(&piece.item);
-        if room::is_wall(&piece.item) || shape.flat {
-            continue;
-        }
-        drawables.push(((piece.y + shape.h - 1) * 4 - 2, Drawable::Piece(piece)));
-        if matches!(piece.item.as_str(), "sofa" | "beanbag") {
-            // Seated people sink into the cushions: the front goes over them.
-            drawables.push(((piece.y + shape.h - 1) * 4 + 1, Drawable::PieceFront(piece)));
-        }
-    }
-    for person in view.scene.people.values() {
-        let seated = seated_at(person).is_some();
-        if seated {
-            continue; // drawn with the chair
-        }
-        let sit = spot_pose(person, view.spots) == Some(Pose::Sit);
-        let key = if sit { person.y * 4 } else { person.y * 4 + 2 };
-        drawables.push((key, Drawable::Person(person)));
-    }
-    drawables.sort_by_key(|(key, _)| *key);
-
-    let seated: HashMap<usize, &Person> = view
-        .scene
-        .people
-        .values()
-        .filter_map(|person| seated_at(person).map(|desk| (desk, person)))
-        .collect();
-    let blocked_at: Vec<usize> = view
-        .scene
-        .people
-        .values()
-        .filter(|person| person.arrived() && person.status == Status::Blocked)
-        .filter_map(|person| match person.goal {
-            Goal::Desk(desk) => Some(desk),
-            _ => None,
-        })
-        .collect();
-
-    for (_, drawable) in &drawables {
-        match drawable {
-            Drawable::Desk(desk) => paint_desk(&mut canvas, view, *desk, seated.get(desk).copied()),
-            Drawable::Chair(desk) => {
-                if !blocked_at.contains(desk) {
-                    paint_chair(&mut canvas, view, *desk, seated.get(desk).copied());
-                }
-            }
-            Drawable::Piece(piece) => paint_piece(
-                &mut canvas,
-                piece,
-                uses.get(&piece.uid).unwrap_or(&Use::default()),
-                view.scene.frame,
-            ),
-            Drawable::PieceFront(piece) => paint_piece_front(&mut canvas, piece),
-            Drawable::Person(person) => {
-                paint_person(&mut canvas, person, view.spots, view.scene.frame)
-            }
-        }
-    }
-
-    // Ping-pong: a ball between two players.
-    for piece in placed.iter().filter(|piece| piece.item == "pingpong") {
-        if uses.get(&piece.uid).is_some_and(|used| used.count >= 2) {
-            let t = (view.scene.frame % 28) as i32;
-            let along = if t < 14 { t } else { 27 - t };
-            let x = piece.x + 1 + along;
-            let y = piece.y + 1 + (along % 7 == 3) as i32;
-            canvas.set(x, y, WHITE);
-        }
-    }
-
-    paint_labels(&mut canvas, view);
-    for person in view.scene.people.values() {
-        if let Some((line, _)) = &person.bubble {
-            canvas.centered(
-                person.x,
-                (person.y - 4) / 2 - 1,
-                format!(" {line} "),
-                c(0x222222),
-                Some(WHITE),
-            );
-        }
-        if person.status == Status::Blocked && person.arrived() {
-            let blink = (view.scene.frame / 4).is_multiple_of(2);
-            canvas.bold(
-                person.x,
-                (person.y - 4) / 2 - 1,
-                "!",
-                if blink { YELLOW } else { RED },
-                None,
-            );
-        }
-    }
-
-    if let Some((item, x, y, fits)) = view.ghost {
-        canvas.ghost = Some(0.55);
-        let piece = Piece {
-            uid: 0,
-            item: item.to_string(),
-            x,
-            y,
-            placed: true,
-        };
-        if room::is_wall(item) {
-            paint_wall_piece(&mut canvas, &piece, view.clock);
-        } else {
-            paint_piece(&mut canvas, &piece, &Use::default(), view.scene.frame);
-        }
-        canvas.ghost = None;
-        let shape = room::shape(item);
-        canvas.outline(
-            x - 1,
-            y - 1,
-            shape.w + 2,
-            shape.h + 2,
-            if fits { GREEN } else { RED },
-        );
-    } else if let Some(uid) = view.selected
-        && let Some(piece) = placed.iter().find(|piece| piece.uid == uid)
-    {
-        let shape = room::shape(&piece.item);
-        canvas.outline(piece.x - 1, piece.y - 1, shape.w + 2, shape.h + 2, YELLOW);
-    }
-    canvas
-}
-
-#[derive(Default)]
-struct Use {
-    count: usize,
-    people: Vec<(i32, i32)>,
-}
-
-fn seated_at(person: &Person) -> Option<usize> {
-    match person.goal {
-        Goal::Desk(desk) if person.arrived() && person.status == Status::Working => Some(desk),
-        _ => None,
-    }
-}
-
-fn spot_pose(person: &Person, spots: &[FloorSpot]) -> Option<Pose> {
-    match &person.goal {
-        Goal::Spot(id) if person.arrived() => spots
-            .iter()
-            .find(|spot| &spot.id == id)
-            .map(|spot| spot.pose),
-        _ => None,
-    }
-}
-
-// ---------- the room ----------
-
-fn paint_floor(canvas: &mut Canvas, style: &str, depth: i32) {
-    let (base, line) = floor_colors(style);
-    for y in WALL_H..depth {
-        for x in 0..ROOM_W {
-            let row = y - WALL_H;
-            let seam = match style {
-                "carpet" => row % 2 == 1 && (x + row) % 4 == 0,
-                "tiles" => row % 4 == 3 || x % 8 == 7,
-                "concrete" => row % 16 == 15 || x % 30 == 29,
-                "garage" => row % 12 == 11 || x % 24 == 23,
-                // Planks: a seam every 3 rows, joints staggered per plank.
-                _ => row % 3 == 2 || (x + (row / 3) * 7) % 16 == 0,
-            };
-            canvas.set(x, y, if seam { line } else { base });
-        }
-    }
-    if style == "garage" {
-        // Oil stains.
-        for (sx, sy) in [(84, 30), (101, 40), (95, 22)] {
-            let stain = base.darker(0.35);
-            canvas.rect(sx, sy, 4, 2, stain);
-            canvas.rect(sx + 1, sy - 1, 2, 4, stain);
-        }
-    }
-}
-
-fn sky(hour: u32) -> (Rgb, bool) {
-    match hour {
-        6 | 7 | 18 | 19 => (c(0xe9a46a), false),
-        8..=17 => (c(0x8ec5ff), false),
-        _ => (c(0x1b2a4a), true),
-    }
-}
-
-fn paint_wall(canvas: &mut Canvas, style: &str, hour: u32) {
-    let (base, trim) = wall_colors(style);
-    canvas.rect(0, 0, ROOM_W, WALL_H, base);
-    canvas.rect(0, WALL_H - 2, ROOM_W, 2, trim);
-    let (sky, night) = sky(hour);
-    for (wx, ww) in room::windows(false) {
-        let frame = c(0xcfd6e0);
-        canvas.rect(wx, 1, ww, 6, sky);
-        canvas.outline(wx, 1, ww, 6, frame);
-        canvas.vline(wx + ww / 2, 1, 6, frame);
-        canvas.hline(wx - 1, 7, ww + 2, frame.darker(0.15));
-        if night {
-            canvas.set(wx + 3, 2, WHITE);
-            canvas.set(wx + ww - 4, 4, WHITE);
-        } else {
-            canvas.hline(wx + 2, 3, 3, WHITE);
-            canvas.hline(wx + ww - 6, 4, 3, WHITE);
-        }
-    }
-}
-
-fn paint_garage_wall(canvas: &mut Canvas) {
-    let block = c(0x8f8b84);
-    let mortar = c(0x77736d);
-    for y in 0..WALL_H {
-        for x in 0..ROOM_W {
-            let course = y / 3;
-            let joint = y % 3 == 2 || (x + course * 4) % 8 == 0;
-            canvas.set(x, y, if joint { mortar } else { block });
-        }
-    }
-    // Breeze blocks: the holes.
-    for x in (24..64).step_by(8) {
-        canvas.set(x + 3, 1, c(0x4d4a45));
-        canvas.set(x + 5, 1, c(0x4d4a45));
-    }
-    // The roll-up door.
-    let (door_x, door_w) = room::windows(true)[0];
-    canvas.rect(door_x - 1, 0, door_w + 2, WALL_H, c(0x3b3b3b));
-    for y in 1..WALL_H {
-        canvas.hline(
-            door_x,
-            y,
-            door_w,
-            if y % 2 == 0 { c(0xa7a9ab) } else { c(0x8d8f91) },
-        );
-    }
-    canvas.hline(door_x + door_w / 2 - 2, WALL_H - 2, 4, c(0x555555));
-    // A bare bulb on a cord.
-    canvas.vline(66, 0, 3, c(0x222222));
-    canvas.set(66, 3, c(0xffe58a));
-}
-
-fn paint_wall_piece(canvas: &mut Canvas, piece: &Piece, (hour, minute, second): (u32, u32, u32)) {
-    match piece.item.as_str() {
-        "clock" => {
-            canvas.rect(piece.x, piece.y, 7, 2, c(0x120b0b));
-            let colon = if second.is_multiple_of(2) { ':' } else { ' ' };
-            if canvas.ghost.is_none() {
-                canvas.bold(
-                    piece.x + 1,
-                    piece.y / 2,
-                    format!("{hour:02}{colon}{minute:02}"),
-                    c(0xff4d3d),
-                    Some(c(0x120b0b)),
-                );
-            }
-        }
-        _ => {
-            let h = hash(&piece.uid.to_string());
-            let frame = c(0xc9a46a);
-            let palette = [
-                c(0xe76f51),
-                c(0x2a9d8f),
-                c(0xe9c46a),
-                c(0x264653),
-                c(0xf4a261),
-                c(0x8ab17d),
-            ];
-            canvas.outline(piece.x, piece.y, 4, 6, frame);
-            canvas.rect(piece.x + 1, piece.y + 1, 2, 4, c(0xf1ebe0));
-            let a = palette[h as usize % palette.len()];
-            let b = palette[(h >> 4) as usize % palette.len()];
-            match h % 3 {
-                0 => {
-                    canvas.rect(piece.x + 1, piece.y + 1, 2, 2, a);
-                    canvas.set(piece.x + 2, piece.y + 4, b);
-                }
-                1 => {
-                    canvas.vline(piece.x + 1, piece.y + 2, 3, a);
-                    canvas.set(piece.x + 2, piece.y + 1, b);
-                }
-                _ => {
-                    canvas.hline(piece.x + 1, piece.y + 3, 2, a);
-                    canvas.rect(piece.x + 1, piece.y + 4, 2, 1, b);
-                }
-            }
-        }
-    }
-}
-
-// ---------- desks ----------
-
-/// A line of code on a laptop screen: (indent, length) out of `width`.
-fn code_line(n: u64, width: i32) -> (i32, i32) {
-    let h = hash(&n.to_string());
-    let indent = (h % 3) as i32;
-    (
-        indent.min(width - 1),
-        (2 + (h >> 3) as i32 % (width - 1)).min(width - indent),
-    )
-}
-
-fn paint_desk(canvas: &mut Canvas, view: &View, desk: usize, seated: Option<&Person>) {
-    let at = Desk::at(desk);
-    let x0 = at.cx - DESK_W / 2;
-    let y = at.y;
-    let engine = view.engine;
-    let frame = view.scene.frame;
-    let working = seated.is_some();
-
-    // Cubicle panel at the back, the table, its front edge and legs.
-    canvas.hline(x0, y - 1, DESK_W, PANEL);
-    canvas.rect(x0, y, DESK_W, 3, DESK);
-    canvas.hline(x0, y + 3, DESK_W, DESK_FRONT);
-    canvas.set(x0, y + 4, DESK_EDGE);
-    canvas.set(x0 + DESK_W - 1, y + 4, DESK_EDGE);
-
-    // Extra monitors at the back corners.
-    for n in 0..engine.count_at(desk, "monitor") as i32 {
-        let mx = if n == 0 { x0 } else { x0 + DESK_W - 3 };
-        canvas.rect(mx, y - 3, 3, 2, MONITOR);
-        canvas.set(mx + 1, y - 1, MONITOR);
-        if working {
-            canvas.set(mx + 1, y - 3, c(0x3a6ea5));
-            canvas.set(mx + (frame / 6 % 2) as i32 * 2, y - 2, c(0x5a8ec5));
-        }
-    }
-
-    // The laptop: a screen of code that scrolls while its agent types.
-    let gold = engine.count_at(desk, "gold") > 0;
-    let sx = at.cx - 2;
-    canvas.rect(sx - 1, y - 3, 6, 4, if gold { GOLD } else { c(0x4a4f5a) });
-    canvas.rect(sx, y - 2, 4, 3, SCREEN);
-    canvas.hline(
-        sx - 1,
-        y + 1,
-        6,
-        if gold { GOLD.darker(0.15) } else { KEYS },
-    );
-    if working {
-        let line = frame / 7;
-        let typed = (frame % 7) as i32;
-        for row in 0..3 {
-            let n = line + row as u64;
-            let (indent, length) = code_line(n, 4);
-            let shown = if row == 2 {
-                (length * typed / 6).max(1)
-            } else {
-                length
-            };
-            let ink = if n.is_multiple_of(4) {
-                c(0x7aa2f7)
-            } else if n.is_multiple_of(5) {
-                c(0x9ece6a)
-            } else {
-                MUTED
-            };
-            canvas.hline(sx + indent, y - 2 + row, shown, ink);
-        }
-    } else if view
-        .scene
-        .people
-        .values()
-        .any(|person| person.goal == Goal::Desk(desk) && person.status == Status::Blocked)
-        && (frame / 4).is_multiple_of(2)
-    {
-        canvas.rect(sx + 1, y - 2, 2, 3, YELLOW.darker(0.2));
-    }
-
-    // Desk things.
-    if engine.count_at(desk, "plant") > 0 {
-        canvas.set(x0 + 1, y, LEAF);
-        canvas.set(x0 + 1, y + 1, LEAF_DARK);
-        canvas.set(x0 + 1, y + 2, POT);
-    }
-    if engine.count_at(desk, "mug") > 0 {
-        canvas.set(x0 + 8, y + 2, WHITE);
-    }
-    if engine.count_at(desk, "lamp") > 0 {
-        canvas.set(x0 + 9, y + 1, LEGS);
-        canvas.set(x0 + 9, y, if working { c(0xffe58a) } else { c(0x9a8a5a) });
-    }
-
-    // Highlights: the keyboard cursor, and desks that can take the item being placed.
-    let fits = view
-        .placing
-        .is_some_and(|item| engine.fits_desk(item, desk));
-    let cursor = view.cursor == Some(desk);
-    if cursor || fits {
-        let (bx, by, bw, bh) = at.bounds();
-        canvas.outline(bx, by, bw, bh - 2, if cursor { YELLOW } else { GREEN });
-    }
-}
-
-fn paint_chair(canvas: &mut Canvas, view: &View, desk: usize, seated: Option<&Person>) {
-    let at = Desk::at(desk);
-    let (cx, y) = (at.cx, at.y);
-    let frame = view.scene.frame;
-    if let Some(person) = seated {
-        // Back to us, typing: hair, then shoulders whose arms move.
-        canvas.hline(cx - 1, y + 3, 3, person.look.hair);
-        canvas.hline(cx - 1, y + 4, 3, person.look.hair);
-        canvas.hline(cx - 1, y + 5, 3, person.look.shirt);
-        canvas.hline(cx - 1, y + 6, 3, person.look.shirt.darker(0.15));
-        let arm = if (frame / 2 + desk as u64).is_multiple_of(2) {
-            cx - 2
-        } else {
-            cx + 2
-        };
-        canvas.set(arm, y + 4, person.look.shirt);
-    }
-    let ergonomic = view.engine.count_at(desk, "chair") > 0;
-    let color = if ergonomic { ERGO } else { CHAIR };
-    if ergonomic {
-        canvas.set(cx, y + 6, color.darker(0.2));
-    }
-    canvas.hline(cx - 1, y + 7, 3, color);
-    canvas.set(cx, y + 8, LEGS);
-    canvas.set(cx - 1, y + 9, LEGS);
-    canvas.set(cx + 1, y + 9, LEGS);
-}
-
-fn paint_labels(canvas: &mut Canvas, view: &View) {
-    let engine = view.engine;
-    for desk in 0..view.desks {
-        let at = Desk::at(desk);
-        let x0 = at.cx - DESK_W / 2;
-        let row = at.label_row();
-        let cursor = view.cursor == Some(desk);
-        let bonus = engine.bonus_at(desk);
-        let badge = (bonus > 0.0).then(|| format!("+{}%", (bonus * 100.0).round() as u32));
-        let room_for_name = LABEL_W - badge.as_ref().map_or(0, |badge| badge.len() + 1);
-        let agent = engine
-            .agent_at(desk)
-            .and_then(|pane| view.agents.iter().find(|agent| agent.pane_id == pane));
-        let (name, name_color) = match agent {
-            Some(agent) => (truncate(&agent.name, room_for_name), TEXT),
-            None => ("vacant".to_string(), MUTED),
-        };
-        let name_bg = cursor.then_some(YELLOW);
-        let name_fg = if cursor { c(0x1c1c1c) } else { name_color };
-        canvas.bold(x0, row, name, name_fg, name_bg);
-        if let Some(badge) = badge {
-            canvas.bold(
-                x0 + LABEL_W as i32 - badge.len() as i32,
-                row,
-                badge,
-                GREEN,
-                None,
-            );
-        }
-        if let Some(agent) = agent {
-            let (word, color) = match agent.status {
-                Status::Working => ("▶", GREEN),
-                Status::Blocked => ("!", YELLOW),
-                Status::Idle => ("·", MUTED),
-                Status::Done => ("✓", BLUE),
-            };
-            let earned = short_money(engine.earned_by(&agent.pane_id));
-            canvas.text(
-                x0,
-                row + 1,
-                truncate(&format!("{word} {earned}"), LABEL_W),
-                color,
-                None,
-            );
-        }
-    }
-}
-
-pub fn short_money(amount: f64) -> String {
-    if amount >= 1000.0 {
-        format!("${:.1}k", amount / 1000.0)
-    } else {
-        format!("${amount:.2}")
     }
 }
 
@@ -610,210 +107,612 @@ pub fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-// ---------- people ----------
+/// Which pods a floor's sessions take: how many are drawn, how many are left
+/// over, and where the empty desk for a new session goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seats {
+    pub shown: usize,
+    /// Sessions that don't fit. The last pod says how many.
+    pub more: usize,
+    /// The pod with the empty desk, when there is room for one.
+    pub empty: Option<usize>,
+}
 
-/// Labels leave a column between neighbouring desks.
-const LABEL_W: usize = DESK_W as usize - 1;
+pub fn seats(plan: &Plan, sessions: usize, can_start: bool) -> Seats {
+    let capacity = plan.capacity();
+    if sessions > capacity {
+        let shown = capacity.saturating_sub(1);
+        return Seats {
+            shown,
+            more: sessions - shown,
+            empty: None,
+        };
+    }
+    Seats {
+        shown: sessions,
+        more: 0,
+        empty: (can_start && sessions < capacity).then_some(sessions),
+    }
+}
 
-const PANTS: Rgb = c(0x2b2f3a);
+pub struct View<'a> {
+    pub plan: Plan,
+    /// `G`, `1`, `2`.
+    pub level: &'a str,
+    pub name: &'a str,
+    /// The floor's index: picks its colours.
+    pub style: usize,
+    /// The floor's sessions, in the order they sit.
+    pub sessions: &'a [&'a Occupant],
+    /// The selected session's pane.
+    pub selected: Option<&'a str>,
+    /// The selection is on this floor.
+    pub focused: bool,
+    /// Right of the sign: `2 sessions · 3 agents`.
+    pub summary: &'a str,
+    /// Whether this floor can start a session: it gets an empty desk.
+    pub can_start: bool,
+    pub frame: u64,
+    pub now: i64,
+    pub clock: (u32, u32, u32),
+}
 
-fn paint_person(canvas: &mut Canvas, person: &Person, spots: &[FloorSpot], frame: u64) {
-    let (x, y) = (person.x, person.y);
-    let look = person.look;
-    match spot_pose(person, spots) {
-        Some(Pose::Sit) => {
-            canvas.hline(x - 1, y - 3, 3, look.hair);
-            canvas.hline(x - 1, y - 2, 3, look.skin);
-            canvas.hline(x - 1, y - 1, 3, look.shirt);
-            canvas.set(x - 1, y, PANTS);
-            canvas.set(x + 1, y, PANTS);
+pub fn paint(view: &View) -> Canvas {
+    let plan = view.plan;
+    let (floor_style, wall_style) = STYLES[view.style % STYLES.len()];
+    let (floor, _) = floor_colors(floor_style);
+    let mut canvas = Canvas::new(plan.width, plan.depth, floor);
+    paint_floor(&mut canvas, floor_style, plan);
+    paint_wall(&mut canvas, wall_style, view);
+
+    let seats = seats(&plan, view.sessions.len(), view.can_start);
+    for (index, session) in view.sessions.iter().take(seats.shown).enumerate() {
+        let pod = plan.pod(index);
+        paint_pod(&mut canvas, pod, session, view);
+        if view.selected == Some(session.pane_id.as_str()) {
+            let (x, y, w, h) = pod.furniture();
+            canvas.outline(x, y, w, h, YELLOW);
         }
-        pose => {
-            canvas.hline(x - 1, y - 4, 3, look.hair);
-            canvas.hline(x - 1, y - 3, 3, look.skin);
-            canvas.set(x - 1, y - 3, look.hair);
-            canvas.hline(x - 1, y - 2, 3, look.shirt);
-            canvas.hline(x - 1, y - 1, 3, look.shirt.darker(0.15));
-            if person.walking() && person.steps % 2 == 1 {
-                canvas.set(x, y, PANTS);
+    }
+    if let Some(index) = seats.empty {
+        let pod = plan.pod(index);
+        paint_desk(&mut canvas, pod, None, view.frame);
+        paint_chair(&mut canvas, pod, None, view.frame);
+        canvas.text(pod.x + 1, pod.label_row(), "+ new session", MUTED, None);
+        canvas.text(pod.x + 1, pod.label_row() + 1, "n", MUTED, None);
+    }
+    if seats.more > 0 {
+        let pod = plan.pod(seats.shown);
+        canvas.bold(
+            pod.x + 1,
+            pod.label_row() - 3,
+            format!("+{} more", seats.more),
+            TEXT,
+            None,
+        );
+        canvas.text(
+            pod.x + 1,
+            pod.label_row() - 2,
+            "z shows the floor",
+            MUTED,
+            None,
+        );
+    }
+    canvas
+}
+
+// ---------- the room ----------
+
+fn paint_floor(canvas: &mut Canvas, style: &str, plan: Plan) {
+    let (base, line) = floor_colors(style);
+    for y in plan.wall..plan.depth {
+        for x in 0..plan.width {
+            let row = y - plan.wall;
+            let seam = match style {
+                "carpet" => row % 2 == 1 && (x + row) % 4 == 0,
+                "tiles" => row % 4 == 3 || x % 8 == 7,
+                "concrete" => row % 16 == 15 || x % 30 == 29,
+                // Planks: a seam every 3 rows, joints staggered per plank.
+                _ => row % 3 == 2 || (x + (row / 3) * 7) % 16 == 0,
+            };
+            canvas.set(x, y, if seam { line } else { base });
+        }
+    }
+}
+
+fn sky(hour: u32) -> (Rgb, bool) {
+    match hour {
+        6 | 7 | 18 | 19 => (c(0xe9a46a), false),
+        8..=17 => (c(0x8ec5ff), false),
+        _ => (c(0x1b2a4a), true),
+    }
+}
+
+fn paint_wall(canvas: &mut Canvas, style: &str, view: &View) {
+    let plan = view.plan;
+    let (base, trim) = wall_colors(style);
+    canvas.rect(0, 0, plan.width, plan.wall, base);
+    let tall = plan.wall > 4;
+    canvas.rect(
+        0,
+        plan.wall - if tall { 2 } else { 1 },
+        plan.width,
+        if tall { 2 } else { 1 },
+        trim,
+    );
+
+    // The sign: which floor this is. The floor with the selection lights up.
+    let sign = format!(" {}  {} ", view.level, view.name);
+    let sign_row = if tall { 1 } else { 0 };
+    let (sign_fg, sign_bg) = if view.focused {
+        (c(0x1c1c1c), YELLOW)
+    } else {
+        (TEXT, PLATE)
+    };
+    let sign_width = sign.chars().count() as i32;
+    canvas.bold(1, sign_row, sign, sign_fg, Some(sign_bg));
+    // What is on the floor, at the right: beside the sign on a low wall, and
+    // on the skirting of a tall one, which leaves the wall to the windows.
+    let summary_width = view.summary.chars().count() as i32;
+    let summary_x = (plan.width - summary_width - 1).max(if tall { 1 } else { sign_width + 3 });
+    let summary_row = if tall { plan.wall / 2 - 1 } else { sign_row };
+    if summary_x + summary_width <= plan.width {
+        canvas.text(summary_x, summary_row, view.summary, MUTED, None);
+    }
+
+    // Windows along the rest of the wall.
+    let (sky, night) = sky(view.clock.0);
+    let frame_color = c(0xcfd6e0);
+    let (window_w, window_h, top) = if tall { (15, 6, 1) } else { (6, 2, 1) };
+    let first = sign_width + 5;
+    let last = if tall {
+        plan.width - window_w - 3
+    } else {
+        summary_x - window_w - 3
+    };
+    let mut x = first;
+    while x <= last {
+        canvas.rect(x, top, window_w, window_h, sky);
+        if tall {
+            canvas.outline(x, top, window_w, window_h, frame_color);
+            canvas.vline(x + window_w / 2, top, window_h, frame_color);
+            if night {
+                canvas.set(x + 3, top + 1, WHITE);
+                canvas.set(x + window_w - 4, top + 3, WHITE);
             } else {
-                canvas.set(x - 1, y, PANTS);
-                canvas.set(x + 1, y, PANTS);
+                canvas.hline(x + 2, top + 2, 3, WHITE);
+                canvas.hline(x + window_w - 6, top + 3, 3, WHITE);
             }
-            if pose == Some(Pose::Play) {
-                // A paddle or a joystick in hand.
-                let hand = if x < room::FLOOR_X0 + 40 {
-                    x + 2
+        }
+        x += window_w + if tall { 29 } else { 14 };
+    }
+}
+
+// ---------- a pod ----------
+
+/// A line of code on a laptop screen: (indent, length) out of `width`.
+fn code_line(n: u64, width: i32) -> (i32, i32) {
+    let h = hash(&n.to_string());
+    let indent = (h % 3) as i32;
+    (
+        indent.min(width - 1),
+        (2 + (h >> 3) as i32 % (width - 1)).min(width - indent),
+    )
+}
+
+fn standing(session: &Occupant) -> bool {
+    session.needs_you()
+}
+
+fn paint_pod(canvas: &mut Canvas, pod: Pod, session: &Occupant, view: &View) {
+    let frame = view.frame;
+    paint_desk(canvas, pod, Some(session), frame);
+    if standing(session) {
+        paint_standing(canvas, pod, session, frame);
+    } else {
+        paint_chair(canvas, pod, Some(session), frame);
+    }
+    paint_team(canvas, pod, session, view);
+
+    // What the session needs, over the desk's corner.
+    let blink = (frame / 4).is_multiple_of(2);
+    let mark = match (&session.door, session.status) {
+        (Door::Asking { .. }, _) => Some(("▤", if blink { AMBER } else { YELLOW })),
+        (_, Status::Blocked) => Some(("!", if blink { YELLOW } else { RED })),
+        (_, Status::Done) => Some(("✓", BLUE)),
+        _ => None,
+    };
+    if let Some((mark, color)) = mark {
+        canvas.bold(pod.cx() + 4, (pod.y - 2) / 2, mark, color, None);
+    }
+
+    let width = pod.text_width();
+    let row = pod.label_row();
+    let chosen = view.selected == Some(session.pane_id.as_str());
+    let (name_fg, name_bg) = if chosen {
+        (c(0x1c1c1c), Some(YELLOW))
+    } else {
+        (TEXT, None)
+    };
+    canvas.bold(
+        pod.x + 1,
+        row,
+        truncate(&session.name, width),
+        name_fg,
+        name_bg,
+    );
+    let note_color = match (&session.door, session.status) {
+        (Door::Asking { .. }, _) => AMBER,
+        (_, Status::Working) => GREEN,
+        (_, Status::Blocked) => YELLOW,
+        (_, Status::Done) => BLUE,
+        (_, Status::Idle) => MUTED,
+    };
+    canvas.text(
+        pod.x + 1,
+        row + 1,
+        truncate(&session.note(), width),
+        note_color,
+        None,
+    );
+    for (n, (line, color)) in detail_lines(session, view.plan.detail, view.now)
+        .into_iter()
+        .enumerate()
+    {
+        canvas.text(
+            pod.x + 1,
+            row + 2 + n as i32,
+            truncate(&line, width),
+            color,
+            None,
+        );
+    }
+}
+
+/// The lines under an opened floor's desk: what the session was asked, then
+/// each agent it has at work and what that agent is for. An agent writing
+/// right now is lit.
+fn detail_lines(session: &Occupant, lines: usize, now: i64) -> Vec<(String, Rgb)> {
+    let mut out = Vec::new();
+    if lines == 0 {
+        return out;
+    }
+    if let Some(ask) = &session.ask {
+        out.push((format!("❯ {ask}"), MUTED));
+    }
+    let room = lines - out.len();
+    // More agents than lines: the last line says how many more.
+    let shown = if session.team.len() > room {
+        room.saturating_sub(1)
+    } else {
+        session.team.len()
+    };
+    for member in session.team.iter().take(shown) {
+        let color = if member.talking(now) { GREEN } else { TEXT };
+        let about = if member.about.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", member.about)
+        };
+        out.push((format!("∿ {}{about}", member.kind), color));
+    }
+    if session.team.len() > shown {
+        out.push((
+            format!("+{} more at work", session.team.len() - shown),
+            MUTED,
+        ));
+    } else if session.finished > 0 && out.len() < lines {
+        out.push((format!("✓ {} finished", session.finished), MUTED));
+    }
+    out
+}
+
+fn paint_desk(canvas: &mut Canvas, pod: Pod, session: Option<&Occupant>, frame: u64) {
+    let x0 = pod.x + 1;
+    let (cx, y) = (pod.cx(), pod.y);
+
+    // Cubicle panel at the back, the table, its front edge and legs.
+    canvas.hline(x0, y - 1, DESK_W, PANEL);
+    canvas.rect(x0, y, DESK_W, 3, DESK);
+    canvas.hline(x0, y + 3, DESK_W, DESK_FRONT);
+    canvas.set(x0, y + 4, DESK_EDGE);
+    canvas.set(x0 + DESK_W - 1, y + 4, DESK_EDGE);
+
+    // The laptop. Its screen says what the session is doing.
+    let sx = cx - 2;
+    canvas.rect(sx - 1, y - 3, 6, 4, LAPTOP);
+    canvas.rect(sx, y - 2, 4, 3, SCREEN);
+    canvas.hline(sx - 1, y + 1, 6, KEYS);
+    let Some(session) = session else {
+        return;
+    };
+    let blink = (frame / 4).is_multiple_of(2);
+    match (&session.door, session.status) {
+        (Door::Asking { .. }, _) if blink => canvas.rect(sx + 1, y - 2, 2, 3, AMBER.darker(0.2)),
+        (Door::Asking { .. }, _) => {}
+        (_, Status::Working) => {
+            // Code scrolls up as it is typed.
+            let line = frame / 7;
+            let typed = (frame % 7) as i32;
+            for row in 0..3 {
+                let n = line + row as u64;
+                let (indent, length) = code_line(n, 4);
+                let shown = if row == 2 {
+                    (length * typed / 6).max(1)
                 } else {
-                    x - 2
+                    length
                 };
-                canvas.set(hand, y - 2, look.skin);
-                canvas.set(hand, y - 3, RED);
-            }
-            if person.arrived() && person.status == Status::Blocked {
-                // Waving.
-                let up = (frame / 3).is_multiple_of(2);
-                canvas.set(x + 2, if up { y - 4 } else { y - 3 }, look.skin);
-                canvas.set(x + 2, y - 2, look.shirt);
-            }
-        }
-    }
-}
-
-// ---------- furniture ----------
-
-fn paint_piece(canvas: &mut Canvas, piece: &Piece, used: &Use, frame: u64) {
-    let (x, y) = (piece.x, piece.y);
-    let active = used.count > 0;
-    let h = hash(&piece.uid.to_string());
-    match piece.item.as_str() {
-        "bigplant" => {
-            canvas.hline(x, y, 3, LEAF);
-            canvas.set(x + 1, y, LEAF_DARK);
-            canvas.hline(x, y + 1, 3, LEAF_DARK);
-            canvas.set(x + 1, y + 2, LEAF);
-            canvas.rect(x, y + 3, 3, 2, POT);
-        }
-        "floorlamp" => {
-            canvas.hline(x, y, 3, c(0xf3e3b5));
-            canvas.hline(x, y + 1, 3, c(0xe0c98d));
-            canvas.vline(x + 1, y + 2, 5, c(0x333333));
-            canvas.hline(x, y + 7, 3, c(0x333333));
-        }
-        "rug" => {
-            let colors = [c(0x7a3b3b), c(0x3b5a7a), c(0x5a7a3b)];
-            let base = colors[h as usize % colors.len()];
-            canvas.rect(x, y, 14, 6, base);
-            canvas.outline(x, y, 14, 6, base.darker(0.3));
-            canvas.outline(x + 2, y + 2, 10, 2, c(0xd9c9a3).mix(base, 0.4));
-        }
-        "bookshelf" => {
-            let wood = c(0x6b4a2b);
-            canvas.rect(x, y, 6, 9, wood);
-            let books = [
-                c(0xc0392b),
-                c(0x2980b9),
-                c(0xf1c40f),
-                c(0x27ae60),
-                c(0x8e44ad),
-                c(0xecf0f1),
-            ];
-            for shelf in 0..3 {
-                for slot in 0..4 {
-                    let book = books[(h as usize + shelf * 5 + slot * 3) % books.len()];
-                    canvas.vline(x + 1 + slot as i32, y + 1 + shelf as i32 * 3, 2, book);
-                }
+                let ink = if n.is_multiple_of(4) {
+                    c(0x7aa2f7)
+                } else if n.is_multiple_of(5) {
+                    c(0x9ece6a)
+                } else {
+                    MUTED
+                };
+                canvas.hline(sx + indent, y - 2 + row, shown, ink);
             }
         }
-        "cooler" => {
-            canvas.hline(x, y, 3, c(0x9fd3ff));
-            canvas.hline(x, y + 1, 3, c(0x7ab8f0));
-            canvas.rect(x, y + 2, 3, 5, c(0xdfe4ea));
-            canvas.set(x + 1, y + 3, c(0x5577aa));
-        }
-        "whiteboard" => {
-            canvas.rect(x, y, 12, 5, WHITE);
-            canvas.outline(x, y, 12, 5, c(0x9aa0aa));
-            canvas.hline(x + 2, y + 1, 6, c(0x4b7bec));
-            canvas.hline(x + 2, y + 2, 4, c(0xe76f51));
-            canvas.hline(x + 2, y + 3, 7, c(0x2a9d8f));
-            canvas.set(x + 2, y + 5, c(0x666666));
-            canvas.set(x + 9, y + 5, c(0x666666));
-            canvas.set(x + 2, y + 6, c(0x666666));
-            canvas.set(x + 9, y + 6, c(0x666666));
-        }
-        "sofa" => {
-            let cloth = c(0x4b4f8c);
-            canvas.rect(x, y, 14, 2, cloth.darker(0.15));
-            canvas.rect(x, y + 2, 14, 2, cloth);
-            canvas.vline(x, y + 1, 3, cloth.darker(0.25));
-            canvas.vline(x + 13, y + 1, 3, cloth.darker(0.25));
-            paint_piece_front(canvas, piece);
-        }
-        "beanbag" => {
-            let colors = [c(0x3a7bd5), c(0x16a085), c(0xd35400), c(0x8e44ad)];
-            let cloth = colors[h as usize % colors.len()];
-            canvas.hline(x + 1, y, 3, cloth.mix(WHITE, 0.15));
-            canvas.hline(x, y + 1, 5, cloth);
-            paint_piece_front(canvas, piece);
-        }
-        "coffee" => {
-            canvas.rect(x, y, 5, 9, c(0x1e1e1e));
-            canvas.hline(x, y, 5, c(0x555555));
-            canvas.hline(
-                x + 1,
-                y + 2,
-                3,
-                if active { c(0xffa94d) } else { c(0x2ecc71) },
-            );
-            canvas.rect(x + 1, y + 5, 3, 2, c(0x333333));
-            if active {
-                canvas.set(x + 2, y + 6, WHITE);
-                let puff = (frame / 3 % 3) as i32;
-                canvas.set(x + 2 + (puff == 1) as i32, y - 1 - puff.min(1), c(0xcccccc));
-            }
-        }
-        "aquarium" => {
-            canvas.rect(x, y, 12, 5, c(0x2e86c1));
-            canvas.outline(x, y, 12, 5, c(0x9ad0ec));
-            canvas.hline(x + 1, y + 4, 10, c(0xd4b483));
-            canvas.vline(x + 2, y + 2, 2, LEAF);
-            canvas.vline(x + 9, y + 1, 3, LEAF_DARK);
-            for (n, color) in [c(0xff8c42), c(0xff4d6d)].into_iter().enumerate() {
-                let span = 8;
-                let t = ((frame / 3) as i32 + n as i32 * 5) % (2 * span);
-                let fx = if t < span { t } else { 2 * span - 1 - t };
-                canvas.set(x + 2 + fx, y + 1 + n as i32 * 2, color);
-            }
-            canvas.rect(x, y + 5, 12, 2, c(0x2b2f3a));
-        }
-        "pingpong" => {
-            let table = c(0x2e8b57);
-            canvas.rect(x, y, 16, 3, table);
-            canvas.outline(x, y, 16, 3, WHITE);
-            canvas.vline(x + 8, y - 1, 4, c(0xdddddd));
-            canvas.set(x + 1, y + 3, LEGS);
-            canvas.set(x + 14, y + 3, LEGS);
-            canvas.set(x + 1, y + 4, LEGS);
-            canvas.set(x + 14, y + 4, LEGS);
-        }
-        "arcade" => {
-            let body = c(0x6a3fb5);
-            canvas.rect(x, y, 5, 10, body);
-            canvas.hline(x, y, 5, c(0xffcc00));
-            canvas.rect(x + 1, y + 2, 3, 3, c(0x111111));
-            if active {
-                let palette = [c(0xff4d6d), c(0x4dd0e1), c(0xffd166), c(0x7bd88f)];
-                for (n, (px, py)) in [(1, 2), (3, 3), (2, 4)].into_iter().enumerate() {
-                    canvas.set(
-                        x + px,
-                        y + py,
-                        palette[(frame as usize / 2 + n) % palette.len()],
-                    );
-                }
-            }
-            canvas.hline(x, y + 6, 5, body.darker(0.3));
-            canvas.set(x + 1, y + 6, RED);
-        }
-        _ => canvas.rect(x, y, 3, 3, MUTED),
-    }
-}
-
-/// The front of a seat, drawn over whoever sits in it.
-fn paint_piece_front(canvas: &mut Canvas, piece: &Piece) {
-    let (x, y) = (piece.x, piece.y);
-    match piece.item.as_str() {
-        "sofa" => {
-            let cloth = c(0x4b4f8c);
-            canvas.hline(x, y + 4, 14, cloth.darker(0.3));
-            canvas.vline(x, y + 2, 3, cloth.darker(0.25));
-            canvas.vline(x + 13, y + 2, 3, cloth.darker(0.25));
-        }
-        "beanbag" => {
-            let colors = [c(0x3a7bd5), c(0x16a085), c(0xd35400), c(0x8e44ad)];
-            let cloth = colors[hash(&piece.uid.to_string()) as usize % colors.len()];
-            canvas.hline(x, y + 2, 5, cloth.darker(0.2));
+        (_, Status::Blocked) if blink => canvas.rect(sx + 1, y - 2, 2, 3, YELLOW.darker(0.2)),
+        (_, Status::Done) => {
+            // A tick on the screen.
+            canvas.set(sx, y - 1, GREEN);
+            canvas.set(sx + 1, y, GREEN);
+            canvas.set(sx + 2, y - 1, GREEN);
+            canvas.set(sx + 3, y - 2, GREEN);
         }
         _ => {}
+    }
+}
+
+struct Look {
+    skin: Rgb,
+    hair: Rgb,
+    shirt: Rgb,
+}
+
+fn look(session: &Occupant) -> Look {
+    let h = hash(&session.pane_id);
+    Look {
+        skin: Rgb::hex(SKIN[h as usize % SKIN.len()]),
+        hair: Rgb::hex(HAIR[(h >> 3) as usize % HAIR.len()]),
+        shirt: shirt_for(&session.kind),
+    }
+}
+
+/// The chair, with the session in it, back to you.
+fn paint_chair(canvas: &mut Canvas, pod: Pod, session: Option<&Occupant>, frame: u64) {
+    let (cx, y) = (pod.cx(), pod.y);
+    if let Some(session) = session {
+        let look = look(session);
+        canvas.hline(cx - 1, y + 3, 3, look.hair);
+        canvas.hline(cx - 1, y + 4, 3, look.hair);
+        canvas.hline(cx - 1, y + 5, 3, look.shirt);
+        canvas.hline(cx - 1, y + 6, 3, look.shirt.darker(0.15));
+        if session.status == Status::Working {
+            // Typing: one arm out, then the other.
+            let arm = if (frame / 2 + hash(&session.pane_id) as u64).is_multiple_of(2) {
+                cx - 2
+            } else {
+                cx + 2
+            };
+            canvas.set(arm, y + 4, look.shirt);
+        }
+    }
+    canvas.hline(cx - 1, y + 7, 3, CHAIR);
+    canvas.set(cx, y + 8, LEGS);
+    canvas.set(cx - 1, y + 9, LEGS);
+    canvas.set(cx + 1, y + 9, LEGS);
+}
+
+/// The session on its feet beside the desk, facing you, one hand up.
+fn paint_standing(canvas: &mut Canvas, pod: Pod, session: &Occupant, frame: u64) {
+    let look = look(session);
+    let (x, y) = pod.seat();
+    canvas.hline(x - 1, y - 4, 3, look.hair);
+    canvas.hline(x - 1, y - 3, 3, look.skin);
+    canvas.set(x - 1, y - 3, look.hair);
+    canvas.hline(x - 1, y - 2, 3, look.shirt);
+    canvas.hline(x - 1, y - 1, 3, look.shirt.darker(0.15));
+    canvas.set(x - 1, y, PANTS);
+    canvas.set(x + 1, y, PANTS);
+    let up = (frame / 3).is_multiple_of(2);
+    canvas.set(x + 2, if up { y - 4 } else { y - 3 }, look.skin);
+    canvas.set(x + 2, y - 2, look.shirt);
+}
+
+/// The agents the session has started, beside its desk, and the rail they
+/// and the session talk over.
+fn paint_team(canvas: &mut Canvas, pod: Pod, session: &Occupant, view: &View) {
+    let team = &session.team;
+    if team.is_empty() {
+        return;
+    }
+    let (frame, now) = (view.frame, view.now);
+    let (rail_from, rail_to, rail_y) = pod.rail();
+    let length = (rail_to - rail_from + 1).max(1) as u64;
+    for x in (rail_from..=rail_to).step_by(2) {
+        canvas.set(x, rail_y, c(0x6b7280));
+    }
+    // More agents than places: the last place says how many more.
+    let drawn = if team.len() > HUDDLE {
+        HUDDLE - 1
+    } else {
+        team.len()
+    };
+    for (n, member) in team.iter().take(drawn).enumerate() {
+        paint_agent(canvas, pod, n, member, frame, now);
+        // A light on the rail: out to an agent just started, back from one writing.
+        let offset = (frame + n as u64 * 5) % length;
+        if now - member.started <= 8 {
+            canvas.set(rail_from + offset as i32, rail_y, WHITE);
+        } else if member.talking(now) {
+            canvas.set(
+                rail_to - offset as i32,
+                rail_y,
+                agent_shirt(&member.kind).mix(WHITE, 0.4),
+            );
+        }
+    }
+    if team.len() > drawn {
+        let (x, y) = pod.agent(drawn);
+        canvas.bold(
+            x,
+            (y - 2) / 2,
+            format!("+{}", team.len() - drawn),
+            TEXT,
+            None,
+        );
+    }
+}
+
+/// One agent: a figure two pixels wide. It bobs while it writes.
+fn paint_agent(canvas: &mut Canvas, pod: Pod, n: usize, member: &Member, frame: u64, now: i64) {
+    let (x, feet) = pod.agent(n);
+    let lift = (member.talking(now) && (frame / 3 + n as u64).is_multiple_of(2)) as i32;
+    let y = feet - lift;
+    let h = hash(&member.id);
+    canvas.hline(x, y - 3, 2, Rgb::hex(HAIR[h as usize % HAIR.len()]));
+    canvas.hline(x, y - 2, 2, Rgb::hex(SKIN[(h >> 3) as usize % SKIN.len()]));
+    canvas.hline(x, y - 1, 2, agent_shirt(&member.kind));
+    canvas.hline(x, y, 2, PANTS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::office::session::{member, occupant};
+
+    fn view<'a>(plan: Plan, sessions: &'a [&'a Occupant]) -> View<'a> {
+        View {
+            plan,
+            level: "1",
+            name: "Work",
+            style: 1,
+            sessions,
+            selected: None,
+            focused: false,
+            summary: "2 sessions",
+            can_start: true,
+            frame: 0,
+            now: 1_000,
+            clock: (10, 0, 0),
+        }
+    }
+
+    #[test]
+    fn sessions_fill_pods_then_one_empty_desk_then_a_count() {
+        let plan = Plan::strip(120);
+        assert_eq!(
+            seats(&plan, 2, true),
+            Seats {
+                shown: 2,
+                more: 0,
+                empty: Some(2)
+            }
+        );
+        assert_eq!(seats(&plan, 2, false).empty, None);
+        assert_eq!(
+            seats(&plan, 4, true).empty,
+            None,
+            "no room for an empty desk"
+        );
+        assert_eq!(
+            seats(&plan, 9, true),
+            Seats {
+                shown: 3,
+                more: 6,
+                empty: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_working_session_types_and_its_agents_stand_beside_the_desk() {
+        let plan = Plan::strip(120);
+        let mut lead = occupant("w1:p1", Status::Working);
+        lead.team = vec![member("a", "Explore", 999), member("b", "Plan", 10)];
+        let sessions = [&lead];
+        let canvas = paint(&view(plan, &sessions));
+        let pod = plan.pod(0);
+        // The seated session's shirt, and both agents' shirts.
+        assert_eq!(canvas.get(pod.cx(), pod.y + 5), Some(shirt_for("claude")));
+        let (ax, ay) = pod.agent(0);
+        // The first agent wrote a second ago: it is mid-bob on frame 0.
+        assert_eq!(canvas.get(ax, ay - 2), Some(agent_shirt("Explore")));
+        let (bx, by) = pod.agent(1);
+        assert_eq!(canvas.get(bx, by - 1), Some(agent_shirt("Plan")));
+        // A light is on the rail for the agent that is writing.
+        let (from, to, rail_y) = pod.rail();
+        let lit = (from..=to)
+            .filter(|x| canvas.get(*x, rail_y) == Some(agent_shirt("Explore").mix(WHITE, 0.4)))
+            .count();
+        assert_eq!(lit, 1);
+    }
+
+    #[test]
+    fn a_session_that_needs_you_stands_up() {
+        let plan = Plan::strip(120);
+        let waiting = occupant("w1:p1", Status::Blocked);
+        let mut knocking = occupant("w1:p2", Status::Working);
+        knocking.door = Door::Asking {
+            command: "docker compose up".into(),
+            since: 0,
+        };
+        let idle = occupant("w1:p3", Status::Idle);
+        let sessions = [&waiting, &knocking, &idle];
+        let canvas = paint(&view(plan, &sessions));
+        for (index, on_feet) in [(0, true), (1, true), (2, false)] {
+            let (x, y) = plan.pod(index).seat();
+            // Standing shows a face; seated shows the back of a head.
+            let face = canvas.get(x, y - 3);
+            let look = look(sessions[index]);
+            assert_eq!(face == Some(look.skin), on_feet, "session {index}");
+        }
+    }
+
+    #[test]
+    fn an_opened_floor_says_what_each_session_and_agent_is_doing() {
+        let mut lead = occupant("w1:p1", Status::Working);
+        lead.ask = Some("redesign the office".into());
+        lead.team = vec![member("a", "Explore", 999), member("b", "Plan", 10)];
+        lead.finished = 3;
+        let lines = detail_lines(&lead, 6, 1_000);
+        let text: Vec<&str> = lines.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "❯ redesign the office",
+                "∿ Explore  Explore work",
+                "∿ Plan  Plan work",
+                "✓ 3 finished"
+            ]
+        );
+        // The agent writing right now is lit; the quiet one is not.
+        assert_eq!((lines[1].1, lines[2].1), (GREEN, TEXT));
+        // In the building view a pod has no such lines.
+        assert!(detail_lines(&lead, 0, 1_000).is_empty());
+        // Too many agents for the lines there are: the last says how many more.
+        lead.team = (0..9)
+            .map(|n| member(&format!("m{n}"), "Explore", 10))
+            .collect();
+        let lines = detail_lines(&lead, 6, 1_000);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[5].0, "+5 more at work");
+    }
+
+    #[test]
+    fn more_agents_than_places_show_as_a_count() {
+        let plan = Plan::strip(120);
+        let mut lead = occupant("w1:p1", Status::Working);
+        lead.team = (0..11)
+            .map(|n| member(&format!("m{n}"), "Explore", 10))
+            .collect();
+        let sessions = [&lead];
+        // Seven figures and "+4": it paints without running off the pod.
+        let canvas = paint(&view(plan, &sessions));
+        let (x, y) = plan.pod(0).agent(HUDDLE - 2);
+        assert_eq!(canvas.get(x, y - 1), Some(agent_shirt("Explore")));
+        let (x, y) = plan.pod(0).agent(HUDDLE - 1);
+        assert_ne!(canvas.get(x, y - 1), Some(agent_shirt("Explore")));
     }
 }

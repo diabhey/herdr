@@ -126,22 +126,6 @@ impl Canvas {
         });
     }
 
-    /// Text centred on pixel column `cx`.
-    pub fn centered(
-        &mut self,
-        cx: i32,
-        row: i32,
-        text: impl Into<String>,
-        fg: Rgb,
-        bg: Option<Rgb>,
-    ) {
-        let text = text.into();
-        // Keep it inside the canvas: a bubble by the wall slides over.
-        let width = text.width() as i32;
-        let x = (cx - width / 2).clamp(0, (self.w - width).max(0));
-        self.text(x, row, text, fg, bg);
-    }
-
     /// The same picture `by` times bigger: each pixel a `by`×`by` block,
     /// text at the matching place (text itself stays one cell a glyph).
     pub fn scaled(self, by: i32) -> Canvas {

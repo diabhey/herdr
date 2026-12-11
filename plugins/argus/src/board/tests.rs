@@ -1,7 +1,11 @@
 use super::*;
+use crate::gate::{Grant, Request, Snapshot};
+use crate::sessions::evidence::Evidence;
+use crate::sessions::team::Member;
 use crate::sessions::{Event, Kind, Meta};
 use crossterm::event::KeyCode;
 use ratatui::backend::TestBackend;
+use std::path::Path;
 
 fn agent(pane: &str, status: Status) -> Agent {
     Agent {
@@ -21,6 +25,15 @@ fn agent(pane: &str, status: Status) -> Agent {
     }
 }
 
+/// A Claude session in `cwd` whose transcript is `<pane>`.
+fn claude(pane: &str, status: Status, cwd: &str) -> Agent {
+    let mut agent = agent(pane, status);
+    agent.target.agent = Some("claude".into());
+    agent.target.agent_session = Some(serde_json::json!({"kind": "id", "value": pane}));
+    agent.cwd = Some(cwd.into());
+    agent
+}
+
 const SESSION: &str = "/run/a.sock";
 
 fn change(at: i64, pane: &str, status: Option<Status>) -> Transition {
@@ -34,8 +47,45 @@ fn change(at: i64, pane: &str, status: Option<Status>) -> Transition {
     }
 }
 
+/// One floor that takes every folder.
+fn one_floor() -> Building {
+    crate::building::parse(
+        "[[floors]]\nid = \"ground\"\nname = \"Ground\"\n[[harnesses]]\nid = \"codex\"\n",
+        Path::new("/home/me"),
+    )
+    .expect("parses")
+}
+
+/// Personal on the ground floor, work above it.
+fn two_floors() -> Building {
+    crate::building::parse(
+        r#"
+name = "HQ"
+[[floors]]
+id = "personal"
+name = "Personal"
+roots = ["/code"]
+harnesses = ["codex"]
+[[floors]]
+id = "work"
+name = "Work"
+roots = ["/work"]
+harnesses = ["claude-work"]
+done_sound = "/sounds/work.mp3"
+[[harnesses]]
+id = "codex"
+[[harnesses]]
+id = "claude-work"
+kind = "claude"
+account = "me@work.example"
+"#,
+        Path::new("/home/me"),
+    )
+    .expect("parses")
+}
+
 fn board() -> Board {
-    Board::new(true, SESSION.into())
+    Board::new(true, SESSION.into(), one_floor())
 }
 
 fn selected_pane(board: &Board) -> String {
@@ -99,11 +149,434 @@ fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
         project: sessions::cursor_key(cwd),
         size: 1024,
         profile: String::new(),
+        evidence: Default::default(),
+    }
+}
+
+fn request(pane: &str, socket: &str, at: i64) -> Request {
+    Request {
+        pane: pane.into(),
+        socket: socket.into(),
+        tool: "docker".into(),
+        command: "docker compose up -d".into(),
+        cwd: "/work/api".into(),
+        at,
+    }
+}
+
+fn member(id: &str, kind: &str, last: i64, done: bool) -> Member {
+    Member {
+        id: id.into(),
+        kind: kind.into(),
+        about: format!("{kind} the code"),
+        model: Some("haiku".into()),
+        started: last - 100,
+        last,
+        done,
+        depth: 1,
+    }
+}
+
+// ---------- floors ----------
+
+#[test]
+fn sessions_are_listed_under_their_floor_with_the_top_floor_first() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![
+            claude("home", Status::Working, "/code/herdr"),
+            claude("shop", Status::Working, "/work/shop"),
+            claude("stray", Status::Idle, "/tmp/scratch"),
+        ]),
+        1000,
+    );
+    let listed: Vec<String> = board
+        .entries()
+        .iter()
+        .map(|entry| match entry {
+            Entry::Floor(floor) => format!("floor {floor}"),
+            Entry::Lane(index) => board.lanes[*index].pane_id.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    // A folder no floor claims lands on the ground floor.
+    assert_eq!(listed, ["floor 1", "shop", "floor 0", "home", "stray"]);
+    let screen = render(&mut board, 110, 16);
+    for needle in [
+        "1 · Work",
+        "G · Personal",
+        "1 session",
+        "2 sessions",
+        "3 sessions",
+    ] {
+        assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
+    }
+    assert!(screen.contains(" HQ"), "{screen}");
+}
+
+#[test]
+fn a_floor_opens_to_fill_the_office_and_esc_steps_back_out() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![
+            claude("home", Status::Working, "/code/herdr"),
+            claude("shop", Status::Blocked, "/work/shop"),
+        ]),
+        1000,
+    );
+    // The session waiting on you is selected, so its floor is the one in view.
+    assert_eq!(selected_pane(&board), "shop");
+    assert_eq!(board.selected_floor(), 1);
+    board.key(KeyCode::Char('z'));
+    assert_eq!(board.zoom(), Some(1));
+    assert_eq!(board.entries(), [Entry::Floor(1), Entry::Lane(0)]);
+    // Down a floor while one is open opens that floor instead.
+    board.key(KeyCode::Char('['));
+    assert_eq!(board.zoom(), Some(0));
+    assert!(board.floor_is_selected(0));
+    assert_eq!(board.key(KeyCode::Char('[')), Outcome::Stay);
+    assert_eq!(
+        board.zoom(),
+        Some(0),
+        "there is no floor under the ground floor"
+    );
+    // Esc leaves the floor first, and the office only after that.
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert_eq!(board.zoom(), None);
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Quit);
+}
+
+#[test]
+fn enter_on_a_floor_opens_it_and_n_starts_a_session_there() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![claude("home", Status::Working, "/code/herdr")]),
+        1000,
+    );
+    board.key(KeyCode::Char(']'));
+    assert!(board.floor_is_selected(1));
+    assert!(render(&mut board, 110, 16).contains("no sessions · n starts one"));
+    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Launch(1));
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
+    assert_eq!(board.zoom(), Some(1));
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
+    assert_eq!(board.zoom(), None, "Enter on the open floor closes it");
+    // From a session, n starts another on that session's floor.
+    board.key(KeyCode::Char('['));
+    board.key(KeyCode::Down);
+    assert_eq!(selected_pane(&board), "home");
+    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Launch(0));
+}
+
+#[test]
+fn a_selected_floor_shows_its_rules() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(agents(vec![]), 1000);
+    board.select_floor(1);
+    let screen = render(&mut board, 110, 20);
+    for needle in [
+        "folders  /work",
+        "harness  Claude Code · me@work.example",
+        "door     sessions ask before they use the server room",
+        "done     plays /sounds/work.mp3",
+    ] {
+        assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
     }
 }
 
 #[test]
-fn deletion_stays_on_the_confirmed_agent_across_reordering() {
+fn a_new_building_drops_a_floor_that_is_gone() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![claude("shop", Status::Working, "/work/shop")]),
+        1000,
+    );
+    board.set_zoom(Some(1));
+    board.select_floor(1);
+    board.set_building(one_floor(), None);
+    assert_eq!(board.zoom(), None);
+    assert_eq!(board.selected_floor(), 0);
+    assert_eq!(board.lanes[0].floor, Some(0));
+}
+
+// ---------- the server-room door ----------
+
+#[test]
+fn a_knock_at_the_door_waits_on_you_and_y_lets_the_session_in() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            agent("quiet", Status::Working),
+            agent("knocker", Status::Working),
+            agent("asker", Status::Blocked),
+        ]),
+        1000,
+    );
+    assert_eq!(selected_pane(&board), "asker");
+    board.set_door(Snapshot {
+        requests: vec![request("knocker", SESSION, 900)],
+        ..Snapshot::default()
+    });
+    // It has waited longer than the question, so it comes first.
+    assert_eq!(selected_pane(&board), "knocker");
+    let screen = render(&mut board, 120, 12);
+    assert!(screen.contains("▤ 1 at the door"), "{screen}");
+    assert!(screen.contains("▤ wants docker · 1m"), "{screen}");
+    assert!(
+        screen.contains("▤ knocker wants: docker compose up -d"),
+        "{screen}"
+    );
+    assert_eq!(
+        click(&mut board, Hit::Key('x')),
+        Outcome::Door(Answer::Refuse {
+            socket: SESSION.into(),
+            pane: "knocker".into()
+        })
+    );
+    assert_eq!(
+        board.key(KeyCode::Char('y')),
+        Outcome::Door(Answer::LetIn {
+            socket: SESSION.into(),
+            pane: "knocker".into()
+        })
+    );
+    // Tab visits everyone waiting on you: the knock, then the question.
+    board.key(KeyCode::Tab);
+    assert_eq!(selected_pane(&board), "asker");
+    board.key(KeyCode::Tab);
+    assert_eq!(selected_pane(&board), "knocker");
+}
+
+#[test]
+fn x_takes_back_what_the_door_answered() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 1000);
+    assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
+    assert_eq!(
+        board.notice.as_deref(),
+        Some("This session hasn't asked for the server room.")
+    );
+    board.set_door(Snapshot {
+        grants: vec![Grant {
+            pane: "a".into(),
+            socket: SESSION.into(),
+            at: 900,
+            until: 0,
+        }],
+        ..Snapshot::default()
+    });
+    assert!(render(&mut board, 120, 10).contains("▤ inside"));
+    assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
+    assert_eq!(
+        board.key(KeyCode::Char('x')),
+        Outcome::Door(Answer::StartOver {
+            socket: SESSION.into(),
+            pane: "a".into()
+        })
+    );
+}
+
+#[test]
+fn a_knock_from_a_pane_that_is_not_a_session_here_can_still_be_answered() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 1000);
+    board.set_door(Snapshot {
+        requests: vec![request(
+            "w9:p1",
+            "/h/.config/herdr/sessions/work/herdr.sock",
+            990,
+        )],
+        ..Snapshot::default()
+    });
+    assert_eq!(
+        board.entries(),
+        [
+            Entry::Floor(0),
+            Entry::Lane(0),
+            Entry::Section("at the server-room door".into()),
+            Entry::Knock(0)
+        ]
+    );
+    let screen = render(&mut board, 120, 12);
+    assert!(
+        screen.contains("▤ api (work)  docker compose up -d"),
+        "{screen}"
+    );
+    board.key(KeyCode::Tab);
+    // The basement is one past the top floor.
+    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(
+        board.key(KeyCode::Char('y')),
+        Outcome::Door(Answer::LetIn {
+            socket: "/h/.config/herdr/sessions/work/herdr.sock".into(),
+            pane: "w9:p1".into()
+        })
+    );
+}
+
+// ---------- what the office draws ----------
+
+#[test]
+fn the_office_seats_each_session_with_its_agents_evidence_and_door() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let mut shop = claude("shop", Status::Done, "/work/shop");
+    shop.workspace_id = "w2".into();
+    shop.tab_id = None;
+    board.ingest(
+        Feed {
+            agents: Some(vec![claude("home", Status::Working, "/code/herdr"), shop]),
+            labels: Some(Labels {
+                workspaces: [
+                    ("w1".to_string(), "herdr".to_string()),
+                    ("w2".to_string(), "storefront".to_string()),
+                ]
+                .into(),
+                tabs: [("w1:t1".to_string(), "builder".to_string())].into(),
+            }),
+            ..Feed::default()
+        },
+        1000,
+    );
+    let mut transcript = session(Provider::Claude, "shop", "/work/shop", 990);
+    transcript.evidence = Evidence {
+        edits: 2,
+        checks: vec![("pytest".into(), Some(true))],
+    };
+    board.set_catalog(vec![
+        session(Provider::Claude, "home", "/code/herdr", 995),
+        transcript,
+    ]);
+    board.set_teams(
+        [(
+            PathBuf::from("/t/home.jsonl"),
+            Team {
+                members: vec![
+                    member("a", "Explore", 999, false),
+                    member("b", "Plan", 800, true),
+                ],
+            },
+        )]
+        .into(),
+    );
+    board.set_started(
+        [(
+            gate::key(SESSION, "home"),
+            Started {
+                floor: "personal".into(),
+                harness: "codex".into(),
+                persona: Some("builder".into()),
+                at: 500,
+            },
+        )]
+        .into(),
+    );
+    board.set_door(Snapshot {
+        grants: vec![Grant {
+            pane: "shop".into(),
+            socket: SESSION.into(),
+            at: 900,
+            until: 0,
+        }],
+        ..Snapshot::default()
+    });
+    // What each session spent today and over the days kept, by transcript.
+    board.set_books(Some(crate::boardroom::report::Summary {
+        today: 5.5,
+        week: 30.0,
+        floors: vec![4.25, 1.25],
+        sessions: [
+            (PathBuf::from("/t/home.jsonl"), (4.25, 20.0)),
+            (PathBuf::from("/t/shop.jsonl"), (1.25, 10.0)),
+        ]
+        .into(),
+        ..Default::default()
+    }));
+    let seated = board.occupants();
+    let home = seated.iter().find(|s| s.pane_id == "home").expect("home");
+    let shop = seated.iter().find(|s| s.pane_id == "shop").expect("shop");
+    // The workspace names the desk, and a named tab says what runs there.
+    assert_eq!((home.name.as_str(), home.floor), ("herdr · builder", 0));
+    assert_eq!((shop.name.as_str(), shop.floor), ("storefront", 1));
+    assert_eq!((home.team.len(), home.finished), (1, 1));
+    assert_eq!(shop.door, Door::Inside);
+    assert_eq!(shop.note(), "✓ done · pytest ✓");
+
+    let screen = render(&mut board, 120, 20);
+    assert!(screen.contains("1 agent at work"), "{screen}");
+    // Dollars: the building today in the header, each floor in its heading,
+    // each session in its row.
+    assert!(screen.contains("$5.50 today"), "{screen}");
+    assert!(screen.contains("1 session · $4.25 today"), "{screen}");
+    assert!(
+        screen.contains("▤ inside · pytest ✓ · $1.25 · done"),
+        "{screen}"
+    );
+    // The selected session's card and agents are listed under the sessions.
+    board.select_pane("home");
+    let screen = render(&mut board, 120, 24);
+    for needle in [
+        "folder   /code/herdr",
+        "harness  claude · started as Builder",
+        "spent    $4.25 today · $20.00 in two months  at API list prices",
+    ] {
+        assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
+    }
+    assert!(
+        screen.contains("agents of herdr · builder   1 at work, 1 finished"),
+        "{screen}"
+    );
+    assert!(screen.contains("∿ Explore"), "{screen}");
+    assert!(screen.contains("✓ Plan"), "{screen}");
+    board.select_pane("shop");
+    let screen = render(&mut board, 120, 24);
+    assert!(
+        screen.contains("checks   pytest ✓   2 files edited"),
+        "{screen}"
+    );
+    assert!(screen.contains("door     inside until it ends"), "{screen}");
+}
+
+#[test]
+fn done_without_a_check_says_so() {
+    let mut board = board();
+    board.ingest(agents(vec![claude("a", Status::Done, "/w")]), 1000);
+    let mut transcript = session(Provider::Claude, "a", "/w", 990);
+    transcript.evidence.edits = 3;
+    board.set_catalog(vec![transcript]);
+    let screen = render(&mut board, 120, 14);
+    assert!(screen.contains("3 edits, no checks · done"), "{screen}");
+    assert!(
+        screen.contains("checks   none run since it was asked   3 files edited"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn a_building_file_that_does_not_read_is_said_on_the_board() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 1000);
+    board.building_trouble = Some("Building file ignored. unknown field".into());
+    assert!(render(&mut board, 120, 10).contains("building file ignored · L loads another"));
+    board.key(KeyCode::Char('L'));
+    assert!(board.editing());
+    board.paste("~/office/building.toml\n");
+    assert!(render(&mut board, 120, 10).contains("Building file to load: ~/office/building.toml"));
+    board.key(KeyCode::Char('x'));
+    board.key(KeyCode::Backspace);
+    assert_eq!(
+        board.key(KeyCode::Enter),
+        Outcome::Load("~/office/building.toml".into())
+    );
+    assert!(!board.editing());
+    board.key(KeyCode::Char('L'));
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert!(!board.editing());
+}
+
+// ---------- the list ----------
+
+#[test]
+fn deletion_stays_on_the_confirmed_session_across_reordering() {
     let mut board = board();
     let poll = |a, b| agents(vec![agent("a", a), agent("b", b)]);
     board.ingest(poll(Status::Blocked, Status::Working), 10);
@@ -142,7 +615,7 @@ fn delete_is_cancelled_when_the_target_changes() {
 }
 
 #[test]
-fn shortcuts_and_mouse_controls_target_the_selected_live_agent() {
+fn shortcuts_and_mouse_controls_target_the_selected_live_session() {
     let mut board = board();
     board.key(KeyCode::Char('?'));
     board.ingest(agents(vec![agent("a", Status::Working)]), 10);
@@ -160,9 +633,13 @@ fn shortcuts_and_mouse_controls_target_the_selected_live_agent() {
         Outcome::Resume(target.clone())
     );
     assert_eq!(click(&mut board, Hit::Open), Outcome::Jump(target.clone()));
+    // `i` is inspect, as Enter is.
+    assert_eq!(board.key(KeyCode::Char('i')), Outcome::Jump(target.clone()));
     assert_eq!(click(&mut board, Hit::Key('d')), Outcome::Stay);
     assert_eq!(click(&mut board, Hit::Cancel), Outcome::Stay);
+    // With nothing to confirm, y ends nothing.
     assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
+    board.notice = None;
     click(&mut board, Hit::Key('d'));
     assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
     click(&mut board, Hit::Key('d'));
@@ -173,7 +650,7 @@ fn shortcuts_and_mouse_controls_target_the_selected_live_agent() {
 }
 
 #[test]
-fn saved_machines_with_agents_get_a_section_and_route_actions_there() {
+fn saved_machines_with_sessions_get_a_section_and_route_actions_there() {
     let mut board = board();
     board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1000);
     board.set_machines(
@@ -198,16 +675,26 @@ fn saved_machines_with_agents_get_a_section_and_route_actions_there() {
     board.ingest_remote("m1", Ok((vec![remote.clone()], Some(labels()))), 1000);
     board.ingest_remote("m2", Err("refused".into()), 1000);
 
-    // The idle machine has no agents, so it gets no section.
+    // The idle machine has no sessions, so it gets no section. A session on
+    // another machine is on no floor of this building.
+    let remote_lane = board
+        .lanes
+        .iter()
+        .position(|lane| lane.session.starts_with(MACHINE))
+        .expect("remote lane");
+    assert_eq!(board.lanes[remote_lane].floor, None);
     assert_eq!(
         board.entries(),
         [
-            Entry::Lane(0),
+            Entry::Floor(0),
+            Entry::Lane(1 - remote_lane),
             Entry::Section("laptop".into()),
-            Entry::Lane(1)
+            Entry::Lane(remote_lane)
         ]
     );
-    // The blocked remote agent is the most urgent; acting on it carries the
+    assert!(board.occupants().iter().all(|seat| seat.pane_id == "w1:p1"));
+    assert_eq!(board.occupants().len(), 1);
+    // The blocked remote session is the most urgent; acting on it carries the
     // machine so herdr routes the call there.
     assert_eq!(
         board.key(KeyCode::Char('p')),
@@ -249,17 +736,19 @@ fn closed_panes_stay_hidden_until_asked_for() {
         },
         1000,
     );
-    assert_eq!(board.entries(), [Entry::Lane(0)]);
+    assert_eq!(board.entries(), [Entry::Floor(0), Entry::Lane(0)]);
     board.key(KeyCode::Char('c'));
     assert_eq!(
         board.entries(),
         [
+            Entry::Floor(0),
             Entry::Lane(0),
             Entry::Section("closed panes".into()),
             Entry::Lane(1)
         ]
     );
     assert_eq!(board.lanes[1].pane_id, "gone");
+    assert!(board.occupants().iter().all(|seat| seat.pane_id != "gone"));
 }
 
 #[test]
@@ -292,10 +781,12 @@ fn lanes_put_the_longest_wait_first_and_keep_recent_closed_panes() {
     assert_eq!(lanes[0].place, "herdr/1");
     assert_eq!(lanes[0].current_for(600), 500);
     assert_eq!(lanes[3].live, None);
+    // A tab called by its number says nothing; the workspace names the desk.
+    assert_eq!(lanes[0].desk_name(), "herdr");
 }
 
 #[test]
-fn next_waiting_cycles_through_waiting_agents_only() {
+fn next_waiting_cycles_through_waiting_sessions_only() {
     let mut board = board();
     board.ingest(
         agents(vec![
@@ -326,7 +817,7 @@ fn observed_status_survives_polls_until_it_changes() {
 }
 
 #[test]
-fn selection_follows_the_most_urgent_lane_until_the_user_picks() {
+fn selection_follows_the_most_urgent_session_until_the_user_picks() {
     let mut board = board();
     let poll = |a, b| agents(vec![agent("a", a), agent("b", b)]);
     board.ingest(poll(Status::Blocked, Status::Working), 100);
@@ -376,14 +867,13 @@ fn the_same_pane_id_in_another_session_is_a_separate_lane() {
 #[test]
 fn an_open_board_forgets_observations_older_than_a_day() {
     let mut board = board();
-    let day = WINDOWS[WINDOWS.len() - 1];
     for step in 0..200 {
         let status = if step % 2 == 0 {
             Status::Working
         } else {
             Status::Blocked
         };
-        board.ingest(agents(vec![agent("a", status)]), step * day / 50);
+        board.ingest(agents(vec![agent("a", status)]), step * MEMORY / 50);
     }
     assert!(
         board.memory.len() <= 52,
@@ -393,7 +883,7 @@ fn an_open_board_forgets_observations_older_than_a_day() {
 }
 
 #[test]
-fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
+fn live_sessions_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
     let mut board = board();
     let now = 100_000;
     let mut claude = agent("a", Status::Working);
@@ -420,6 +910,7 @@ fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
         .map(|lane| board.session_for(lane).map(|s| s.id.clone()))
         .collect();
     assert_eq!(linked, [Some("c1".into()), Some("x-new".into()), None]);
+    assert_eq!(board.watched().len(), 2, "the two with transcripts");
     let past: Vec<&str> = board
         .entries()
         .iter()
@@ -430,7 +921,7 @@ fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
         .collect();
     assert_eq!(past, ["cu", "x-old"]);
 
-    // The working claude agent is most urgent, so its transcript is open.
+    // The working claude session is most urgent, so its transcript is open.
     assert_eq!(
         board.trace.session.as_ref().map(|s| s.id.as_str()),
         Some("c1")
@@ -440,10 +931,12 @@ fn live_agents_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
         board.trace.session.as_ref().map(|s| s.id.as_str()),
         Some("x-old")
     );
-    // An agent argus can't read leaves the trace empty with a reason.
+    // A session argus can't read leaves the trace empty with a reason.
     board.key(KeyCode::Char('g'));
-    board.key(KeyCode::Down);
-    board.key(KeyCode::Down);
+    assert!(board.floor_is_selected(0), "the list starts at its floor");
+    for _ in 0..3 {
+        board.key(KeyCode::Down);
+    }
     assert_eq!(selected_pane(&board), "c");
     assert!(board.trace.session.is_none());
     let screen = render(&mut board, 140, 16);
@@ -471,6 +964,7 @@ fn the_trace_shows_events_filters_searches_and_digests() {
         kind,
         label: label.into(),
         text: text.into(),
+        call: String::new(),
     };
     board.ingest_trace(TraceUpdate {
         path: "/t/c1.jsonl".into(),
@@ -538,21 +1032,17 @@ fn fit_pads_and_truncates() {
 }
 
 #[test]
-#[ignore = "prints the agents screen for a visual check"]
+#[ignore = "prints the session list for a visual check"]
 fn print_board() {
     let now = 100_000;
-    let mut board = board();
-    let mut claude = agent("w1:p1", Status::Blocked);
-    claude.target.agent = Some("claude".into());
-    claude.agent = Some("claude".into());
-    claude.target.agent_session = Some(serde_json::json!({"kind": "id", "value": "c1"}));
-    let mut codex = agent("w1:p2", Status::Working);
-    codex.agent = Some("codex".into());
-    codex.cwd = Some("/w".into());
-    codex.title = Some("⠂ Fix copilot detection".into());
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let mut shop = claude("w1:p1", Status::Blocked, "/work/shop");
+    shop.agent = Some("claude".into());
+    let mut herdr = claude("w1:p2", Status::Working, "/code/herdr");
+    herdr.title = Some("⠂ Fix copilot detection".into());
     board.ingest(
         Feed {
-            agents: Some(vec![claude, codex]),
+            agents: Some(vec![shop, herdr]),
             labels: Some(labels()),
             transitions: vec![
                 change(now - 1500, "w1:p1", Some(Status::Working)),
@@ -563,45 +1053,39 @@ fn print_board() {
         now,
     );
     board.set_catalog(vec![
-        session(Provider::Claude, "c1", "/w", now - 5),
-        session(Provider::Cursor, "cu", "/Users/me/hive/app", now - 7200),
+        session(Provider::Claude, "w1:p1", "/work/shop", now - 5),
+        session(Provider::Claude, "w1:p2", "/code/herdr", now - 9),
     ]);
-    let event = |at, kind, label: &str, text: &str| Event {
-        at: Some(at),
-        actor: None,
-        kind,
-        label: label.into(),
-        text: text.into(),
-    };
-    board.ingest_trace(TraceUpdate {
-        path: "/t/c1.jsonl".into(),
-        reset: true,
-        meta: Meta {
-            title: Some("Herd notification sound".into()),
-            model: Some("claude-opus-5-5".into()),
-            cwd: Some("/w".into()),
-            truncated: false,
-        },
-        events: vec![
-            event(now - 300, Kind::Prompt, "", "herd notification sound"),
-            event(now - 290, Kind::Thinking, "", "Find where sounds play"),
-            event(now - 280, Kind::Tool, "Bash", "grep -rn sound src"),
-            event(now - 279, Kind::Result, "Bash", "src/sound.rs:1: Sound notifications"),
-            event(now - 200, Kind::Reply, "", "Herdr plays two built-in sounds: done and request. Override them under [ui.sound] in config.toml."),
-            event(now - 100, Kind::Prompt, "", "I want a robot saying done"),
-        ],
-        error: None,
+    board.set_teams(
+        [(
+            PathBuf::from("/t/w1:p2.jsonl"),
+            Team {
+                members: vec![
+                    member("a", "Explore", now - 2, false),
+                    member("b", "general-purpose", now - 60, false),
+                    member("c", "Plan", now - 400, true),
+                ],
+            },
+        )]
+        .into(),
+    );
+    board.set_door(Snapshot {
+        requests: vec![request("w1:p2", SESSION, now - 30)],
+        ..Snapshot::default()
     });
-    println!("{}", render(&mut board, 130, 14));
+    println!("{}", render(&mut board, 110, 18));
+    board.select_pane("w1:p2");
+    println!("{}", render(&mut board, 110, 18));
 }
 
 #[test]
-#[ignore = "renders this machine's live agents and transcripts"]
+#[ignore = "renders this machine's live sessions and transcripts"]
 fn print_live_board() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let mut board = Board::new(false, host::server_socket().unwrap_or_default());
+    let (building, _) = crate::building::load(&crate::paths::config_dir());
+    let mut board = Board::new(false, host::server_socket().unwrap_or_default(), building);
     board.ingest(
         Feed {
             agents: host::agents(None).ok(),
@@ -612,17 +1096,13 @@ fn print_live_board() {
     );
     let home = dirs::home_dir().expect("home");
     board.set_catalog(sessions::Catalog::new(home).scan(now - 30 * 86_400));
-    if let Some(session) = board.trace.session.clone() {
-        let mut reader = sessions::parse::Reader::new(session.clone());
-        let events = reader.poll().expect("read transcript");
-        board.ingest_trace(TraceUpdate {
-            path: session.path,
-            reset: true,
-            meta: reader.meta.clone(),
-            events,
-            error: None,
-        });
-    }
+    let mut scanner = sessions::team::Scanner::default();
+    let teams = board
+        .watched()
+        .iter()
+        .map(|session| (session.path.clone(), scanner.scan(session, now)))
+        .collect();
+    board.set_teams(teams);
     println!("{}", render(&mut board, 160, 40));
     board.key(KeyCode::Char('X'));
     let screen = render(&mut board, 160, 40);
@@ -637,6 +1117,8 @@ fn a_past_session_goes_to_the_trash_only_after_yes() {
     board.ingest(agents(vec![]), now);
     let old = session(Provider::Codex, "old", "/w", now - 60);
     board.set_catalog(vec![old.clone()]);
+    // With nobody in, the list starts at its floor; the past session is below.
+    board.key(KeyCode::Down);
     assert_eq!(
         board.trace.session.as_ref().map(|s| s.id.as_str()),
         Some("old")
@@ -654,7 +1136,7 @@ fn a_past_session_goes_to_the_trash_only_after_yes() {
         Outcome::Trash(vec![old.clone()])
     );
     board.forget(&[old]);
-    assert!(board.entries().is_empty());
+    assert_eq!(board.entries(), [Entry::Floor(0)]);
 }
 
 #[test]
@@ -703,22 +1185,48 @@ fn cleanup_picks_an_age_counts_first_and_spares_open_panes() {
 #[test]
 fn h_lists_every_session_not_only_recent_ones() {
     let mut board = board();
-    assert!(board.entries().is_empty());
+    assert_eq!(board.entries(), [Entry::Floor(0)]);
     board.key(KeyCode::Char('h'));
+    assert!(board.shows_transcripts());
     let now = 100 * 86_400;
     board.ingest(agents(vec![]), now);
     board.set_catalog(vec![
         session(Provider::Claude, "new", "/w", now - 60),
         session(Provider::Claude, "old", "/w", now - 50 * 86_400),
     ]);
-    assert_eq!(board.entries().len(), 2);
-    board.key(KeyCode::Char('h'));
-    assert_eq!(board.entries()[0], Entry::Section("all sessions".into()));
     assert_eq!(board.entries().len(), 3);
+    board.key(KeyCode::Char('h'));
+    assert_eq!(board.entries()[1], Entry::Section("all sessions".into()));
+    assert_eq!(board.entries().len(), 4);
 }
 
 #[test]
-fn ending_an_agent_can_delete_its_session_too() {
+fn an_open_floor_lists_its_own_past_sessions() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let now = 100_000;
+    board.ingest(agents(vec![]), now);
+    board.key(KeyCode::Char('h'));
+    board.set_catalog(vec![
+        session(Provider::Claude, "home", "/code/herdr", now - 60),
+        session(Provider::Claude, "shop", "/work/shop", now - 90),
+    ]);
+    let past = |board: &Board| -> Vec<String> {
+        board
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Past(index) => Some(board.catalog[*index].id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(past(&board), ["home", "shop"]);
+    board.set_zoom(Some(1));
+    assert_eq!(past(&board), ["shop"]);
+}
+
+#[test]
+fn ending_a_session_can_delete_its_transcript_too() {
     let mut board = board();
     let mut claude = agent("a", Status::Idle);
     claude.target.agent = Some("claude".into());
@@ -731,10 +1239,13 @@ fn ending_an_agent_can_delete_its_session_too() {
     assert!(render(&mut board, 120, 10).contains("d end"));
     board.key(KeyCode::Char('d'));
     let screen = render(&mut board, 160, 10);
-    assert!(screen.contains("t End and delete its session"), "{screen}");
+    assert!(
+        screen.contains("t End and delete its transcript"),
+        "{screen}"
+    );
     assert_eq!(
         board.key(KeyCode::Char('t')),
-        Outcome::Delete(target, Some(transcript))
+        Outcome::Delete(target, Some(Box::new(transcript)))
     );
     assert!(board.pending.is_none());
 }

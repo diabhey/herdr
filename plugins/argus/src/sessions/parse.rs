@@ -17,8 +17,9 @@ const KEEP_CHARS: usize = 4000;
 pub struct Parser {
     provider: Provider,
     actor: Option<String>,
-    /// Tool call id to tool name, so results can say what they answer.
-    tools: HashMap<String, String>,
+    /// Tool call id to the tool's name and the call's first line, so results
+    /// can say what they answer.
+    tools: HashMap<String, (String, String)>,
     /// Cursor only stamps prompts; later events inherit the last stamp.
     last_at: Option<i64>,
     /// A title the user set wins over the generated ones that follow it.
@@ -58,7 +59,38 @@ impl Parser {
             kind,
             label: label.to_owned(),
             text,
+            call: String::new(),
         });
+    }
+
+    /// Remember a tool call, so its result can name it.
+    fn remember(&mut self, id: Option<&str>, name: &str, detail: &str) {
+        if let Some(id) = id {
+            self.tools.insert(
+                id.to_owned(),
+                (name.to_owned(), super::first_line(detail, 200)),
+            );
+        }
+    }
+
+    /// A tool's result or error, carrying the call it answers.
+    fn push_answer(
+        &self,
+        out: &mut Vec<Event>,
+        at: Option<i64>,
+        kind: Kind,
+        id: Option<&str>,
+        text: String,
+    ) {
+        let (name, call) = id
+            .and_then(|id| self.tools.get(id))
+            .cloned()
+            .unwrap_or_default();
+        let before = out.len();
+        self.push(out, at, kind, &name, text);
+        if let Some(event) = out.get_mut(before) {
+            event.call = call;
+        }
     }
 
     fn claude(&mut self, value: &Value, meta: &mut Meta, out: &mut Vec<Event>) {
@@ -102,17 +134,18 @@ impl Parser {
                                     out,
                                 ),
                                 Some("tool_result") => {
-                                    let name = block["tool_use_id"]
-                                        .as_str()
-                                        .and_then(|id| self.tools.get(id))
-                                        .cloned()
-                                        .unwrap_or_default();
                                     let kind = if block["is_error"].as_bool() == Some(true) {
                                         Kind::Error
                                     } else {
                                         Kind::Result
                                     };
-                                    self.push(out, at, kind, &name, flatten(&block["content"]));
+                                    self.push_answer(
+                                        out,
+                                        at,
+                                        kind,
+                                        block["tool_use_id"].as_str(),
+                                        flatten(&block["content"]),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -148,10 +181,9 @@ impl Parser {
                         ),
                         Some("tool_use") => {
                             let name = block["name"].as_str().unwrap_or("tool").to_owned();
-                            if let Some(id) = block["id"].as_str() {
-                                self.tools.insert(id.to_owned(), name.clone());
-                            }
-                            self.push(out, at, Kind::Tool, &name, tool_detail(&block["input"]));
+                            let detail = tool_detail(&block["input"]);
+                            self.remember(block["id"].as_str(), &name, &detail);
+                            self.push(out, at, Kind::Tool, &name, detail);
                         }
                         _ => {}
                     }
@@ -233,9 +265,6 @@ impl Parser {
                     (None, Some(name)) => name.to_owned(),
                     _ => "shell".to_owned(),
                 };
-                if let Some(id) = item["call_id"].as_str() {
-                    self.tools.insert(id.to_owned(), name.clone());
-                }
                 let detail = match &item["arguments"] {
                     Value::String(raw) => serde_json::from_str::<Value>(raw)
                         .map(|args| tool_detail(&args))
@@ -248,19 +277,15 @@ impl Parser {
                     },
                     other => tool_detail(other),
                 };
+                self.remember(item["call_id"].as_str(), &name, &detail);
                 self.push(out, at, Kind::Tool, &name, detail);
             }
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
-                let name = item["call_id"]
-                    .as_str()
-                    .and_then(|id| self.tools.get(id))
-                    .cloned()
-                    .unwrap_or_default();
                 let text = codex_output(&item["output"]);
                 let failed = text.contains("Process exited with code ")
                     && !text.contains("Process exited with code 0");
                 let kind = if failed { Kind::Error } else { Kind::Result };
-                self.push(out, at, kind, &name, text);
+                self.push_answer(out, at, kind, item["call_id"].as_str(), text);
             }
             "agent_message" => {
                 // A subagent reporting back to its parent.
@@ -277,6 +302,7 @@ impl Parser {
                     kind: Kind::Reply,
                     label: String::new(),
                     text: keep(text.trim()),
+                    call: String::new(),
                 });
             }
             _ => {}
@@ -721,6 +747,7 @@ mod tests {
             project: String::new(),
             size: 0,
             profile: String::new(),
+            evidence: Default::default(),
         };
         let mut reader = Reader::new(session);
         let first = reader.poll().expect("poll");
