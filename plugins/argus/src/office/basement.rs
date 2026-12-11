@@ -1,7 +1,8 @@
 //! The basement: the server room as a strip under the floors, so it is in
 //! view whenever the office is. A rack for every container, its lights
 //! showing its state; the door on the left, its light showing who is waiting
-//! and who is inside. The full Docker workspace is the Server room screen.
+//! and who is inside; and at the far end a cabinet for every saved remote
+//! machine. The full Docker workspace is the Server room screen.
 
 use super::canvas::{Canvas, Rgb};
 use super::paint::{hash, truncate};
@@ -37,9 +38,41 @@ const RACK_PITCH: i32 = 7;
 /// Racks start right of the door.
 const RACKS_X: i32 = 10;
 
+/// A saved remote machine, as the server room shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Host {
+    pub name: String,
+    /// None: not asked yet. Some(false): it didn't answer the last time.
+    pub reachable: Option<bool>,
+    pub sessions: usize,
+    pub working: usize,
+    pub waiting: usize,
+}
+
+impl Host {
+    /// What the machine is doing, in a few words, and how loud to say it.
+    pub fn note(&self) -> (String, Rgb) {
+        match self.reachable {
+            None => ("connecting…".into(), MUTED),
+            Some(false) => ("unreachable".into(), RED),
+            Some(true) if self.waiting > 0 => (format!("{} waiting on you", self.waiting), AMBER),
+            Some(true) if self.sessions == 0 => ("no sessions".into(), MUTED),
+            Some(true) if self.sessions == 1 => ("1 session".into(), TEXT),
+            Some(true) => (format!("{} sessions", self.sessions), TEXT),
+        }
+    }
+}
+
+/// A remote machine's cabinet is wider than a container's rack.
+const HOST_W: i32 = 7;
+/// The longest name and note shown beside a cabinet.
+const HOST_TEXT: usize = 18;
+
 pub struct View<'a> {
     pub width: i32,
     pub racks: &'a [Rack],
+    /// Saved remote machines.
+    pub hosts: &'a [Host],
     /// Why Docker can't be read, when it can't. Never drawn as an empty room.
     pub trouble: Option<&'a str>,
     /// The Docker context being watched.
@@ -118,6 +151,8 @@ pub fn paint(view: &View) -> Canvas {
     }
 
     paint_door(&mut canvas, view);
+    // Remote machines stand at the far end; the racks get what is left.
+    let racks_right = paint_hosts(&mut canvas, view);
     let label_row = ROWS as i32 - 1;
     match view.trouble {
         Some(trouble) => {
@@ -125,7 +160,7 @@ pub fn paint(view: &View) -> Canvas {
             canvas.text(
                 RACKS_X,
                 (WALL_H + 2) / 2,
-                truncate(trouble, (width - RACKS_X - 1).max(1) as usize),
+                truncate(trouble, (racks_right - RACKS_X).max(1) as usize),
                 RED,
                 None,
             );
@@ -133,7 +168,7 @@ pub fn paint(view: &View) -> Canvas {
         None if view.racks.is_empty() => {
             canvas.text(RACKS_X, (WALL_H + 2) / 2, "no containers", MUTED, None);
         }
-        None => paint_racks(&mut canvas, view),
+        None => paint_racks(&mut canvas, view, racks_right),
     }
     let (line, color) = door_line(view);
     canvas.text(
@@ -165,7 +200,68 @@ fn paint_door(canvas: &mut Canvas, view: &View) {
     canvas.set(x + 3, y - 1, light);
 }
 
-fn paint_racks(canvas: &mut Canvas, view: &View) {
+/// The remote machines, from the right wall inwards: a cabinet with an
+/// uplink light, then the machine's name and what it is doing. Returns where
+/// the racks have to stop.
+fn paint_hosts(canvas: &mut Canvas, view: &View) -> i32 {
+    let mut right = view.width - 1;
+    // Leave the racks room for at least three containers.
+    let floor = RACKS_X + 3 * RACK_PITCH;
+    for host in view.hosts.iter().rev() {
+        let (note, note_color) = host.note();
+        let name = truncate(&host.name, HOST_TEXT);
+        let text_w = name.chars().count().max(note.chars().count()) as i32;
+        let x = right - text_w - 1 - HOST_W;
+        if x < floor {
+            break;
+        }
+        let y = WALL_H + 1;
+        canvas.rect(x, y, HOST_W, RACK_H, FRAME);
+        canvas.rect(x + 1, y + 1, HOST_W - 2, RACK_H - 2, BAY);
+        let blink = (view.frame / 5).is_multiple_of(2);
+        // The uplink on top: lit while the machine answers.
+        let uplink = match host.reachable {
+            Some(true) => BLUE,
+            Some(false) => RED,
+            None if blink => AMBER,
+            None => LED_OFF,
+        };
+        canvas.vline(x + HOST_W / 2, y - 2, 2, FRAME);
+        canvas.set(x + HOST_W / 2, y - 3, uplink);
+        for unit in 0..3 {
+            let uy = y + 1 + unit * 2;
+            canvas.hline(x + 1, uy, HOST_W - 2, c(0x23272f));
+            let light = match host.reachable {
+                Some(false) => {
+                    if unit == 0 {
+                        RED
+                    } else {
+                        LED_OFF
+                    }
+                }
+                None => LED_OFF,
+                // One light a session, up to three; busy ones blink.
+                Some(true) if (unit as usize) < host.sessions => {
+                    if host.waiting > unit as usize {
+                        AMBER
+                    } else if host.working > unit as usize && blink {
+                        GREEN.darker(0.5)
+                    } else {
+                        GREEN
+                    }
+                }
+                Some(true) => LED_OFF,
+            };
+            canvas.set(x + HOST_W - 2, uy, light);
+        }
+        canvas.bold(x + HOST_W + 1, (y + 1) / 2, name, TEXT, None);
+        canvas.text(x + HOST_W + 1, (y + 1) / 2 + 1, note, note_color, None);
+        right = x - 3;
+    }
+    right
+}
+
+fn paint_racks(canvas: &mut Canvas, view: &View, right: i32) {
     let mut racks: Vec<&Rack> = view.racks.iter().collect();
     racks.sort_by(|a, b| {
         (a.project.is_empty(), &a.project, &a.name).cmp(&(
@@ -174,7 +270,7 @@ fn paint_racks(canvas: &mut Canvas, view: &View) {
             &b.name,
         ))
     });
-    let fit = ((view.width - RACKS_X - 1) / RACK_PITCH).max(1) as usize;
+    let fit = ((right - RACKS_X) / RACK_PITCH).max(1) as usize;
     // More containers than room: the last place says how many more.
     let drawn = if racks.len() > fit {
         fit.saturating_sub(1)
@@ -251,6 +347,7 @@ mod tests {
         View {
             width: 100,
             racks,
+            hosts: &[],
             trouble: None,
             context: "desktop-linux",
             waiting: &[],
@@ -296,6 +393,45 @@ mod tests {
             "{drawn}"
         );
         assert!(drawn.contains("door closed: sessions ask first"), "{drawn}");
+    }
+
+    #[test]
+    fn remote_machines_stand_at_the_far_end_and_say_how_they_are() {
+        let racks = [rack("api", "running", Some(8.0))];
+        let hosts = [
+            Host {
+                name: "build-box".into(),
+                reachable: Some(true),
+                sessions: 3,
+                working: 1,
+                waiting: 0,
+            },
+            Host {
+                name: "old-laptop".into(),
+                reachable: Some(false),
+                ..Host::default()
+            },
+        ];
+        let mut view = view(&racks);
+        view.hosts = &hosts;
+        let drawn = text(&paint(&view));
+        assert!(drawn.contains("build-box"), "{drawn}");
+        assert!(drawn.contains("3 sessions"), "{drawn}");
+        assert!(drawn.contains("old-laptop"), "{drawn}");
+        // A machine that doesn't answer is said, never drawn as idle.
+        assert!(drawn.contains("unreachable"), "{drawn}");
+        assert!(drawn.find("build-box") < drawn.find("old-laptop"));
+        let waiting = Host {
+            reachable: Some(true),
+            sessions: 2,
+            waiting: 1,
+            ..Host::default()
+        };
+        assert_eq!(waiting.note().0, "1 waiting on you");
+        assert_eq!(Host::default().note().0, "connecting…");
+        // A pane too narrow for them keeps the racks and leaves machines out.
+        view.width = 40;
+        assert!(!text(&paint(&view)).contains("old-laptop"));
     }
 
     #[test]

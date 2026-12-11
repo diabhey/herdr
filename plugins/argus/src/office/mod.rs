@@ -42,6 +42,8 @@ pub struct Scene<'a> {
     /// The floor opened to fill the screen.
     pub zoom: Option<usize>,
     pub racks: &'a [Rack],
+    /// Saved remote machines, for the far end of the server room.
+    pub hosts: &'a [basement::Host],
     /// Why Docker can't be read, when it can't.
     pub docker_trouble: Option<&'a str>,
     pub docker_context: &'a str,
@@ -234,6 +236,7 @@ impl Office {
         let view = basement::View {
             width: area.width as i32,
             racks: scene.racks,
+            hosts: scene.hosts,
             trouble: scene.docker_trouble,
             context: scene.docker_context,
             waiting: &waiting,
@@ -466,6 +469,7 @@ id = "codex"
             floor: 1,
             zoom: None,
             racks: &[],
+            hosts: &[],
             docker_trouble: None,
             docker_context: "default",
             strays: &[],

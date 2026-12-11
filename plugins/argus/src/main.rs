@@ -1083,6 +1083,37 @@ pub struct ServerRoom<'a> {
     pub context: &'a str,
 }
 
+/// The saved remote machines on one line: a light, the name, what it is doing.
+fn machines_line(hosts: &[office::basement::Host]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        " remote machines  ",
+        Style::new().fg(theme::SUBDUED),
+    )];
+    for host in hosts {
+        let (note, _) = host.note();
+        let light = match host.reachable {
+            Some(true) if host.waiting > 0 => theme::WARN,
+            Some(true) => theme::ACCENT,
+            Some(false) => theme::DANGER,
+            None => theme::SUBDUED,
+        };
+        spans.push(Span::styled("● ", Style::new().fg(light)));
+        spans.push(Span::styled(
+            host.name.clone(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {note}   "),
+            Style::new().fg(if host.reachable == Some(false) {
+                theme::DANGER
+            } else {
+                theme::SUBDUED
+            }),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// The building picture, from what the board knows.
 fn draw_building(
     frame: &mut Frame,
@@ -1105,6 +1136,7 @@ fn draw_building(
             (folder, request.command.clone())
         })
         .collect();
+    let hosts = board.hosts();
     let scene = Scene {
         building: &board.building,
         sessions: &sessions,
@@ -1112,6 +1144,7 @@ fn draw_building(
         floor: board.selected_floor(),
         zoom: board.zoom(),
         racks: room.racks,
+        hosts: &hosts,
         docker_trouble: room.trouble,
         docker_context: room.context,
         strays: &strays,
@@ -1287,7 +1320,19 @@ impl App {
                     launcher.draw(frame, body);
                 }
             }
-            Screen::Docker => self.workspace.draw(frame, body),
+            Screen::Docker => {
+                // Remote machines head the server room; Docker has the rest.
+                let hosts = self.board.hosts();
+                let [machines, docker] = Layout::vertical([
+                    Constraint::Length(u16::from(!hosts.is_empty())),
+                    Constraint::Min(0),
+                ])
+                .areas(body);
+                if !hosts.is_empty() {
+                    frame.render_widget(Paragraph::new(machines_line(&hosts)), machines);
+                }
+                self.workspace.draw(frame, docker);
+            }
             Screen::Boardroom => {
                 let books = boardroom::Books {
                     placed: &self.placed,

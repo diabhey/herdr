@@ -654,6 +654,28 @@ impl Board {
             .collect()
     }
 
+    /// Saved remote machines as the server room shows them, by name.
+    pub fn hosts(&self) -> Vec<crate::office::basement::Host> {
+        self.remotes
+            .values()
+            .map(|remote| {
+                let agents = remote.agents.as_deref().unwrap_or_default();
+                let count = |status: Status| agents.iter().filter(|a| a.status == status).count();
+                crate::office::basement::Host {
+                    name: remote.label.clone(),
+                    reachable: match (&remote.error, &remote.agents) {
+                        (Some(_), _) => Some(false),
+                        (None, Some(_)) => Some(true),
+                        (None, None) => None,
+                    },
+                    sessions: agents.len(),
+                    working: count(Status::Working),
+                    waiting: count(Status::Blocked),
+                }
+            })
+            .collect()
+    }
+
     /// A local session is working, so money is being spent now.
     pub fn anyone_working(&self) -> bool {
         self.lanes
