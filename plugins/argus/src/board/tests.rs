@@ -1355,6 +1355,10 @@ fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
     board.key(KeyCode::Down);
     assert_eq!(board.selected_floor(), 1);
     assert_eq!(board.selected_pane(), None);
+    // You stay there while the office refreshes around you.
+    board.tick(1001);
+    board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1002);
+    assert_eq!(board.selected_floor(), 1);
     assert_eq!(board.key(KeyCode::Enter), Outcome::Docker);
     // Down again is the machine's level, at its first desk.
     board.key(KeyCode::Down);

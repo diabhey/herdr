@@ -769,10 +769,11 @@ impl Board {
             .map(|index| self.lanes[index].clone())
             .collect();
         let entries = self.entries();
-        let still_there = self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| entries.iter().any(|entry| self.entry_is(entry, selected)));
+        // The server room is a place to stand, not a row of the list.
+        let still_there = self.selected.as_ref().is_some_and(|selected| {
+            *selected == Selected::ServerRoom
+                || entries.iter().any(|entry| self.entry_is(entry, selected))
+        });
         if !still_there || !self.pinned {
             self.selected = self
                 .most_urgent(&entries)
