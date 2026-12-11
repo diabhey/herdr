@@ -1,13 +1,23 @@
 #!/bin/sh
 # Plugin action → show argus.
 #
-#   board          A quick-look popup that closes once you jump to an agent.
-#   office/docker  The one pinned argus, on that screen. A running argus is
+#   board          A quick-look popup that closes once you inspect a session.
+#   office, docker, boardroom
+#                  The one pinned argus, on that screen. A running argus is
 #                  brought back instead of opening another tab; without one,
 #                  argus starts in a space of its own called "argus".
+#   home           What herdr runs when it starts: the office, unless a file
+#                  called `no-home` is in the plugin config folder.
 set -eu
 herdr="${HERDR_BIN_PATH:-herdr}"
 screen="$1"
+
+if [ "$screen" = home ]; then
+    if [ -e "${HERDR_PLUGIN_CONFIG_DIR:-/nonexistent}/no-home" ]; then
+        exit 0
+    fi
+    screen=office
+fi
 
 if [ "$screen" = board ]; then
     "$herdr" plugin pane open --plugin "$HERDR_PLUGIN_ID" --entrypoint board

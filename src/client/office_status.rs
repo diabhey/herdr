@@ -1,5 +1,6 @@
-//! Reads the argus office's cash for the sidebar's office row. The office is a game
-//! inside the argus plugin; it saves `office.json` in the plugin's state directory.
+//! Reads the dollar figure for the sidebar's office row. The argus plugin writes
+//! `office.json` in its state directory; `cash` there is what its sessions spent
+//! today at API list prices.
 //!
 //! The file is read on this thread every couple of seconds, never while rendering.
 

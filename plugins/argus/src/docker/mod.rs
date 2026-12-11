@@ -34,6 +34,8 @@ enum Step {
 }
 
 const CONFIRM_GUARD: Duration = Duration::from_millis(400);
+/// How often the containers and their load are read while another screen shows.
+const WATCH_BEAT: Duration = Duration::from_secs(6);
 
 pub struct Operation {
     label: String,
@@ -479,9 +481,43 @@ impl App {
         }));
     }
 
+    /// Every container as a rack, with its load when stats have come in.
+    /// This is what the office's basement shows from every screen.
+    pub fn racks(&self) -> Vec<Rack> {
+        self.inventories[Resource::Containers as usize]
+            .items
+            .iter()
+            .map(|item| Rack {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                project: item.project.clone(),
+                state: item.state.clone(),
+                cpu: self
+                    .stats
+                    .latest([item.id.as_str()])
+                    .map(|sample| sample.cpu),
+            })
+            .collect()
+    }
+
+    /// Why the containers can't be listed, when they can't. An engine that
+    /// doesn't answer is not the same as an engine with nothing running.
+    pub fn trouble(&self) -> Option<&str> {
+        self.inventories[Resource::Containers as usize]
+            .error
+            .as_deref()
+            .map(|error| error.lines().next().unwrap_or(error))
+    }
+
     pub fn tick(&mut self, visible: bool) -> bool {
         let now = Instant::now();
         let mut changed = false;
+        // Off screen the server room is still watched, at a slower beat.
+        let beat = if visible {
+            Duration::from_secs(2)
+        } else {
+            WATCH_BEAT
+        };
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::List(resource, result) => {
@@ -549,7 +585,7 @@ impl App {
                 }
                 Message::Stats(result) => {
                     self.stats_loading = false;
-                    self.next_stats = now + Duration::from_secs(2);
+                    self.next_stats = now + beat;
                     if let Ok(samples) = result {
                         self.stats.record(samples, now);
                     }
@@ -575,6 +611,19 @@ impl App {
         }
 
         if !visible {
+            // The office's basement needs the containers and their load.
+            if !self.stats_loading && self.next_stats <= now {
+                self.stats_loading = true;
+                let engine = self.engine.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Message::Stats(stats::poll(&engine)));
+                });
+            }
+            if self.next_list <= now && !self.inventories[Resource::Containers as usize].loading {
+                self.next_list = now + WATCH_BEAT;
+                self.request_list(Resource::Containers);
+            }
             return changed;
         }
         if !self.stats_loading && self.next_stats <= now {

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Event hook: append one JSON line per agent status change, pane move or pane
-# close. Lines carry the server socket so sessions sharing this state dir stay
-# apart.
+# Event hook: append one JSON line per session status change, pane move or
+# pane close. Lines carry the server socket so herdr servers sharing this
+# state dir stay apart. Then hand the event to argus, when it is built.
 set -eu
 journal="${HERDR_PLUGIN_STATE_DIR:?}/journal.jsonl"
 socket=$(printf '%s' "${HERDR_SOCKET_PATH:-}" | sed 's/\\/\\\\/g; s/"/\\"/g')
@@ -35,3 +35,14 @@ if [ -f "$journal" ] && [ "$(wc -c < "$journal")" -gt 1048576 ]; then
     mv -f "$journal" "$journal.1"
 fi
 printf '%s\n' "$line" >> "$journal"
+
+# The journal is written: let the next hook have it.
+rmdir "$lock" 2>/dev/null || true
+trap - EXIT
+
+# argus plays the floor's sound when a session is done or waiting, and clears
+# a closed pane's place at the server-room door. It never fails the hook.
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$root/target/release/argus" ]; then
+    "$root/target/release/argus" hook >/dev/null 2>&1 || true
+fi

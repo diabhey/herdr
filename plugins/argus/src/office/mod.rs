@@ -1,1355 +1,591 @@
-//! The office: argus's first screen. Your coding agents are the staff of a
-//! company that grows from a garage to a penthouse; working agents earn cash
-//! to spend on desks and furniture. The agent board sits beside the room, and
-//! the shop, growth and trophy panels open in its place.
+//! The office: argus's first screen, and the one place to watch.
 //!
-//! A terminal port of Agent Office by Stefan Dirkse (MIT):
-//! https://github.com/sdirkse/herdr-agent-office
+//! The building is drawn as a cutaway: a strip for every floor, the ground
+//! floor lowest, the server room in the basement under them all and the board
+//! room on top. Every session has a desk on its floor, with the agents it has
+//! started beside it. `z` opens one floor to fill the screen.
+//!
+//! The pixel art descends from Agent Office by Stefan Dirkse (MIT, see
+//! `LICENSE-agent-office`): https://github.com/sdirkse/herdr-agent-office
 
-pub mod agent;
+pub mod basement;
+pub mod boardroom;
 mod canvas;
-pub mod catalog;
-pub mod credits;
-pub mod engine;
-pub mod journal;
+pub mod floor;
+pub mod launch;
 mod paint;
-mod people;
-mod room;
 pub mod server_room;
+pub mod session;
 pub mod snapshot;
 mod time;
 
-use agent::Agent;
-use catalog::{
-    ACHIEVEMENTS, DESK_ITEMS, FLOOR_ITEMS, Item, Kind, STYLES, Style as Look, WALL_ITEMS,
-};
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-use engine::{Engine, Piece, now_ms};
-use paint::View;
-use people::{FloorSpot, Scene, floor_spots};
+use crate::boardroom::report::Summary;
+use crate::building::Building;
+use crate::docker::Rack;
+use crate::sessions::spend::money;
+use floor::Plan;
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use room::{Desk, Grid, ROOM_W};
-use std::time::{Duration, Instant};
+use session::{Door, Occupant};
 
-/// The board (or a panel) beside the room gets at least this much.
-const SIDE_MIN: u16 = 46;
-const ORANGE: Color = Color::Rgb(0xf0, 0x9a, 0x4a);
-const GREEN: Color = Color::Rgb(0x7b, 0xd8, 0x8f);
-const YELLOW: Color = Color::Rgb(0xff, 0xd1, 0x66);
-const MUTED: Color = Color::DarkGray;
+/// A floor in the building view: a wall of two rows and a row of pods.
+const STRIP_ROWS: u16 = ((floor::STRIP_WALL + floor::POD_H) / 2) as u16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel {
-    Shop,
-    Growth,
-    Awards,
+/// Everything the office draws, gathered by the app each frame.
+pub struct Scene<'a> {
+    pub building: &'a Building,
+    /// Every session on this machine, each with its floor.
+    pub sessions: &'a [Occupant],
+    /// The selected session's pane.
+    pub selected: Option<&'a str>,
+    /// The floor the selection is on. `building.floors.len()` is the basement.
+    pub floor: usize,
+    /// The floor opened to fill the screen.
+    pub zoom: Option<usize>,
+    pub racks: &'a [Rack],
+    /// Why Docker can't be read, when it can't.
+    pub docker_trouble: Option<&'a str>,
+    pub docker_context: &'a str,
+    /// Door requests from panes that aren't sessions here: name and command.
+    pub strays: &'a [(String, String)],
+    /// What was spent, once the transcripts have been read.
+    pub books: Option<&'a Summary>,
+    /// What the board room says about money made.
+    pub made: &'a str,
+    /// Whether new sessions can be started (the building file is sound).
+    pub can_start: bool,
+    pub now: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Desk,
-    Floor,
-    Office,
+/// What a click landed on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Session(String),
+    /// The empty desk on a floor.
+    NewSession(usize),
+    Floor(usize),
+    Basement,
+    Boardroom,
 }
 
-const TABS: [(Tab, &str); 3] = [
-    (Tab::Desk, "Desk"),
-    (Tab::Floor, "Floor"),
-    (Tab::Office, "Office"),
-];
-
-#[derive(Clone, Copy, Debug)]
-enum Row {
-    Buy(&'static Item),
-    Stored(u64),
-    Arrange,
-    Style(&'static Look),
+/// Where a floor was drawn: into `target`, `skip` rows of it cut off at the top.
+struct Drawn {
+    target: Rect,
+    skip: i32,
+    plan: Plan,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Mode {
-    Browse,
-    /// Buying a desk item: pick the desks to put it on.
-    PickDesk(&'static str),
-    /// A piece follows the keys or the pointer until it is put down. `uid` is
-    /// set for a piece that already exists (from storage, or being moved).
-    Place {
-        item: String,
-        uid: Option<u64>,
-        x: i32,
-        y: i32,
-    },
-    /// Moving placed pieces around, or putting them in storage.
-    Arrange {
-        selected: Option<u64>,
-    },
-}
-
-/// What a click in the room asks argus to do.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Ask {
-    Stay,
-    /// Focus this local agent pane.
-    Jump(String),
-    /// A vacant desk: open a tab for a new agent.
-    NewTab,
-}
-
+#[derive(Default)]
 pub struct Office {
-    pub engine: Engine,
-    pub scene: Scene,
-    pub agents: Vec<Agent>,
-    /// False while another argus runs the office: this one only watches.
-    pub owner: bool,
-    /// The pane selected on the board; its desk lights up.
-    pub highlight: Option<String>,
-    pub panel: Option<Panel>,
-    tab: Tab,
-    selected: usize,
-    pub mode: Mode,
-    cursor: usize,
-    /// First room row shown, when the room is taller than the screen.
+    /// Animation frame.
+    pub frame: u64,
+    /// Rows scrolled, when a floor or the building is taller than the screen.
     scroll: i32,
-    notice: Option<(String, Instant)>,
-    raise_armed: bool,
-    /// Where the room was last drawn.
-    room_area: Rect,
-    panel_width: u16,
-    drag: Option<u64>,
+    /// What was shown last, so a change of view starts unscrolled.
+    shown: Option<usize>,
+    area: Rect,
+    hits: Vec<(Rect, Hit)>,
 }
 
-/// What the room looks like right now: its desks, depth, walls and spots.
-pub struct Plan {
-    pub desks: usize,
-    pub depth: i32,
-    pub grid: Grid,
-    pub spots: Vec<FloorSpot>,
+fn plural(count: usize, one: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {one}s")
+    }
+}
+
+/// The floor's sessions in desk order. The order never follows status, so
+/// nobody changes desks when they start or stop working.
+fn on_floor(sessions: &[Occupant], floor: usize) -> Vec<&Occupant> {
+    let mut found: Vec<&Occupant> = sessions
+        .iter()
+        .filter(|session| session.floor == floor)
+        .collect();
+    found.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+    found
+}
+
+fn floor_summary(sessions: &[&Occupant], spent: Option<f64>) -> String {
+    let agents: usize = sessions.iter().map(|session| session.team.len()).sum();
+    let mut parts = vec![plural(sessions.len(), "session")];
+    if agents > 0 {
+        parts.push(format!("{} at work", plural(agents, "agent")));
+    }
+    if let Some(spent) = spent.filter(|spent| *spent >= 0.005) {
+        parts.push(format!("{} today", money(spent)));
+    }
+    parts.join(" · ")
 }
 
 impl Office {
-    pub fn new(engine: Engine, owner: bool) -> Office {
-        Office {
-            engine,
-            scene: Scene::new(now_ms() as u64),
-            agents: Vec::new(),
-            owner,
-            highlight: None,
-            panel: None,
-            tab: Tab::Desk,
-            selected: 0,
-            mode: Mode::Browse,
-            cursor: 0,
-            scroll: 0,
-            notice: None,
-            raise_armed: false,
-            room_area: Rect::default(),
-            panel_width: SIDE_MIN,
-            drag: None,
-        }
-    }
-
-    pub fn notify(&mut self, text: impl Into<String>) {
-        self.notice = Some((text.into(), Instant::now()));
-    }
-
-    pub fn plan(&self) -> Plan {
-        let highest = self.engine.state.desks.values().copied().max();
-        let highest = highest.max(self.engine.state.desk_items.keys().copied().max());
-        let (desks, depth) = room::size(self.engine.level().depth, highest);
-        let pieces: Vec<&Piece> = self.engine.placed().collect();
-        let grid = Grid::new(depth, desks, &pieces);
-        let spots = floor_spots(&pieces, &grid, depth);
-        Plan {
-            desks,
-            depth,
-            grid,
-            spots,
-        }
-    }
-
     /// One animation frame.
-    pub fn frame(&mut self) {
-        let plan = self.plan();
-        self.scene.step(
-            &self.agents,
-            &self.engine.state.desks,
-            &plan.grid,
-            &plan.spots,
-        );
+    pub fn tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
     }
 
-    pub fn set_agents(&mut self, agents: Vec<Agent>) {
-        self.agents = agents;
-        if self.owner {
-            self.engine.assign_desks(&self.agents);
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        self.area.contains(Position::new(column, row))
+    }
+
+    pub fn hit(&self, column: u16, row: u16) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(Position::new(column, row)))
+            .map(|(_, hit)| hit.clone())
+    }
+
+    pub fn wheel(&mut self, delta: i32) {
+        self.scroll = (self.scroll + delta * 2).max(0);
+    }
+
+    pub fn page(&mut self, delta: i32) {
+        self.scroll = (self.scroll + delta * 8).max(0);
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, scene: &Scene) {
+        self.area = area;
+        self.hits.clear();
+        if area.width < floor::MIN_WIDTH as u16 || area.height < 4 {
+            return;
         }
-    }
-
-    /// Something is open that takes the keys: a panel, or placing a piece.
-    pub fn wants_keys(&self) -> bool {
-        self.mode != Mode::Browse || self.panel.is_some()
-    }
-
-    /// The office's own keys, free on the board: s shop, u growth, t trophies.
-    pub fn hotkey(&mut self, code: KeyCode) -> bool {
-        let panel = match code {
-            KeyCode::Char('s') => Panel::Shop,
-            KeyCode::Char('u') => Panel::Growth,
-            KeyCode::Char('t') => Panel::Awards,
-            _ => return false,
-        };
-        self.toggle(panel);
-        true
-    }
-
-    // ---------- drawing ----------
-
-    /// Draws the office into `area`. Returns where the board goes, unless a
-    /// panel is open there.
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect) -> Option<Rect> {
-        let [stats, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(4)]).areas(area);
-        self.draw_stats(frame, stats);
-        let side = SIDE_MIN.max(body.width.saturating_sub(ROOM_W as u16 + 1));
-        let room_width = body.width.saturating_sub(side + 1);
-        let [room_column, _, side] = Layout::horizontal([
-            Constraint::Length(room_width),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(body);
-        let [room_area, footer] =
-            Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(room_column);
-        if room_width > 0 {
-            self.draw_room(frame, room_area);
-            self.draw_footer(frame, footer);
+        if self.shown != scene.zoom {
+            self.shown = scene.zoom;
+            self.scroll = 0;
         }
-        if self.panel.is_some() {
-            frame.render_widget(Clear, side);
-            self.panel_width = side.width;
-            self.draw_panel(frame, side);
-            None
+        // The server room stays in view under whatever is above it.
+        let basement_rows = if area.height >= basement::ROWS + STRIP_ROWS {
+            basement::ROWS
         } else {
-            Some(side)
-        }
-    }
-
-    fn draw_stats(&self, frame: &mut Frame, area: Rect) {
-        let engine = &self.engine;
-        let per_second = engine.per_second(&self.agents);
-        let mut stats = vec![
-            Span::styled(" CASH ", Style::new().fg(MUTED)),
-            Span::styled(
-                catalog::money(engine.state.cash),
-                Style::new().fg(GREEN).bold(),
-            ),
-            Span::styled(
-                format!(" +{}/s", rate_text(per_second)),
-                Style::new().fg(MUTED),
-            ),
-            Span::raw("   "),
-            Span::styled("◆ ", Style::new().fg(MUTED)),
-            Span::styled(
-                format!("{:.2}", engine.credits()),
-                Style::new().fg(Color::Rgb(0x9a, 0xb8, 0xff)).bold(),
-            ),
-        ];
-        match engine.credits_since {
-            Some(since) => stats.push(Span::styled(
-                format!(" API costs saved since {}", time::date_text(since)),
-                Style::new().fg(MUTED),
-            )),
-            None => stats.push(Span::styled(" counting…", Style::new().fg(MUTED))),
-        }
-        if engine.state.company.rounds > 0 {
-            stats.push(Span::styled(
-                format!("   income ×{}", engine.multiplier()),
-                Style::new().fg(ORANGE),
-            ));
-        }
-        if !self.owner {
-            stats.push(Span::styled(
-                "   watching: another argus runs the office",
-                Style::new().fg(YELLOW),
-            ));
-        }
-
-        let ready = engine.growth_ready();
-        let growth = format!(
-            " {} · {}{} ",
-            engine.level().name,
-            catalog::stage_name(engine.state.company.rounds),
-            if ready { " ●" } else { "" }
-        );
-        let button = |key: &str, label: String, on: bool, lit: bool| {
-            let style = if on {
-                Style::new().fg(Color::Black).bg(YELLOW)
-            } else if lit {
-                Style::new().fg(GREEN).add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().fg(Color::Gray)
-            };
-            vec![
-                Span::styled(key.to_string(), Style::new().fg(MUTED)),
-                Span::styled(label, style),
-                Span::raw(" "),
-            ]
+            0
         };
-        let mut right = Vec::new();
-        right.extend(button(
-            "s",
-            " Shop ".into(),
-            self.panel == Some(Panel::Shop),
-            false,
-        ));
-        right.extend(button(
-            "u",
-            growth,
-            self.panel == Some(Panel::Growth),
-            ready,
-        ));
-        right.extend(button(
-            "t",
-            " Trophies ".into(),
-            self.panel == Some(Panel::Awards),
-            false,
-        ));
-        let [left, right_area] = Layout::horizontal([
-            Constraint::Min(10),
-            Constraint::Length(Line::from(right.clone()).width() as u16),
+        // The board room sits on top of the building when every floor still
+        // gets a strip; an opened floor has the screen to itself.
+        let strips = scene.building.floors.len().clamp(1, 2) as u16;
+        let top_rows = if scene.zoom.is_none()
+            && basement_rows > 0
+            && area.height >= basement_rows + boardroom::STRIP_ROWS + STRIP_ROWS * strips
+        {
+            boardroom::STRIP_ROWS
+        } else {
+            0
+        };
+        let [top, above, below] = Layout::vertical([
+            Constraint::Length(top_rows),
+            Constraint::Min(0),
+            Constraint::Length(basement_rows),
         ])
         .areas(area);
-        frame.render_widget(Line::from(stats), left);
-        frame.render_widget(Line::from(right), right_area);
-    }
-
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        if let Some((text, at)) = &self.notice
-            && at.elapsed() < Duration::from_secs(5)
+        if basement_rows > 0 {
+            self.draw_basement(frame, below, scene);
+        }
+        if top_rows > 0 {
+            let view = boardroom::Strip {
+                width: top.width as i32,
+                books: scene.books,
+                made: scene.made,
+                live: scene
+                    .sessions
+                    .iter()
+                    .any(|session| session.status == session::Status::Working),
+                frame: self.frame,
+            };
+            boardroom::strip(&view).blit(frame.buffer_mut(), top, 0);
+            self.hits.push((top, Hit::Boardroom));
+        }
+        match scene
+            .zoom
+            .filter(|floor| *floor < scene.building.floors.len())
         {
-            frame.render_widget(
-                Line::styled(format!(" {text}"), Style::new().fg(YELLOW)),
-                area,
-            );
-            return;
+            Some(floor) => self.draw_floor(frame, above, scene, floor),
+            None => self.draw_building(frame, above, scene),
         }
-        let hints: &[(&str, &str)] = match (&self.mode, self.panel) {
-            (Mode::PickDesk(_), _) => &[("←↑↓→", "desk"), ("⏎", "put it here"), ("esc", "done")],
-            (Mode::Place { .. }, _) => &[
-                ("←↑↓→/mouse", "move"),
-                ("⏎/click", "put it down"),
-                ("esc", "cancel"),
-            ],
-            (Mode::Arrange { .. }, _) => &[
-                ("tab", "next"),
-                ("←↑↓→/drag", "move"),
-                ("x", "store"),
-                ("esc", "done"),
-            ],
-            (Mode::Browse, Some(Panel::Shop)) => &[
-                ("↑↓", "item"),
-                ("←→", "tab"),
-                ("⏎", "buy"),
-                ("esc", "board"),
-            ],
-            (Mode::Browse, Some(Panel::Growth)) => &[("⏎", "move / raise"), ("esc", "board")],
-            (Mode::Browse, Some(Panel::Awards)) => &[("esc", "board")],
-            (Mode::Browse, None) => &[
-                ("click", "go to agent"),
-                ("s", "shop"),
-                ("u", "growth"),
-                ("t", "trophies"),
-            ],
-        };
-        let mut spans = vec![Span::raw(" ")];
-        for (key, what) in hints {
-            spans.push(Span::styled(*key, Style::new().fg(Color::Gray).bold()));
-            spans.push(Span::styled(format!(" {what}  "), Style::new().fg(MUTED)));
-        }
-        frame.render_widget(Line::from(spans), area);
     }
 
-    fn draw_room(&mut self, frame: &mut Frame, area: Rect) {
-        let plan = self.plan();
-        let rows = (plan.depth + 1) / 2;
-        let max_scroll = (rows - area.height as i32).max(0);
-        self.scroll = self.scroll.clamp(0, max_scroll);
-        let (ghost_item, ghost) = match &self.mode {
-            Mode::Place { item, uid, x, y } => {
-                let others: Vec<&Piece> = self
-                    .engine
-                    .placed()
-                    .filter(|piece| Some(piece.uid) != *uid)
-                    .collect();
-                let fits = room::fits(
-                    item,
-                    *x,
-                    *y,
-                    plan.depth,
-                    room::desk_rows_end(plan.desks),
-                    self.engine.level().garage,
-                    &others,
-                );
-                (Some(item.clone()), Some((*x, *y, fits)))
+    fn draw_basement(&mut self, frame: &mut Frame, area: Rect, scene: &Scene) {
+        let mut waiting: Vec<(String, String, i64)> = scene
+            .sessions
+            .iter()
+            .filter_map(|session| match &session.door {
+                Door::Asking { command, since } => {
+                    Some((session.name.clone(), command.clone(), *since))
+                }
+                _ => None,
+            })
+            .collect();
+        waiting.sort_by_key(|(_, _, since)| *since);
+        let mut waiting: Vec<(String, String)> = waiting
+            .into_iter()
+            .map(|(name, command, _)| (name, command))
+            .collect();
+        waiting.extend(scene.strays.iter().cloned());
+        let inside: Vec<String> = scene
+            .sessions
+            .iter()
+            .filter(|session| session.door == Door::Inside)
+            .map(|session| session.name.clone())
+            .collect();
+        let view = basement::View {
+            width: area.width as i32,
+            racks: scene.racks,
+            trouble: scene.docker_trouble,
+            context: scene.docker_context,
+            waiting: &waiting,
+            inside: &inside,
+            rule: scene.building.server_room.access,
+            focused: scene.floor >= scene.building.floors.len(),
+            frame: self.frame,
+        };
+        basement::paint(&view).blit(frame.buffer_mut(), area, 0);
+        self.hits.push((area, Hit::Basement));
+    }
+
+    /// Every floor as a strip, the ground floor lowest. The floors share the
+    /// height there is, the top floor taking what doesn't divide; a building
+    /// too tall for the screen scrolls.
+    fn draw_building(&mut self, frame: &mut Frame, area: Rect, scene: &Scene) {
+        let floors = scene.building.floors.len();
+        let room = area.height as i32;
+        let strip_rows = (room / floors.max(1) as i32).max(STRIP_ROWS as i32);
+        let extra = (room - floors as i32 * strip_rows).max(0);
+        let content = floors as i32 * strip_rows + extra;
+        let rows_of = |floor: usize| strip_rows + if floor + 1 == floors { extra } else { 0 };
+        // Strip `n` from the top is floor `floors - 1 - n`.
+        let top_of = |floor: usize| {
+            if floor + 1 == floors {
+                0
+            } else {
+                (floors - 1 - floor) as i32 * strip_rows + extra
             }
-            _ => (None, None),
         };
-        let placing = match &self.mode {
-            Mode::PickDesk(id) => catalog::item_by_id(id),
-            _ => None,
-        };
-        let cursor = match placing {
-            Some(_) => Some(self.cursor),
-            None => self
-                .highlight
-                .as_ref()
-                .and_then(|pane| self.engine.state.desks.get(pane).copied()),
-        };
-        let selected = match &self.mode {
-            Mode::Arrange { selected } => *selected,
-            Mode::Place { uid, .. } => *uid,
-            _ => None,
-        };
-        let view = View {
-            engine: &self.engine,
-            agents: &self.agents,
-            scene: &self.scene,
-            spots: &plan.spots,
-            desks: plan.desks,
-            depth: plan.depth,
-            cursor,
-            placing,
-            ghost: ghost_item
-                .as_deref()
-                .zip(ghost)
-                .map(|(item, (x, y, fits))| (item, x, y, fits)),
-            selected,
+        // Keep the floor with the selection in view when they don't all fit.
+        let focused = scene.floor.min(floors.saturating_sub(1));
+        if top_of(focused) < self.scroll {
+            self.scroll = top_of(focused);
+        } else if top_of(focused) + rows_of(focused) > self.scroll + room {
+            self.scroll = top_of(focused) + rows_of(focused) - room;
+        }
+        self.scroll = self.scroll.clamp(0, (content - room).max(0));
+        let clock = time::local_clock();
+        for floor in (0..floors).rev() {
+            let top = top_of(floor) - self.scroll;
+            if top + rows_of(floor) <= 0 || top >= room {
+                continue;
+            }
+            let sessions = on_floor(scene.sessions, floor);
+            let spent = scene
+                .books
+                .and_then(|books| books.floors.get(floor).copied());
+            let summary = floor_summary(&sessions, spent);
+            let plan = Plan::fit(area.width as i32, rows_of(floor) * 2);
+            let can_start = scene.can_start && !scene.building.harnesses_on(floor).is_empty();
+            let view = paint::View {
+                plan,
+                level: &Building::level(floor),
+                name: &scene.building.floors[floor].name,
+                style: floor,
+                sessions: &sessions,
+                selected: scene.selected,
+                focused: scene.floor == floor,
+                summary: &summary,
+                can_start,
+                frame: self.frame,
+                now: scene.now,
+                clock,
+            };
+            let canvas = paint::paint(&view);
+            // A strip cut off at the top or bottom shows the rows that fit.
+            let skip = (-top).max(0);
+            let y = area.y as i32 + top.max(0);
+            let rows = (rows_of(floor) - skip).min(area.bottom() as i32 - y);
+            if rows <= 0 {
+                continue;
+            }
+            let target = Rect::new(area.x, y as u16, area.width, rows as u16);
+            canvas.blit(frame.buffer_mut(), target, skip);
+            self.hits.push((target, Hit::Floor(floor)));
+            let drawn = Drawn { target, skip, plan };
+            self.pod_hits(drawn, &sessions, can_start, floor);
+        }
+    }
+
+    /// One floor, filling the screen: each session's pod has room under its
+    /// desk for what it was asked and what its agents are doing.
+    fn draw_floor(&mut self, frame: &mut Frame, area: Rect, scene: &Scene, floor: usize) {
+        let sessions = on_floor(scene.sessions, floor);
+        let can_start = scene.can_start && !scene.building.harnesses_on(floor).is_empty();
+        let pods = sessions.len() + usize::from(can_start);
+        let plan = Plan::full(area.width as i32, pods, area.height as i32 * 2);
+        let rows = plan.depth / 2;
+        self.scroll = self.scroll.clamp(0, (rows - area.height as i32).max(0));
+        // Follow the selection onto the screen.
+        if let Some(index) = sessions
+            .iter()
+            .position(|session| scene.selected == Some(session.pane_id.as_str()))
+        {
+            let (_, y, _, h) = plan.pod(index).bounds();
+            let (top, bottom) = (y / 2, (y + h) / 2);
+            if top < self.scroll {
+                self.scroll = top.saturating_sub(1).max(0);
+            } else if bottom > self.scroll + area.height as i32 {
+                self.scroll = bottom - area.height as i32;
+            }
+        }
+        let spent = scene
+            .books
+            .and_then(|books| books.floors.get(floor).copied());
+        let summary = floor_summary(&sessions, spent);
+        let view = paint::View {
+            plan,
+            level: &Building::level(floor),
+            name: &scene.building.floors[floor].name,
+            style: floor,
+            sessions: &sessions,
+            selected: scene.selected,
+            focused: true,
+            summary: &summary,
+            can_start,
+            frame: self.frame,
+            now: scene.now,
             clock: time::local_clock(),
         };
-        let canvas = paint::paint(&view);
-        let width = (ROOM_W as u16).min(area.width);
-        let height = area.height.min(rows as u16);
-        let target = Rect::new(area.x, area.y, width, height);
-        canvas.blit(frame.buffer_mut(), target, self.scroll);
-        self.room_area = target;
-        if max_scroll > 0 {
-            let note = format!(" ↕ {}/{} ", self.scroll, max_scroll);
-            frame.render_widget(
-                Line::styled(note.clone(), Style::new().fg(Color::Black).bg(Color::Gray)),
-                Rect::new(
-                    target.right().saturating_sub(note.len() as u16 + 1),
-                    target.y,
-                    note.len() as u16,
-                    1,
-                ),
-            );
-        }
-    }
-
-    fn rows(&self) -> Vec<Row> {
-        match self.tab {
-            Tab::Desk => DESK_ITEMS.iter().map(Row::Buy).collect(),
-            Tab::Floor => {
-                let mut rows: Vec<Row> = FLOOR_ITEMS.iter().map(Row::Buy).collect();
-                rows.extend(
-                    self.engine
-                        .stored()
-                        .filter(|piece| !room::is_wall(&piece.item))
-                        .map(|piece| Row::Stored(piece.uid)),
-                );
-                if self.engine.placed().next().is_some() {
-                    rows.push(Row::Arrange);
-                }
-                rows
-            }
-            Tab::Office => {
-                let mut rows: Vec<Row> = WALL_ITEMS.iter().map(Row::Buy).collect();
-                rows.extend(
-                    self.engine
-                        .stored()
-                        .filter(|piece| room::is_wall(&piece.item))
-                        .map(|piece| Row::Stored(piece.uid)),
-                );
-                rows.extend(STYLES.iter().map(Row::Style));
-                rows
-            }
-        }
-    }
-
-    fn draw_panel(&self, frame: &mut Frame, area: Rect) {
-        let (title, lines, focus) = match self.panel {
-            Some(Panel::Shop) => {
-                let (lines, focus) = self.shop_lines();
-                (" 🛒 Shop ", lines, focus)
-            }
-            Some(Panel::Growth) => (
-                " 📈 Growth ",
-                self.growth_lines(area.width.saturating_sub(4)),
-                0,
-            ),
-            _ => (" 🏆 Achievements ", self.award_lines(), 0),
+        paint::paint(&view).blit(frame.buffer_mut(), area, self.scroll);
+        self.hits.push((area, Hit::Floor(floor)));
+        let drawn = Drawn {
+            target: area,
+            skip: self.scroll,
+            plan,
         };
-        let block = Block::new()
-            .borders(Borders::ALL)
-            .border_style(Style::new().fg(MUTED))
-            .title(Span::styled(title, Style::new().bold()))
-            .style(Style::new().bg(Color::Rgb(0x22, 0x24, 0x30)));
-        let inner_height = area.height.saturating_sub(2) as usize;
-        let offset = focus.saturating_sub(inner_height.saturating_sub(5));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .wrap(Wrap { trim: false })
-                .scroll((offset as u16, 0)),
-            area,
-        );
+        self.pod_hits(drawn, &sessions, can_start, floor);
     }
 
-    fn shop_lines(&self) -> (Vec<Line<'static>>, usize) {
-        let engine = &self.engine;
-        let mut lines = Vec::new();
-        let mut tabs = vec![Span::raw(" ")];
-        for (tab, name) in TABS {
-            let style = if tab == self.tab {
-                Style::new().fg(Color::Black).bg(ORANGE).bold()
-            } else {
-                Style::new().fg(Color::Gray)
-            };
-            tabs.push(Span::styled(format!(" {name} "), style));
-            tabs.push(Span::raw(" "));
-        }
-        lines.push(Line::from(tabs));
-        lines.push(Line::raw(""));
-        let mut focus = 0;
-        for (n, row) in self.rows().into_iter().enumerate() {
-            let chosen = n == self.selected;
-            if chosen {
-                focus = lines.len();
-            }
-            let marker = if chosen { "▸ " } else { "  " };
-            let (name, price, about, effect, available) = match row {
-                Row::Buy(item) => {
-                    let owned = match item.kind {
-                        Kind::Floor | Kind::Wall => {
-                            format!(" {}/{}", engine.owned(item.id), item.max)
-                        }
-                        _ => String::new(),
-                    };
-                    let affordable = engine.can_afford(item.price, item.credits);
-                    let room_left = match item.kind {
-                        Kind::Floor | Kind::Wall => engine.owned(item.id) < item.max,
-                        _ => true,
-                    };
-                    (
-                        format!(
-                            "{}{}",
-                            item.name,
-                            if item.max > 1 { owned } else { String::new() }
-                        ),
-                        catalog::price_text(item.price, item.credits),
-                        item.about.to_string(),
-                        item.effect.to_string(),
-                        affordable && room_left,
-                    )
-                }
-                Row::Stored(uid) => {
-                    let name = engine
-                        .state
-                        .floor
-                        .iter()
-                        .find(|piece| piece.uid == uid)
-                        .and_then(|piece| catalog::item_by_id(&piece.item))
-                        .map_or("Piece", |item| item.name);
-                    (
-                        format!("{name} (stored)"),
-                        "free".into(),
-                        "Put it back in the room.".into(),
-                        String::new(),
-                        true,
-                    )
-                }
-                Row::Arrange => (
-                    "Arrange furniture".into(),
-                    String::new(),
-                    "Move pieces around, or store them.".into(),
-                    String::new(),
-                    true,
-                ),
-                Row::Style(look) => {
-                    let (price, available) = if !engine.can_style() {
-                        ("—".into(), false)
-                    } else if engine.style_in_use(look.id) {
-                        ("in use".into(), true)
-                    } else if engine.owns_style(look.id) {
-                        ("owned".into(), true)
-                    } else {
-                        (
-                            catalog::price_text(look.price, false),
-                            engine.can_afford(look.price, false),
-                        )
-                    };
-                    let about = if engine.can_style() {
-                        "Bought once, switch back any time.".into()
-                    } else {
-                        "Not in the garage.".into()
-                    };
-                    (
-                        look.name.to_string(),
-                        price,
-                        about,
-                        String::new(),
-                        available,
-                    )
-                }
-            };
-            let name_style = match (chosen, available) {
-                (true, _) => Style::new().fg(YELLOW).bold(),
-                (false, true) => Style::new().fg(Color::White),
-                (false, false) => Style::new().fg(MUTED),
-            };
-            let width = (self.panel_width as usize).saturating_sub(4);
-            let gap = width.saturating_sub(
-                marker.chars().count() + name.chars().count() + price.chars().count(),
-            );
-            lines.push(Line::from(vec![
-                Span::styled(marker, Style::new().fg(YELLOW)),
-                Span::styled(name, name_style),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(
-                    price,
-                    if available {
-                        Style::new().fg(GREEN)
-                    } else {
-                        Style::new().fg(MUTED)
-                    },
-                ),
-            ]));
-            lines.push(Line::styled(
-                format!("  {about}"),
-                Style::new().fg(Color::Gray),
-            ));
-            if !effect.is_empty() {
-                lines.push(Line::styled(format!("  {effect}"), Style::new().fg(ORANGE)));
-            }
-        }
-        (lines, focus)
-    }
-
-    fn growth_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let engine = &self.engine;
-        let company = &engine.state.company;
-        let mut lines = vec![
-            Line::styled(
-                format!(
-                    " {} · {}",
-                    engine.level().name,
-                    catalog::stage_name(company.rounds)
-                ),
-                Style::new().bold(),
-            ),
-            Line::styled(
-                format!(" {}", engine.level().about),
-                Style::new().fg(Color::Gray),
-            ),
-        ];
-        if company.rounds > 0 {
-            lines.push(Line::styled(
-                format!(" Income ×{} from funding", engine.multiplier()),
-                Style::new().fg(ORANGE),
-            ));
-        }
-        lines.push(Line::raw(""));
-        let (heading, about, action, ready) = match (engine.next_level(), engine.next_round()) {
-            (Some(next), _) => (
-                format!(" Next: {}", next.name),
-                next.about.to_string(),
-                format!("⏎ Move to the {}", next.name),
-                engine.can_move(),
-            ),
-            (None, Some(_)) => (
-                " Raise a funding round".to_string(),
-                "Start over in the garage with +50% income for good.".to_string(),
-                if self.raise_armed {
-                    "⏎ again: raise now".into()
-                } else {
-                    "⏎ Raise".into()
-                },
-                engine.can_raise(),
-            ),
-            (None, None) => {
-                lines.push(Line::styled(
-                    " You rang the bell.",
-                    Style::new().fg(GREEN).bold(),
-                ));
-                lines.push(Line::styled(
-                    " There is nothing left to raise.",
-                    Style::new().fg(Color::Gray),
-                ));
-                return lines;
+    /// Click targets for the pods of a floor that was just drawn.
+    fn pod_hits(&mut self, drawn: Drawn, sessions: &[&Occupant], can_start: bool, floor: usize) {
+        let Drawn { target, skip, plan } = drawn;
+        let seats = paint::seats(&plan, sessions.len(), can_start);
+        let mut add = |index: usize, hit: Hit| {
+            let (x, y, w, h) = plan.pod(index).bounds();
+            let top = target.y as i32 + y / 2 - skip;
+            let bottom = top + h / 2;
+            let rect = Rect::new(
+                target.x.saturating_add(x.max(0) as u16),
+                top.max(target.y as i32) as u16,
+                w as u16,
+                (bottom - top.max(target.y as i32)).max(0) as u16,
+            )
+            .intersection(target);
+            if !rect.is_empty() {
+                self.hits.push((rect, hit));
             }
         };
-        lines.push(Line::styled(heading, Style::new().fg(YELLOW).bold()));
-        lines.push(Line::styled(
-            format!(" {about}"),
-            Style::new().fg(Color::Gray),
-        ));
-        lines.push(Line::raw(""));
-        let bar_width = width.saturating_sub(22).max(8) as usize;
-        for goal in engine.next_goals() {
-            let (have, need) = engine.progress(goal);
-            let done = have >= need;
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if done { " ✓ " } else { " · " },
-                    Style::new().fg(if done { GREEN } else { MUTED }),
-                ),
-                Span::raw(goal.label()),
-            ]));
-            let filled = ((have / need).min(1.0) * bar_width as f64).round() as usize;
-            let amount = match goal {
-                catalog::Goal::Earned(_) => format!(
-                    "{} / {}",
-                    paint::short_money(have.min(need)),
-                    catalog::whole_money(need)
-                ),
-                _ => format!("{} / {}", have.min(need) as u64, need as u64),
-            };
-            lines.push(Line::from(vec![
-                Span::raw("   "),
-                Span::styled(
-                    "█".repeat(filled),
-                    Style::new().fg(if done { GREEN } else { ORANGE }),
-                ),
-                Span::styled("░".repeat(bar_width - filled), Style::new().fg(MUTED)),
-                Span::styled(format!(" {amount}"), Style::new().fg(Color::Gray)),
-            ]));
+        for (index, session) in sessions.iter().take(seats.shown).enumerate() {
+            add(index, Hit::Session(session.pane_id.clone()));
         }
-        lines.push(Line::raw(""));
-        if self.raise_armed {
-            for text in [
-                " Raising starts the company over:",
-                " cash, desk upgrades, furniture and the",
-                " office go. Spent credits come back.",
-                " Every round adds +50% income for good.",
-            ] {
-                lines.push(Line::styled(text, Style::new().fg(YELLOW)));
-            }
-            lines.push(Line::raw(""));
+        if let Some(index) = seats.empty {
+            add(index, Hit::NewSession(floor));
         }
-        let style = if ready {
-            Style::new().fg(Color::Black).bg(GREEN).bold()
-        } else {
-            Style::new().fg(MUTED)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(format!(" {action} "), style),
-        ]));
-        lines
-    }
-
-    fn award_lines(&self) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        for (n, award) in ACHIEVEMENTS.iter().enumerate() {
-            match self.engine.raised_at(n as u32 + 1) {
-                Some(at) => {
-                    lines.push(Line::styled(
-                        format!(" {} {}", award.icon, award.title),
-                        Style::new().bold(),
-                    ));
-                    lines.push(Line::styled(
-                        format!("    {}", award.about),
-                        Style::new().fg(Color::Gray),
-                    ));
-                    lines.push(Line::styled(
-                        format!("    +50% income for good · {}", time::date_text(at)),
-                        Style::new().fg(ORANGE),
-                    ));
-                }
-                None => {
-                    lines.push(Line::styled(" 🔒 ???", Style::new().fg(MUTED)));
-                }
-            }
-            lines.push(Line::raw(""));
-        }
-        lines
-    }
-
-    // ---------- input ----------
-
-    /// Keys while a panel is open or a piece is being placed.
-    pub fn key(&mut self, key: KeyEvent) {
-        match self.mode.clone() {
-            Mode::PickDesk(id) => return self.key_pick_desk(key, id),
-            Mode::Place { .. } => return self.key_place(key),
-            Mode::Arrange { selected } => return self.key_arrange(key, selected),
-            Mode::Browse => {}
-        }
-        if self.hotkey(key.code) {
-            return;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.panel = None;
-                self.raise_armed = false;
-            }
-            KeyCode::PageDown => self.scroll += 8,
-            KeyCode::PageUp => self.scroll -= 8,
-            _ => match self.panel {
-                Some(Panel::Shop) => self.key_shop(key),
-                Some(Panel::Growth) => self.key_growth(key),
-                _ => {}
-            },
-        }
-    }
-
-    fn toggle(&mut self, panel: Panel) {
-        self.raise_armed = false;
-        if !self.owner {
-            self.panel = None;
-            return self.notify("Another argus runs the office. Shop and grow from there.");
-        }
-        self.panel = if self.panel == Some(panel) {
-            None
-        } else {
-            Some(panel)
-        };
-    }
-
-    fn move_cursor(&mut self, code: KeyCode) -> bool {
-        let desks = self.plan().desks;
-        let per_row = room::DESKS_PER_ROW as usize;
-        let cursor = self.cursor;
-        self.cursor = match code {
-            KeyCode::Left | KeyCode::Char('h') => cursor.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => (cursor + 1).min(desks - 1),
-            KeyCode::Up | KeyCode::Char('k') => cursor.checked_sub(per_row).unwrap_or(cursor),
-            KeyCode::Down | KeyCode::Char('j') => {
-                if cursor + per_row < desks {
-                    cursor + per_row
-                } else {
-                    cursor
-                }
-            }
-            _ => return false,
-        };
-        self.scroll_to(Desk::at(self.cursor).y);
-        true
-    }
-
-    fn scroll_to(&mut self, y: i32) {
-        let row = y / 2;
-        let height = self.room_area.height as i32;
-        if height == 0 {
-            return;
-        }
-        if row - 3 < self.scroll {
-            self.scroll = (row - 3).max(0);
-        } else if row + 8 > self.scroll + height {
-            self.scroll = row + 8 - height;
-        }
-    }
-
-    /// Follow the board: keep the selected agent's desk in view.
-    pub fn show_pane(&mut self, pane: &str) {
-        if let Some(desk) = self.engine.state.desks.get(pane).copied() {
-            self.scroll_to(Desk::at(desk).y);
-        }
-    }
-
-    fn open_desk(&self, desk: usize) -> Ask {
-        match self.engine.agent_at(desk) {
-            Some(pane) => Ask::Jump(pane.to_string()),
-            None => Ask::NewTab,
-        }
-    }
-
-    fn key_shop(&mut self, key: KeyEvent) {
-        let rows = self.rows();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.selected = (self.selected + 1).min(rows.len().saturating_sub(1))
-            }
-            KeyCode::Left
-            | KeyCode::Right
-            | KeyCode::Tab
-            | KeyCode::Char('h')
-            | KeyCode::Char('l') => {
-                let at = TABS
-                    .iter()
-                    .position(|(tab, _)| *tab == self.tab)
-                    .unwrap_or(0);
-                let step = if matches!(key.code, KeyCode::Left | KeyCode::Char('h')) {
-                    TABS.len() - 1
-                } else {
-                    1
-                };
-                self.tab = TABS[(at + step) % TABS.len()].0;
-                self.selected = 0;
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(row) = rows.get(self.selected).copied() {
-                    self.choose(row);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn choose(&mut self, row: Row) {
-        let engine = &mut self.engine;
-        match row {
-            Row::Buy(item) if item.kind == Kind::Desk => {
-                if !engine.can_afford(item.price, item.credits) {
-                    return self.notify(format!(
-                        "{} costs {}.",
-                        item.name,
-                        catalog::price_text(item.price, item.credits)
-                    ));
-                }
-                self.mode = Mode::PickDesk(item.id);
-                self.notify(format!("Pick a desk for the {}.", item.name.to_lowercase()));
-            }
-            Row::Buy(item) => {
-                if engine.owned(item.id) >= item.max {
-                    return self.notify(format!(
-                        "The office has all the {} it can hold.",
-                        item.name.to_lowercase()
-                    ));
-                }
-                if !engine.can_afford(item.price, item.credits) {
-                    return self.notify(format!(
-                        "{} costs {}.",
-                        item.name,
-                        catalog::price_text(item.price, item.credits)
-                    ));
-                }
-                self.start_placing(item.id.to_string(), None);
-            }
-            Row::Stored(uid) => {
-                if let Some(item) = engine
-                    .state
-                    .floor
-                    .iter()
-                    .find(|piece| piece.uid == uid)
-                    .map(|piece| piece.item.clone())
-                {
-                    self.start_placing(item, Some(uid));
-                }
-            }
-            Row::Arrange => {
-                self.mode = Mode::Arrange {
-                    selected: engine.placed().next().map(|piece| piece.uid),
-                };
-            }
-            Row::Style(look) => {
-                if !engine.can_style() {
-                    return self.notify("The garage stays a garage. Styles come with the Loft.");
-                }
-                if !engine.use_style(look.id) {
-                    self.notify(format!(
-                        "{} costs {}.",
-                        look.name,
-                        catalog::price_text(look.price, false)
-                    ));
-                }
-            }
-        }
-    }
-
-    fn start_placing(&mut self, item: String, uid: Option<u64>) {
-        let plan = self.plan();
-        let others: Vec<&Piece> = self
-            .engine
-            .placed()
-            .filter(|piece| Some(piece.uid) != uid)
-            .collect();
-        let place = room::free_place(
-            &item,
-            plan.depth,
-            room::desk_rows_end(plan.desks),
-            self.engine.level().garage,
-            &others,
-        );
-        let Some((x, y)) = place else {
-            return self.notify("There's no room left for that. Store something first.");
-        };
-        self.scroll_to(y);
-        self.mode = Mode::Place { item, uid, x, y };
-    }
-
-    fn key_pick_desk(&mut self, key: KeyEvent, id: &'static str) {
-        if self.move_cursor(key.code) {
-            return;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Browse,
-            KeyCode::Enter | KeyCode::Char(' ') => self.put_on_desk(id, self.cursor),
-            _ => {}
-        }
-    }
-
-    fn put_on_desk(&mut self, id: &str, desk: usize) {
-        let Some(item) = catalog::item_by_id(id) else {
-            return;
-        };
-        if !self.engine.fits_desk(item, desk) {
-            self.notify(format!(
-                "That desk has all the {} it can take.",
-                item.name.to_lowercase()
-            ));
-        } else if !self.engine.buy_desk_item(item, desk) {
-            self.notify(format!(
-                "Out of money: {} costs {}.",
-                item.name,
-                catalog::price_text(item.price, item.credits)
-            ));
-            self.mode = Mode::Browse;
-        } else {
-            self.notify(format!(
-                "{} bought. Pick another desk, or esc when done.",
-                item.name
-            ));
-        }
-    }
-
-    fn key_place(&mut self, key: KeyEvent) {
-        let Mode::Place { item, uid, x, y } = self.mode.clone() else {
-            return;
-        };
-        let wall = room::is_wall(&item);
-        let (dx, dy) = match key.code {
-            KeyCode::Left | KeyCode::Char('h') => (-2, 0),
-            KeyCode::Right | KeyCode::Char('l') => (2, 0),
-            KeyCode::Up | KeyCode::Char('k') if !wall => (0, -1),
-            KeyCode::Down | KeyCode::Char('j') if !wall => (0, 1),
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.mode = Mode::Browse;
-                return;
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                self.put_down();
-                return;
-            }
-            _ => return,
-        };
-        let depth = self.plan().depth;
-        let (x, y) = ((x + dx).clamp(0, ROOM_W - 1), (y + dy).clamp(0, depth - 1));
-        self.scroll_to(y);
-        self.mode = Mode::Place { item, uid, x, y };
-    }
-
-    fn put_down(&mut self) {
-        let Mode::Place { item, uid, x, y } = self.mode.clone() else {
-            return;
-        };
-        let plan = self.plan();
-        let others: Vec<&Piece> = self
-            .engine
-            .placed()
-            .filter(|piece| Some(piece.uid) != uid)
-            .collect();
-        if !room::fits(
-            &item,
-            x,
-            y,
-            plan.depth,
-            room::desk_rows_end(plan.desks),
-            self.engine.level().garage,
-            &others,
-        ) {
-            return self.notify("It doesn't fit there.");
-        }
-        match uid {
-            Some(uid) => {
-                self.engine.move_piece(uid, x, y);
-                self.mode = match self.mode {
-                    Mode::Place { .. } if self.panel.is_none() => Mode::Arrange {
-                        selected: Some(uid),
-                    },
-                    _ => Mode::Browse,
-                };
-            }
-            None => {
-                let Some(found) = catalog::item_by_id(&item) else {
-                    return;
-                };
-                if self.engine.buy_piece(found, x, y) {
-                    self.notify(format!("{} placed.", found.name));
-                } else {
-                    self.notify(format!(
-                        "Out of money: {} costs {}.",
-                        found.name,
-                        catalog::price_text(found.price, found.credits)
-                    ));
-                }
-                self.mode = Mode::Browse;
-            }
-        }
-    }
-
-    fn key_arrange(&mut self, key: KeyEvent, selected: Option<u64>) {
-        let placed: Vec<u64> = self.engine.placed().map(|piece| piece.uid).collect();
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.mode = Mode::Browse,
-            KeyCode::Tab | KeyCode::Char('n') => {
-                let at = selected.and_then(|uid| placed.iter().position(|p| *p == uid));
-                let next = at.map_or(0, |at| (at + 1) % placed.len().max(1));
-                self.mode = Mode::Arrange {
-                    selected: placed.get(next).copied(),
-                };
-            }
-            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
-                if let Some(uid) = selected {
-                    self.engine.store_piece(uid);
-                    self.notify("Stored. Find it in the shop to put it back.");
-                    let rest: Vec<u64> = self.engine.placed().map(|piece| piece.uid).collect();
-                    self.mode = Mode::Arrange {
-                        selected: rest.first().copied(),
-                    };
-                }
-            }
-            code => {
-                let Some(uid) = selected else {
-                    return;
-                };
-                let (dx, dy) = match code {
-                    KeyCode::Left | KeyCode::Char('h') => (-2, 0),
-                    KeyCode::Right | KeyCode::Char('l') => (2, 0),
-                    KeyCode::Up | KeyCode::Char('k') => (0, -1),
-                    KeyCode::Down | KeyCode::Char('j') => (0, 1),
-                    _ => return,
-                };
-                self.nudge(uid, dx, dy);
-            }
-        }
-    }
-
-    /// Moves a placed piece if it fits there.
-    fn nudge(&mut self, uid: u64, dx: i32, dy: i32) {
-        let Some(piece) = self
-            .engine
-            .state
-            .floor
-            .iter()
-            .find(|piece| piece.uid == uid)
-            .cloned()
-        else {
-            return;
-        };
-        let (dx, dy) = if room::is_wall(&piece.item) {
-            (dx, 0)
-        } else {
-            (dx, dy)
-        };
-        self.move_to(uid, piece.x + dx, piece.y + dy);
-    }
-
-    fn move_to(&mut self, uid: u64, x: i32, y: i32) {
-        let Some(piece) = self
-            .engine
-            .state
-            .floor
-            .iter()
-            .find(|piece| piece.uid == uid)
-            .cloned()
-        else {
-            return;
-        };
-        let y = if room::is_wall(&piece.item) {
-            piece.y
-        } else {
-            y
-        };
-        let plan = self.plan();
-        let others: Vec<&Piece> = self
-            .engine
-            .placed()
-            .filter(|other| other.uid != uid)
-            .collect();
-        if room::fits(
-            &piece.item,
-            x,
-            y,
-            plan.depth,
-            room::desk_rows_end(plan.desks),
-            self.engine.level().garage,
-            &others,
-        ) {
-            self.engine.move_piece(uid, x, y);
-            self.scroll_to(y);
-        }
-    }
-
-    fn key_growth(&mut self, key: KeyEvent) {
-        if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-            return;
-        }
-        let now = now_ms();
-        if self.engine.next_level().is_some() {
-            if self.engine.move_up(now) {
-                self.scene.clear();
-                self.notify(format!(
-                    "Moving day! Welcome to the {}.",
-                    self.engine.level().name
-                ));
-            } else {
-                self.notify("Not yet: meet the goals first.");
-            }
-            return;
-        }
-        if !self.engine.can_raise() {
-            return self.notify("Not yet: meet the goal first.");
-        }
-        if !self.raise_armed {
-            self.raise_armed = true;
-            return;
-        }
-        self.raise_armed = false;
-        if self.engine.raise(now) {
-            self.scene.clear();
-            let round = catalog::stage_name(self.engine.state.company.rounds);
-            self.notify(format!(
-                "{round} raised! Back to the garage, with income ×{} for good.",
-                self.engine.multiplier()
-            ));
-        }
-    }
-
-    // ---------- mouse ----------
-
-    /// The room pixel under a terminal cell, if it is on the room.
-    fn room_pixel(&self, column: u16, row: u16) -> Option<(i32, i32)> {
-        let area = self.room_area;
-        if column < area.x || row < area.y || column >= area.right() || row >= area.bottom() {
-            return None;
-        }
-        Some((
-            (column - area.x) as i32,
-            (row - area.y) as i32 * 2 + self.scroll * 2 + 1,
-        ))
-    }
-
-    /// Is this cell on the room?
-    pub fn contains(&self, column: u16, row: u16) -> bool {
-        self.room_area.contains(Position::new(column, row))
-    }
-
-    pub fn mouse(&mut self, mouse: MouseEvent) -> Ask {
-        match mouse.kind {
-            MouseEventKind::ScrollDown => self.scroll += 2,
-            MouseEventKind::ScrollUp => self.scroll -= 2,
-            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
-                self.pointer(mouse.column, mouse.row)
-            }
-            MouseEventKind::Down(MouseButton::Left) => return self.click(mouse.column, mouse.row),
-            MouseEventKind::Up(MouseButton::Left) => self.drag = None,
-            _ => {}
-        }
-        Ask::Stay
-    }
-
-    fn pointer(&mut self, column: u16, row: u16) {
-        let Some((x, y)) = self.room_pixel(column, row) else {
-            return;
-        };
-        match self.mode.clone() {
-            Mode::Place { item, uid, .. } => {
-                let shape = room::shape(&item);
-                let y = if room::is_wall(&item) {
-                    room::wall_y(&item)
-                } else {
-                    y - shape.h / 2
-                };
-                self.mode = Mode::Place {
-                    x: x - shape.w / 2,
-                    y,
-                    item,
-                    uid,
-                };
-            }
-            Mode::Arrange { .. } => {
-                if let Some(uid) = self.drag
-                    && let Some(piece) = self
-                        .engine
-                        .state
-                        .floor
-                        .iter()
-                        .find(|piece| piece.uid == uid)
-                        .cloned()
-                {
-                    let shape = room::shape(&piece.item);
-                    self.move_to(uid, x - shape.w / 2, y - shape.h / 2);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn click(&mut self, column: u16, row: u16) -> Ask {
-        let Some((x, y)) = self.room_pixel(column, row) else {
-            return Ask::Stay;
-        };
-        match self.mode.clone() {
-            Mode::Place { .. } => {
-                self.pointer(column, row);
-                self.put_down();
-            }
-            Mode::Arrange { .. } => {
-                let hit = self
-                    .engine
-                    .placed()
-                    .filter(|piece| {
-                        let (px, py, w, h) = room::piece_rect(piece);
-                        x >= px && x < px + w && y >= py - 1 && y < py + h + 1
-                    })
-                    .map(|piece| piece.uid)
-                    .last();
-                if hit.is_some() {
-                    self.mode = Mode::Arrange { selected: hit };
-                    self.drag = hit;
-                }
-            }
-            Mode::PickDesk(id) => {
-                if let Some(desk) = self.desk_at(x, y) {
-                    self.cursor = desk;
-                    self.put_on_desk(id, desk);
-                }
-            }
-            Mode::Browse => {
-                let person = self
-                    .scene
-                    .people
-                    .iter()
-                    .find(|(_, person)| {
-                        (x - person.x).abs() <= 1 && y >= person.y - 5 && y <= person.y + 1
-                    })
-                    .map(|(pane, _)| pane.clone());
-                if let Some(pane) = person {
-                    return Ask::Jump(pane);
-                }
-                if let Some(desk) = self.desk_at(x, y) {
-                    return self.open_desk(desk);
-                }
-            }
-        }
-        Ask::Stay
-    }
-
-    fn desk_at(&self, x: i32, y: i32) -> Option<usize> {
-        (0..self.plan().desks).find(|desk| {
-            let (bx, by, w, h) = Desk::at(*desk).bounds();
-            x >= bx && x < bx + w && y >= by && y < by + h
-        })
     }
 }
 
-fn rate_text(per_second: f64) -> String {
-    if per_second >= 1.0 {
-        format!("${per_second:.2}")
-    } else {
-        format!("${per_second:.3}")
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::building::parse;
+    use ratatui::backend::TestBackend;
+    use session::{Status, member, occupant};
+    use std::path::Path;
+
+    const TWO_FLOORS: &str = r#"
+name = "HQ"
+[[floors]]
+id = "personal"
+name = "Personal"
+roots = ["~/code"]
+[[floors]]
+id = "work"
+name = "Work"
+roots = ["~/work"]
+[[harnesses]]
+id = "codex"
+"#;
+
+    fn sessions() -> Vec<Occupant> {
+        let mut herdr = occupant("w1:p1", Status::Working);
+        herdr.name = "herdr".into();
+        herdr.team = vec![member("a", "Explore", 0)];
+        let mut shop = occupant("w2:p1", Status::Blocked);
+        shop.name = "storefront".into();
+        shop.floor = 1;
+        vec![herdr, shop]
+    }
+
+    fn draw(office: &mut Office, scene: &Scene, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| office.draw(frame, frame.area(), scene))
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// $1.25 spent today on the first floor, $41.25 over the week.
+    fn books() -> &'static Summary {
+        static BOOKS: std::sync::OnceLock<Summary> = std::sync::OnceLock::new();
+        BOOKS.get_or_init(|| Summary {
+            today: 1.25,
+            week: 41.25,
+            floors: vec![0.0, 1.25],
+            days: vec![0.0; crate::boardroom::report::STRIP_DAYS],
+            ..Summary::default()
+        })
+    }
+
+    fn scene<'a>(building: &'a Building, sessions: &'a [Occupant]) -> Scene<'a> {
+        Scene {
+            building,
+            sessions,
+            selected: Some("w2:p1"),
+            floor: 1,
+            zoom: None,
+            racks: &[],
+            docker_trouble: None,
+            docker_context: "default",
+            strays: &[],
+            books: Some(books()),
+            made: "made: nothing recorded yet",
+            can_start: true,
+            now: 1_000,
+        }
+    }
+
+    #[test]
+    fn the_building_stacks_its_floors_over_the_server_room() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let sessions = sessions();
+        let mut office = Office::default();
+        let drawn = draw(&mut office, &scene(&building, &sessions), 100, 40);
+        let line = |needle: &str| {
+            drawn
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is not drawn:\n{drawn}"))
+        };
+        // Top to bottom: the board room, the first floor, the ground floor,
+        // the basement.
+        assert!(line(" $  Board room ") < line(" 1  Work "));
+        assert!(drawn.contains("$1.25 today · $41.25 in 7 days"), "{drawn}");
+        assert!(drawn.contains("made: nothing recorded yet"), "{drawn}");
+        assert!(line(" 1  Work ") < line(" G  Personal "));
+        assert!(line(" G  Personal ") < line(" B  Server room "));
+        assert!(line("storefront") < line(" G  Personal "));
+        assert!(line("herdr") > line(" G  Personal "));
+        assert!(drawn.contains("◌ waiting on you"), "{drawn}");
+        assert!(drawn.contains("∿ working · 1 agent"), "{drawn}");
+        assert!(drawn.contains("1 session · 1 agent at work"), "{drawn}");
+        // Each floor says what it spent today, once it spent anything.
+        assert!(drawn.contains("1 session · $1.25 today"), "{drawn}");
+        assert!(drawn.contains("+ new session"), "{drawn}");
+
+        // A pane too short for the board room and every floor leaves it out;
+        // it is still a screen of its own.
+        let drawn = draw(&mut office, &scene(&building, &sessions), 100, 30);
+        assert!(!drawn.contains(" $  Board room "), "{drawn}");
+        assert!(drawn.contains(" 1  Work "), "{drawn}");
+        // Before the transcripts are read nothing is said to be zero.
+        let mut unread = scene(&building, &sessions);
+        unread.books = None;
+        let drawn = draw(&mut office, &unread, 100, 40);
+        assert!(drawn.contains("reading the transcripts…"), "{drawn}");
+        assert!(!drawn.contains("$0.00"), "{drawn}");
+    }
+
+    #[test]
+    fn clicks_land_on_sessions_empty_desks_floors_and_the_basement() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let sessions = sessions();
+        let mut office = Office::default();
+        let drawn = draw(&mut office, &scene(&building, &sessions), 100, 40);
+        // The cell just inside where `needle` starts.
+        let find = |needle: &str| {
+            let (row, line) = drawn
+                .lines()
+                .enumerate()
+                .find(|(_, line)| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is not drawn"));
+            let column = line[..line.find(needle).expect("found")].chars().count();
+            (column as u16 + 1, row as u16)
+        };
+        let (x, y) = find("storefront");
+        assert_eq!(office.hit(x, y), Some(Hit::Session("w2:p1".into())));
+        let (x, y) = find("herdr");
+        assert_eq!(office.hit(x, y), Some(Hit::Session("w1:p1".into())));
+        let (x, y) = find(" G  Personal ");
+        assert_eq!(office.hit(x, y), Some(Hit::Floor(0)));
+        let (x, y) = find(" B  Server room ");
+        assert_eq!(office.hit(x, y), Some(Hit::Basement));
+        let (x, y) = find(" $  Board room ");
+        assert_eq!(office.hit(x, y), Some(Hit::Boardroom));
+        let new_desks: Vec<_> = drawn
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("+ new session"))
+            .map(|(row, line)| {
+                let column = line[..line.find("+ new session").expect("found")]
+                    .chars()
+                    .count();
+                office.hit(column as u16 + 1, row as u16)
+            })
+            .collect();
+        assert_eq!(
+            new_desks,
+            [Some(Hit::NewSession(1)), Some(Hit::NewSession(0))]
+        );
+    }
+
+    #[test]
+    fn a_floor_opened_fills_the_screen_and_keeps_the_server_room_below() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let sessions = sessions();
+        let mut office = Office::default();
+        let mut scene = scene(&building, &sessions);
+        scene.zoom = Some(1);
+        let drawn = draw(&mut office, &scene, 100, 40);
+        assert!(drawn.contains(" 1  Work "), "{drawn}");
+        assert!(!drawn.contains(" G  Personal "), "{drawn}");
+        assert!(drawn.contains(" B  Server room "), "{drawn}");
+        assert!(drawn.contains("1 session · $1.25 today"), "{drawn}");
+        assert!(!drawn.contains(" $  Board room "), "{drawn}");
+    }
+
+    #[test]
+    fn a_building_taller_than_the_screen_keeps_the_selected_floor_in_view() {
+        let text = (0..6)
+            .map(|n| {
+                format!("[[floors]]\nid = \"f{n}\"\nname = \"Floor {n}\"\nroots = [\"/r{n}\"]\n")
+            })
+            .collect::<String>()
+            + "[[harnesses]]\nid = \"codex\"\n";
+        let building = parse(&text, Path::new("/home/me")).expect("parses");
+        let mut office = Office::default();
+        let mut scene = scene(&building, &[]);
+        scene.selected = None;
+        for floor in [5, 0, 3] {
+            scene.floor = floor;
+            let drawn = draw(&mut office, &scene, 100, 30);
+            assert!(
+                drawn.contains(&format!(" {}  Floor {floor} ", Building::level(floor))),
+                "floor {floor}:\n{drawn}"
+            );
+            assert!(drawn.contains(" B  Server room "), "{drawn}");
+        }
     }
 }

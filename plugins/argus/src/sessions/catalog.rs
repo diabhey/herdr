@@ -1,8 +1,9 @@
 //! Finds transcripts on disk and summarises each one from its head and tail,
 //! so a scan never reads a whole file. Summaries are cached by size.
 
+use super::evidence::Evidence;
 use super::parse::Parser;
-use super::{Kind, Meta, Provider, Session};
+use super::{Kind, Meta, Provider, Session, says_something};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -14,15 +15,6 @@ const HEAD_BYTES: u64 = 1024 * 1024;
 /// How far back from the end to look for the latest prompt, nearest first.
 /// Claude also rewrites its generated title inside the first window.
 const PROMPT_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
-
-/// Whether a prompt tells you what the session is about: not a slash command,
-/// a wrapped command output, or a one-word reply like `exit` or `yes`.
-fn says_something(prompt: &str) -> bool {
-    let prompt = prompt.trim();
-    !prompt.starts_with('/')
-        && !prompt.starts_with('<')
-        && prompt.split_whitespace().nth(1).is_some()
-}
 
 pub struct Catalog {
     home: PathBuf,
@@ -161,14 +153,21 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     let mut tail_meta = Meta::default();
     let mut last_prompt = None;
+    let mut evidence = Evidence::default();
     // Long tool output can bury the last prompt, so look further back until
     // one turns up. The title only needs the first, nearest window.
     for (step, window) in PROMPT_WINDOWS.into_iter().enumerate() {
         let mut parser = Parser::new(provider, None);
         let mut meta = Meta::default();
+        // The widest window read is the one that reaches the last ask, so its
+        // evidence is the one that counts.
+        evidence = Evidence::default();
         for line in lines(path, len.saturating_sub(window), window) {
             let mut events = Vec::new();
             parser.line(&line, &mut meta, &mut events);
+            for event in &events {
+                evidence.observe(event);
+            }
             if let Some(prompt) = events
                 .iter()
                 .rev()
@@ -201,6 +200,7 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
         project,
         size: 0,
         profile: String::new(),
+        evidence,
     }
 }
 

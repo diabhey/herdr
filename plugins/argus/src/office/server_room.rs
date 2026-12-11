@@ -8,7 +8,7 @@
 //! the room; clicking a rack selects its container.
 
 use super::canvas::{Canvas, Rgb};
-use super::people::hash;
+use super::paint::hash;
 use crate::docker::{Cable, EXTERNAL_END, HOST_END, Rack};
 use ratatui::prelude::*;
 use std::collections::HashMap;

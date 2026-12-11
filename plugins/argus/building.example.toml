@@ -1,0 +1,119 @@
+# The office building: which folders are on which floor, and which harnesses
+# each floor can start, under which account.
+#
+# Copy this to building.toml in the plugin config directory and edit it:
+#
+#   cp building.example.toml "$(herdr plugin config-dir argus)/building.toml"
+#
+# Or keep it anywhere and point the office at it:
+#
+#   argus load ~/dotfiles/building.toml
+#
+# A running office reads the file again whenever it changes. The file holds
+# account names and private paths, so keep it out of public repositories.
+
+name = "HQ"
+
+# Floors, bottom to top. The first is the ground floor.
+# A session is on the floor whose root is the deepest folder above it. A
+# folder under no root lands on the first floor without roots, or the ground
+# floor when every floor has them.
+
+[[floors]]
+id = "personal"
+name = "Personal"
+roots = ["~/code"]
+# The harnesses this floor has a subscription for. Leave it out and the floor
+# can start any harness in the building.
+harnesses = ["claude", "codex"]
+
+[[floors]]
+id = "work"
+name = "Work"
+roots = ["~/work"]
+harnesses = ["claude-work", "cursor"]
+# A floor can play its own sounds when a session is done or waiting on you.
+# done_sound = "~/sounds/work-done.mp3"
+# request_sound = "~/sounds/work-ask.mp3"
+# And have its own rule at the server-room door: ask, allow or deny.
+# server_room = "ask"
+
+# Harnesses. `kind` is what herdr calls the agent; it defaults to the id.
+# claude, codex, cursor, gemini, copilot and opencode know their own program.
+# Any other kind needs `command`.
+
+[[harnesses]]
+id = "claude"
+account = "you@example.com" # shown in the launcher, never sent anywhere
+plan = "Max"
+# monthly = 100   # what the plan costs a month in USD, for the board room
+
+[[harnesses]]
+id = "claude-work"
+kind = "claude"
+account = "you@work.example"
+# Environment that selects the account. `~` is your home folder.
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+
+[[harnesses]]
+id = "codex"
+account = "you@example.com"
+
+[[harnesses]]
+id = "cursor"
+account = "you@work.example"
+
+# A harness argus doesn't know:
+#
+# [[harnesses]]
+# id = "aider"
+# name = "Aider"
+# command = ["aider", "--no-auto-commits"]
+# prompt = "typed"   # "argument": the task is the last argument. A flag such
+#                    # as "-m": the task follows it. "typed": you type it in.
+
+# The server room. Sessions the office starts get a stand-in `docker` first
+# on their PATH, which asks at the door before it runs the real one.
+[server_room]
+access = "ask"      # ask: wait for you. allow: run and log. deny: refuse.
+read_only = "allow" # commands that only look: docker ps, docker logs
+grant_minutes = 0   # how long "let in" lasts. 0: until the session ends.
+wait_seconds = 90   # how long a command waits at the door before giving up
+tools = ["docker", "docker-compose"]
+
+# Prices. The board room prices what sessions use at API list prices, from a
+# built-in list of current Claude and GPT models. Add a model the list lacks,
+# or one you pay another price for. USD per million tokens.
+#
+# [[prices]]
+# model = "some-new-model"
+# input = 3.00
+# output = 15.00
+# cache_read = 0.30      # left out: a tenth of input
+# cache_write = 3.75     # left out: 1.25 times input
+# cache_write_1h = 6.00  # left out: twice input
+
+# Sounds for every floor that doesn't set its own. herdr plays its own done
+# and request sounds too. To hear only these, set `enabled = false` under
+# [ui.sound] in herdr's config.toml.
+# [sounds]
+# done = "~/sounds/done.mp3"
+# request = "~/sounds/ask.mp3"
+
+# Personas. Leave this out and you get the built-in five: builder, scout,
+# reviewer, verifier and lead. `personas = []` turns them off. Define your own
+# and they replace the built-in ones.
+#
+# A persona is a charter, not a character: what the session may touch, what
+# counts as done, and when it must stop and ask.
+#
+# [[personas]]
+# id = "migrator"
+# name = "Migrator"
+# about = "Moves one module to the new API. Old and new must agree."
+# brief = """
+# Move the module you are given to the new API. Run the old and the new code
+# on the same inputs and show that they agree. Stop and ask before you change
+# a public type."""
+# args = { claude = ["--model", "opus"], codex = ["--sandbox", "workspace-write"] }
+# server_room = "ask"

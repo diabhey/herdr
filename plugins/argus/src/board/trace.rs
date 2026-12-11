@@ -383,6 +383,7 @@ mod tests {
                 String::new()
             },
             text: text.into(),
+            call: String::new(),
         }
     }
 
@@ -398,6 +399,7 @@ mod tests {
             project: String::new(),
             size: 0,
             profile: String::new(),
+            evidence: Default::default(),
         };
         let mut trace = Trace::default();
         trace.open(Some(session));
