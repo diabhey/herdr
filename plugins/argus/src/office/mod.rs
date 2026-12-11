@@ -105,6 +105,11 @@ fn on_floor(sessions: &[Occupant], floor: usize) -> Vec<&Occupant> {
     found
 }
 
+/// The building's signs hang in the lobby: the ground floor's wall.
+fn lobby_brands(building: &Building, floor: usize) -> &[crate::building::Brand] {
+    if floor == 0 { &building.brands } else { &[] }
+}
+
 fn floor_summary(sessions: &[&Occupant], spent: Option<f64>) -> String {
     let agents: usize = sessions.iter().map(|session| session.team.len()).sum();
     let mut parts = vec![plural(sessions.len(), "session")];
@@ -189,6 +194,7 @@ impl Office {
                     .iter()
                     .any(|session| session.status == session::Status::Working),
                 frame: self.frame,
+                brands: &scene.building.brands,
             };
             boardroom::strip(&view).blit(frame.buffer_mut(), top, 0);
             self.hits.push((top, Hit::Boardroom));
@@ -292,6 +298,7 @@ impl Office {
                 frame: self.frame,
                 now: scene.now,
                 clock,
+                brands: lobby_brands(scene.building, floor),
             };
             let canvas = paint::paint(&view);
             // A strip cut off at the top or bottom shows the rows that fit.
@@ -348,6 +355,7 @@ impl Office {
             frame: self.frame,
             now: scene.now,
             clock: time::local_clock(),
+            brands: lobby_brands(scene.building, floor),
         };
         paint::paint(&view).blit(frame.buffer_mut(), area, self.scroll);
         self.hits.push((area, Hit::Floor(floor)));
@@ -397,6 +405,7 @@ mod tests {
 
     const TWO_FLOORS: &str = r#"
 name = "HQ"
+brands = ["example.com", "acme.io"]
 [[floors]]
 id = "personal"
 name = "Personal"
@@ -491,6 +500,24 @@ id = "codex"
         assert!(drawn.contains("◌ waiting on you"), "{drawn}");
         assert!(drawn.contains("∿ working · 1 agent"), "{drawn}");
         assert!(drawn.contains("1 session · 1 agent at work"), "{drawn}");
+        // The building's names hang in the lobby and in the board room, and
+        // on no other floor.
+        assert_eq!(
+            drawn.matches(" example.com   acme.io").count(),
+            2,
+            "{drawn}"
+        );
+        let lobby = drawn
+            .lines()
+            .position(|line| line.contains(" G  Personal "))
+            .expect("the lobby");
+        assert!(
+            drawn
+                .lines()
+                .nth(lobby)
+                .is_some_and(|line| line.contains(" acme.io")),
+            "{drawn}"
+        );
         // Each floor says what it spent today, once it spent anything.
         assert!(drawn.contains("1 session · $1.25 today"), "{drawn}");
         assert!(drawn.contains("+ new session"), "{drawn}");

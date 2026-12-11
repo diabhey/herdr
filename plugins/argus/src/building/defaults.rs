@@ -143,6 +143,7 @@ pub fn building(home: &Path) -> Building {
         server_room: Gate::default(),
         sounds: Sounds::default(),
         prices: Vec::new(),
+        brands: Vec::new(),
         source: None,
     }
 }

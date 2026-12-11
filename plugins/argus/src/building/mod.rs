@@ -138,6 +138,14 @@ impl Default for Gate {
     }
 }
 
+/// A name on the building's walls: yours, your company's, a product's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Brand {
+    pub name: String,
+    /// The sign's colour, when the file picks one.
+    pub color: Option<(u8, u8, u8)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sounds {
     pub done: Option<PathBuf>,
@@ -155,6 +163,8 @@ pub struct Building {
     pub sounds: Sounds,
     /// Prices the file adds to the built-in list, or replaces in it.
     pub prices: Vec<(String, Price)>,
+    /// Signs in the lobby and the board room.
+    pub brands: Vec<Brand>,
     /// The file it was read from. None for the built-in building.
     pub source: Option<PathBuf>,
 }
@@ -270,6 +280,42 @@ struct RawBuilding {
     sounds: RawSounds,
     #[serde(default)]
     prices: Vec<RawPrice>,
+    #[serde(default)]
+    brands: Vec<RawBrand>,
+}
+
+/// `"example.com"`, or `{ name = "example.com", color = "#ff5c8a" }`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawBrand {
+    Name(String),
+    Full { name: String, color: Option<String> },
+}
+
+/// The longest sign that still leaves the wall to its windows.
+const BRAND_MAX: usize = 24;
+
+fn brand_from(raw: RawBrand) -> Result<Brand> {
+    let (name, color) = match raw {
+        RawBrand::Name(name) => (name, None),
+        RawBrand::Full { name, color } => (name, color),
+    };
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > BRAND_MAX {
+        bail!("brand {name:?}: a sign is 1 to {BRAND_MAX} characters");
+    }
+    let color = match color {
+        None => None,
+        Some(text) => {
+            let hex = text.trim().trim_start_matches('#');
+            let value = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6);
+            let Some(value) = value else {
+                bail!("brand {name:?}: color {text:?} is not #rrggbb");
+            };
+            Some(((value >> 16) as u8, (value >> 8) as u8, value as u8))
+        }
+    };
+    Ok(Brand { name, color })
 }
 
 /// USD per million tokens for one model.
@@ -573,9 +619,15 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
             },
         ));
     }
+    let brands = raw
+        .brands
+        .into_iter()
+        .map(brand_from)
+        .collect::<Result<Vec<_>>>()?;
     Ok(Building {
         name: raw.name.unwrap_or_else(|| "Office".into()),
         prices,
+        brands,
         floors,
         harnesses,
         personas,
@@ -773,6 +825,35 @@ pub fn describe(building: &Building) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_can_put_names_on_the_walls() {
+        let building = building(
+            r##"
+brands = ["example.com", { name = "acme.io", color = "#ff5c8a" }]
+"##,
+        );
+        assert_eq!(
+            building.brands,
+            [
+                Brand {
+                    name: "example.com".into(),
+                    color: None
+                },
+                Brand {
+                    name: "acme.io".into(),
+                    color: Some((0xff, 0x5c, 0x8a))
+                },
+            ]
+        );
+        for bad in [
+            "brands = [\"\"]\n",
+            "brands = [\"a name far too long to hang on any wall\"]\n",
+            "brands = [{ name = \"x\", color = \"pink\" }]\n",
+        ] {
+            assert!(parse(bad, Path::new(HOME)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_file_can_say_what_plans_cost_and_price_a_model() {

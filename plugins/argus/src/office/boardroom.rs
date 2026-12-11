@@ -8,8 +8,9 @@
 //! stands by instead of showing a zero.
 
 use super::canvas::{Canvas, Rgb};
-use super::paint::truncate;
+use super::paint::{hang_brands, truncate};
 use crate::boardroom::report::{Report, STRIP_DAYS, Summary};
+use crate::building::Brand;
 use crate::sessions::spend::money;
 
 const fn c(hex: u32) -> Rgb {
@@ -63,6 +64,8 @@ pub struct Strip<'a> {
     /// A session is working, so money is being spent now.
     pub live: bool,
     pub frame: u64,
+    /// The building's signs, on the wall over the table.
+    pub brands: &'a [Brand],
 }
 
 fn carpet(canvas: &mut Canvas, top: i32) {
@@ -168,6 +171,13 @@ pub fn strip(view: &Strip) -> Canvas {
             screen_x + screen_w + 5,
             depth - 3,
             width - (screen_x + screen_w + 5) - 3,
+        );
+        hang_brands(
+            &mut canvas,
+            view.brands,
+            screen_x + screen_w + 5,
+            width - 2,
+            1,
         );
     }
     canvas.text(
@@ -504,18 +514,31 @@ mod tests {
     #[test]
     fn the_strip_says_what_was_spent_and_draws_a_bar_a_day() {
         let books = books();
+        let brands = [
+            Brand {
+                name: "example.com".into(),
+                color: None,
+            },
+            Brand {
+                name: "acme.io".into(),
+                color: Some((0xff, 0x5c, 0x8a)),
+            },
+        ];
         let view = Strip {
             width: 100,
             books: Some(&books),
             made: "made: nothing recorded yet",
             live: true,
             frame: 0,
+            brands: &brands,
         };
         let canvas = strip(&view);
         let drawn = text(&canvas, 100, STRIP_ROWS);
         assert!(drawn.contains("$  Board room"), "{drawn}");
         assert!(drawn.contains("$12.40 today · $84.10 in 7 days"), "{drawn}");
         assert!(drawn.contains("made: nothing recorded yet"), "{drawn}");
+        // The building's names hang over the table, each in its colour.
+        assert!(drawn.contains(" example.com   acme.io"), "{drawn}");
         // The peak day's bar reaches the top of the screen; an empty day
         // leaves only the baseline.
         let peak_x = 2 + 2 + (STRIP_DAYS as i32 - 3) * 3;
@@ -540,6 +563,7 @@ mod tests {
             made: "",
             live: false,
             frame: 0,
+            brands: &[],
         });
         let drawn = text(&canvas, 100, STRIP_ROWS);
         assert!(drawn.contains("reading the transcripts…"), "{drawn}");
