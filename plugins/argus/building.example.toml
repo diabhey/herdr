@@ -93,6 +93,13 @@ tools = ["docker", "docker-compose"]
 # cache_write = 3.75     # left out: 1.25 times input
 # cache_write_1h = 6.00  # left out: twice input
 
+# Signs. Names to hang in the lobby and the board room: yours, your company's,
+# a product's. A sign is up to 24 characters. Colours are optional.
+#
+# brands = ["example.com", { name = "acme.io", color = "#ff5c8a" }]
+#
+# Put `brands` above the first [[floors]] line: it is a top-level key.
+
 # Sounds for every floor that doesn't set its own. herdr plays its own done
 # and request sounds too. To hear only these, set `enabled = false` under
 # [ui.sound] in herdr's config.toml.

@@ -174,6 +174,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 | Key | In | What it does |
 | --- | --- | --- |
 | `name` | top level | The building's name |
+| `brands` | top level | Names to hang as signs in the lobby (the ground floor's wall) and the board room. A string, or `{ name = "example.com", color = "#ff5c8a" }` |
 | `id`, `name` | `[[floors]]` | The floor. Ids are lowercase letters, digits and dashes |
 | `roots` | `[[floors]]` | Folders that belong to the floor |
 | `harnesses` | `[[floors]]` | Harness ids the floor can start. Leave it out for all of them |

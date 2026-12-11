@@ -16,6 +16,7 @@
 use super::canvas::{Canvas, Rgb};
 use super::floor::{DESK_W, HUDDLE, Plan, Pod};
 use super::session::{Door, Occupant, Status};
+use crate::building::Brand;
 use crate::sessions::team::Member;
 
 const fn c(hex: u32) -> Rgb {
@@ -155,6 +156,32 @@ pub struct View<'a> {
     pub frame: u64,
     pub now: i64,
     pub clock: (u32, u32, u32),
+    /// Signs to hang on this floor's wall: the lobby has the building's.
+    pub brands: &'a [Brand],
+}
+
+/// Sign colours for brands that pick none.
+const BRAND_COLORS: [u32; 4] = [0xff7aa2, 0x5ac8fa, 0xffd166, 0x7bd88f];
+
+/// Hang the brand signs on `row`, the last one ending at `right`, as many as
+/// fit right of `left`. Returns where the leftmost sign begins.
+pub fn hang_brands(canvas: &mut Canvas, brands: &[Brand], left: i32, right: i32, row: i32) -> i32 {
+    let mut x = right;
+    for (index, brand) in brands.iter().enumerate().rev() {
+        let sign = format!(" {} ", brand.name);
+        let width = sign.chars().count() as i32;
+        if x - width < left {
+            break;
+        }
+        x -= width;
+        let color = brand.color.map_or_else(
+            || c(BRAND_COLORS[index % BRAND_COLORS.len()]),
+            |(r, g, b)| Rgb(r, g, b),
+        );
+        canvas.bold(x, row, sign, c(0x1c1c1c), Some(color));
+        x -= 1;
+    }
+    x + 1
 }
 
 pub fn paint(view: &View) -> Canvas {
@@ -260,6 +287,10 @@ fn paint_wall(canvas: &mut Canvas, style: &str, view: &View) {
         canvas.text(summary_x, summary_row, view.summary, MUTED, None);
     }
 
+    // The lobby's signs, at the right of the wall beside the floor's own.
+    let signs_right = if tall { plan.width - 1 } else { summary_x - 2 };
+    let signs_left = hang_brands(canvas, view.brands, sign_width + 4, signs_right, sign_row);
+
     // Windows along the rest of the wall.
     let (sky, night) = sky(view.clock.0);
     let frame_color = c(0xcfd6e0);
@@ -269,7 +300,8 @@ fn paint_wall(canvas: &mut Canvas, style: &str, view: &View) {
         plan.width - window_w - 3
     } else {
         summary_x - window_w - 3
-    };
+    }
+    .min(signs_left - window_w - 2);
     let mut x = first;
     while x <= last {
         canvas.rect(x, top, window_w, window_h, sky);
@@ -596,6 +628,7 @@ mod tests {
             frame: 0,
             now: 1_000,
             clock: (10, 0, 0),
+            brands: &[],
         }
     }
 
