@@ -9,9 +9,9 @@
 #   home           What herdr runs when it starts: the office, unless a file
 #                  called `no-home` is in the plugin config folder.
 #
-# The office key is also the way back. Pressed from a terminal it shows the
-# office and remembers that terminal. Pressed in the office it returns there,
-# and so does Esc in the office.
+# The office key always ends in the office, however often it is pressed. It
+# remembers the terminal it was pressed in, and Esc in the office goes back
+# there.
 set -eu
 herdr="${HERDR_BIN_PATH:-herdr}"
 screen="$1"
@@ -74,17 +74,8 @@ from_pane="${HERDR_PANE_ID:-}"
 from_tab="${HERDR_TAB_ID:-}"
 back="$state/return-to"
 
-# Pressed in the office itself: go back to where it was opened from.
-if [ "$screen" = office ] && [ -n "$running" ] && [ "$from_pane" = "$running" ]; then
-    if [ -f "$back" ]; then
-        pane=$(sed -n 1p "$back")
-        tab=$(sed -n 2p "$back")
-        "$herdr" agent focus "$pane" >/dev/null 2>&1 \
-            || "$herdr" tab focus "$tab" >/dev/null 2>&1 || true
-    fi
-    exit 0
-fi
-# Pressed anywhere else: remember it, so the office can send you back.
+# Pressed outside the office: remember where, so Esc in the office can send
+# you back. Pressed in the office it changes nothing: you stay.
 if [ -n "$from_pane" ] && [ "$from_pane" != "$running" ]; then
     printf '%s\n%s\n' "$from_pane" "$from_tab" > "$back"
 fi

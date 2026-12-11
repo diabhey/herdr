@@ -86,7 +86,7 @@ description = "argus board room"
 
 The office binding is also the way back. Press `i` in the office to go into a session's terminal, read it, answer it, steer it. Press the office key and you are back in the office.
 
-It works the other way too. The office remembers the terminal the key was pressed in. Press the key again in the office, or `Esc` with nothing else open, and you are back in that terminal. The office keeps running. `q` is what closes it.
+The key always ends in the office, however often you press it. The office remembers the terminal the key was pressed in, and `Esc` in the office, with nothing else open, takes you back to that terminal. The office keeps running. `q` is what closes it.
 
 ### Make the office home
 
