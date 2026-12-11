@@ -18,7 +18,7 @@ A herdr plugin with three screens. Office is the one place to watch every coding
                                        ⏎ inspect   n new session   tab next waiting   ? keys
 ```
 
-The left side is pixel art in the real thing. The sketch above only shows what goes where.
+The building is pixel art in the real thing, and it fills the screen. The sketch shows the office with the session list opened beside it (`l`), and only says what goes where.
 
 ## House rules
 
@@ -190,7 +190,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 
 ## The Office screen
 
-The left side is the building, drawn in half-block pixels, two to a terminal cell. It descends from [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). The right side is the session list.
+The building fills the screen, drawn in half-block pixels, two to a terminal cell. It descends from [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). Three lines under it say how many sessions there are and who is waiting, show the selected session as one row, and hold prompts and key hints. `l` puts the session list beside the building, and `h` does too when it opens transcripts.
 
 Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in yellow, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
 
@@ -211,7 +211,7 @@ Shirts follow the harness: Claude orange, Codex green, Cursor blue, Gemini purpl
 
 ### The session list
 
-The list groups sessions by floor, the top floor first. Inside a floor the session that needs you most comes first: a question or a knock at the door, then done with output you haven't read, then working, then idle. Until you move the selection it follows the session that has waited longest, so opening argus and pressing Enter takes you to it.
+The list is hidden until you press `l`. It groups sessions by floor, the top floor first. Inside a floor the session that needs you most comes first: a question or a knock at the door, then done with output you haven't read, then working, then idle. Until you move the selection it follows the session that has waited longest, so opening argus and pressing Enter takes you to it.
 
 Each row is the name under the desk, then, dimmed, the last thing you asked the session. The name is the tab's when you named the tab, else the workspace's, else the folder's. On the right are the facts that matter before the state: `▤ inside` when the session holds server-room access, how many agents it has at work, once it is done its checks, and what it spent today. The header says what the building spent today and each floor's heading says what that floor spent.
 
@@ -235,6 +235,7 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | `c` | Show or hide closed panes |
 | `X` | Clean up old sessions |
 | `L` | Load a building file |
+| `l` | Show or hide the session list beside the building |
 | `?` | Show every key in the footer, or only the essentials |
 | `D` / `2` | Server room screen |
 | `b` / `3` | Board room screen |

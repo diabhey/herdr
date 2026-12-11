@@ -10,6 +10,7 @@ pub mod model;
 pub mod summary;
 pub mod trace;
 mod view;
+pub use view::STRIP_ROWS;
 
 use crate::boardroom::report::Summary;
 use crate::building::Building;
@@ -461,6 +462,9 @@ pub struct Board {
     sessions: SessionsView,
     /// Show every key in the footer, not just the essentials.
     show_keys: bool,
+    /// Show the session list beside the building. Off by default: the
+    /// building is the list.
+    show_list: bool,
     /// Transcripts on disk, newest first.
     catalog: Vec<Session>,
     pub trace: Trace,
@@ -499,6 +503,7 @@ impl Board {
             show_closed: false,
             sessions: SessionsView::Hidden,
             show_keys: false,
+            show_list: false,
             catalog: Vec::new(),
             trace: Trace::default(),
             teams: HashMap::new(),
@@ -992,6 +997,17 @@ impl Board {
     /// Whether past sessions and the transcript are showing.
     pub fn shows_transcripts(&self) -> bool {
         self.sessions != SessionsView::Hidden
+    }
+
+    /// Whether the list has a side of the office: when asked for, and while
+    /// transcripts or past sessions show, since they live there.
+    pub fn shows_list(&self) -> bool {
+        self.show_list || self.shows_transcripts() || matches!(self.pending, Some(Pending::Choose))
+    }
+
+    /// The board under a building that fills the office.
+    pub fn draw_strip(&mut self, frame: &mut Frame, area: Rect) {
+        view::draw_strip(self, frame, area);
     }
 
     pub fn floor_is_selected(&self, floor: usize) -> bool {
@@ -1515,6 +1531,7 @@ impl Board {
                 self.tick(self.now);
             }
             KeyCode::Char('?') => self.show_keys = !self.show_keys,
+            KeyCode::Char('l') => self.show_list = !self.show_list,
             KeyCode::Char('X') => self.pending = Some(Pending::Choose),
             KeyCode::Char('L') => self.pending = Some(Pending::Load(String::new())),
             KeyCode::Char('f') => {
