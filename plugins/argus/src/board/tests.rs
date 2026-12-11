@@ -534,6 +534,36 @@ fn the_office_seats_each_session_with_its_agents_evidence_and_door() {
         "{screen}"
     );
     assert!(screen.contains("door     inside until it ends"), "{screen}");
+
+    // The list is off by default: the building is the list. Three lines stay
+    // under it for the counts, the selection as its row would read, and keys.
+    assert!(!board.shows_list());
+    let mut term = Terminal::new(TestBackend::new(120, 3)).expect("test terminal");
+    term.draw(|frame| board.draw_strip(frame, frame.area()))
+        .expect("draw strip");
+    let buffer = term.backend().buffer().clone();
+    let line = |y: u16| -> String {
+        (0..120)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    assert!(line(0).contains("$5.50 today"), "{}", line(0));
+    assert!(line(1).contains("▸ ✓ storefront"), "{}", line(1));
+    assert!(
+        line(1).contains("▤ inside · pytest ✓ · $1.25 · done"),
+        "{}",
+        line(1)
+    );
+    assert!(line(2).contains("l list"), "{}", line(2));
+    // `l` brings the list back, and so does asking for transcripts.
+    board.key(KeyCode::Char('l'));
+    assert!(board.shows_list());
+    board.key(KeyCode::Char('l'));
+    assert!(!board.shows_list());
+    board.key(KeyCode::Char('h'));
+    assert!(board.shows_list());
 }
 
 #[test]

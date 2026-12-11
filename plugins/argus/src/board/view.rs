@@ -38,6 +38,37 @@ const LIST_MAX: u16 = 96;
 /// The glyph for the server room and its door.
 pub const DOOR: &str = "▤";
 
+/// Rows the office keeps for the board when the list is hidden.
+pub const STRIP_ROWS: u16 = 3;
+
+/// The board without its list, under a building that fills the office: the
+/// counts, the selection as its row would read, then prompts and keys.
+pub fn draw_strip(board: &mut Board, frame: &mut Frame, area: Rect) {
+    board.hits.clear();
+    frame.render_widget(Block::new().style(Style::new().bg(Color::Reset)), area);
+    let [header, selection, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    draw_header(board, frame, header);
+    let entries = board.entries();
+    let selected = entries
+        .iter()
+        .find(|entry| board.selected.is_some() && board.selection_of(entry) == board.selected);
+    match selected {
+        Some(Entry::Floor(floor)) => draw_floor(board, frame, selection, *floor, true),
+        Some(Entry::Lane(lane)) => {
+            let lane = board.lanes[*lane].clone();
+            draw_lane(board, frame, selection, &lane, true, false);
+        }
+        Some(Entry::Knock(index)) => draw_knock(board, frame, selection, *index, true),
+        _ => {}
+    }
+    draw_footer(board, frame, footer);
+}
+
 pub fn draw(board: &mut Board, frame: &mut Frame, area: Rect) {
     board.hits.clear();
     frame.render_widget(Block::new().style(Style::new().bg(Color::Reset)), area);
@@ -1231,6 +1262,14 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         .chain([
             ("n new session", Hit::Key('n')),
             ("tab next waiting", Hit::Key('w')),
+            (
+                if board.show_list {
+                    "l hide list"
+                } else {
+                    "l list"
+                },
+                Hit::Key('l'),
+            ),
         ])
         .chain(remove)
         .chain([("? keys", Hit::Key('?'))]);

@@ -1083,6 +1083,46 @@ pub struct ServerRoom<'a> {
     pub context: &'a str,
 }
 
+/// The building picture, from what the board knows.
+fn draw_building(
+    frame: &mut Frame,
+    area: Rect,
+    office: &mut Office,
+    board: &Board,
+    room: &ServerRoom,
+    made: &str,
+    now: i64,
+) {
+    let sessions = board.occupants();
+    let strays: Vec<(String, String)> = board
+        .strays()
+        .into_iter()
+        .map(|(_, request)| {
+            let folder = Path::new(&request.cwd).file_name().map_or_else(
+                || request.pane.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            (folder, request.command.clone())
+        })
+        .collect();
+    let scene = Scene {
+        building: &board.building,
+        sessions: &sessions,
+        selected: board.selected_pane(),
+        floor: board.selected_floor(),
+        zoom: board.zoom(),
+        racks: room.racks,
+        docker_trouble: room.trouble,
+        docker_context: room.context,
+        strays: &strays,
+        books: board.books(),
+        made,
+        can_start: board.building_trouble.is_none(),
+        now,
+    };
+    office.draw(frame, area, &scene);
+}
+
 /// The office screen: the building on the left, the session list on the
 /// right. With transcripts showing, the list takes the wider side.
 pub fn draw_office(
@@ -1095,6 +1135,19 @@ pub fn draw_office(
     now: i64,
 ) {
     let width = area.width;
+    // The building is the list: it fills the office over three lines for the
+    // counts, the selection and the keys. `l` brings the list back.
+    if !board.shows_list()
+        && width >= office::floor::MIN_WIDTH as u16
+        && area.height > board::STRIP_ROWS + 8
+    {
+        let [picture, strip] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(board::STRIP_ROWS)])
+                .areas(area);
+        draw_building(frame, picture, office, board, room, made, now);
+        board.draw_strip(frame, strip);
+        return;
+    }
     let side = if board.shows_transcripts() {
         (width * 3 / 5).max(60)
     } else {
@@ -1114,34 +1167,7 @@ pub fn draw_office(
     ])
     .areas(area);
     if picture > 0 {
-        let sessions = board.occupants();
-        let strays: Vec<(String, String)> = board
-            .strays()
-            .into_iter()
-            .map(|(_, request)| {
-                let folder = Path::new(&request.cwd).file_name().map_or_else(
-                    || request.pane.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                (folder, request.command.clone())
-            })
-            .collect();
-        let scene = Scene {
-            building: &board.building,
-            sessions: &sessions,
-            selected: board.selected_pane(),
-            floor: board.selected_floor(),
-            zoom: board.zoom(),
-            racks: room.racks,
-            docker_trouble: room.trouble,
-            docker_context: room.context,
-            strays: &strays,
-            books: board.books(),
-            made,
-            can_start: board.building_trouble.is_none(),
-            now,
-        };
-        office.draw(frame, left, &scene);
+        draw_building(frame, left, office, board, room, made, now);
     }
     board.draw(frame, right);
 }
