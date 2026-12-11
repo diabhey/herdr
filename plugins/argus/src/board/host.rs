@@ -310,6 +310,14 @@ pub fn run_in(pane_id: &str, command: &str) -> anyhow::Result<()> {
     run(None, &["pane", "run", pane_id, command]).map(|_| ())
 }
 
+/// Go to a pane, or to its tab when the pane can't be focused by itself.
+pub fn focus_pane(pane_id: &str, tab_id: &str) -> anyhow::Result<()> {
+    match call(None, &["agent", "focus", pane_id]) {
+        Ok(_) => Ok(()),
+        Err(_) => focus_tab(tab_id),
+    }
+}
+
 pub fn focus_tab(tab_id: &str) -> anyhow::Result<()> {
     call(None, &["tab", "focus", tab_id]).map(|_| ())
 }

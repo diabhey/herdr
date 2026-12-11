@@ -86,6 +86,8 @@ description = "argus board room"
 
 The office binding is also the way back. Press `i` in the office to go into a session's terminal, read it, answer it, steer it. Press the office key and you are back in the office.
 
+It works the other way too. The office remembers the terminal the key was pressed in. Press the key again in the office, or `Esc` with nothing else open, and you are back in that terminal. The office keeps running. `q` is what closes it.
+
 ### Make the office home
 
 The office opens when herdr starts. A startup hook brings up the pinned argus in its space and focuses it, so the building is the first thing on screen. To turn that off, create an empty file called `no-home` in the plugin config directory.
@@ -236,7 +238,8 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | `?` | Show every key in the footer, or only the essentials |
 | `D` / `2` | Server room screen |
 | `b` / `3` | Board room screen |
-| `q` / `Esc` | Close. `Esc` leaves an open floor first |
+| `Esc` | Leave an open floor or a search, then go back to the terminal the office was opened from |
+| `q` | Close the office |
 
 Pause works with harnesses that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
 

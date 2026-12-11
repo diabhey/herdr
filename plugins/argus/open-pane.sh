@@ -8,6 +8,10 @@
 #                  argus starts in a space of its own called "argus".
 #   home           What herdr runs when it starts: the office, unless a file
 #                  called `no-home` is in the plugin config folder.
+#
+# The office key is also the way back. Pressed from a terminal it shows the
+# office and remembers that terminal. Pressed in the office it returns there,
+# and so does Esc in the office.
 set -eu
 herdr="${HERDR_BIN_PATH:-herdr}"
 screen="$1"
@@ -64,6 +68,26 @@ for pane in $("$herdr" pane list | jq -r --arg root "$root" \
         2) stale="$stale $pane" ;;
     esac
 done
+
+# Where the key was pressed: the pane and tab in front when the action ran.
+from_pane="${HERDR_PANE_ID:-}"
+from_tab="${HERDR_TAB_ID:-}"
+back="$state/return-to"
+
+# Pressed in the office itself: go back to where it was opened from.
+if [ "$screen" = office ] && [ -n "$running" ] && [ "$from_pane" = "$running" ]; then
+    if [ -f "$back" ]; then
+        pane=$(sed -n 1p "$back")
+        tab=$(sed -n 2p "$back")
+        "$herdr" agent focus "$pane" >/dev/null 2>&1 \
+            || "$herdr" tab focus "$tab" >/dev/null 2>&1 || true
+    fi
+    exit 0
+fi
+# Pressed anywhere else: remember it, so the office can send you back.
+if [ -n "$from_pane" ] && [ "$from_pane" != "$running" ]; then
+    printf '%s\n%s\n' "$from_pane" "$from_tab" > "$back"
+fi
 
 # The office is somewhere else now: a leftover shell only clutters the space.
 close_stale() {
