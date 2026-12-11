@@ -390,6 +390,8 @@ pub enum Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selected {
     Floor(usize),
+    /// The server room itself: where you stand after riding down to it.
+    ServerRoom,
     Lane(String),
     /// A request at the door from a pane that isn't a session here, by its key.
     Knock(String),
@@ -992,7 +994,57 @@ impl Board {
     /// The local pane the selection is on, for the office to light its desk.
     pub fn selected_pane(&self) -> Option<&str> {
         let lane = self.selected_lane()?;
-        (lane.live.is_some() && !lane.session.starts_with(MACHINE)).then_some(lane.pane_id.as_str())
+        lane.live.is_some().then(|| Self::desk_key(lane))
+    }
+
+    /// What the office calls a session's desk: the pane's id here, and the
+    /// lane's own id on another machine, where pane ids repeat.
+    fn desk_key(lane: &Lane) -> &str {
+        if lane.session.starts_with(MACHINE) {
+            &lane.id
+        } else {
+            &lane.pane_id
+        }
+    }
+
+    /// Saved machines that have sessions, in order. Each is a level under
+    /// the server room: its id and its name.
+    pub fn undergrounds(&self) -> Vec<(String, String)> {
+        self.remotes
+            .iter()
+            .filter(|(id, _)| {
+                let session = machine_session(id);
+                self.lanes
+                    .iter()
+                    .any(|lane| lane.live.is_some() && lane.session == session)
+            })
+            .map(|(id, remote)| (id.clone(), remote.label.clone()))
+            .collect()
+    }
+
+    /// The levels under the server room as the office draws them: each
+    /// machine's name and whether it answered the last time.
+    pub fn underground_levels(&self) -> Vec<(String, bool)> {
+        self.undergrounds()
+            .into_iter()
+            .map(|(id, label)| {
+                let reachable = self
+                    .remotes
+                    .get(&id)
+                    .is_some_and(|remote| remote.error.is_none());
+                (label, reachable)
+            })
+            .collect()
+    }
+
+    /// The level a remote session is on: past the floors and the server room.
+    fn level_of(&self, lane: &Lane) -> Option<usize> {
+        let id = lane.session.strip_prefix(MACHINE)?;
+        let index = self
+            .undergrounds()
+            .iter()
+            .position(|(machine, _)| machine == id)?;
+        Some(self.building.floors.len() + 1 + index)
     }
 
     /// The floor the selection is on. The basement, one past the top floor's
@@ -1000,11 +1052,13 @@ impl Board {
     pub fn selected_floor(&self) -> usize {
         let floor = match &self.selected {
             Some(Selected::Floor(floor)) => Some(*floor),
-            Some(Selected::Knock(_)) => Some(self.building.floors.len()),
+            Some(Selected::Knock(_) | Selected::ServerRoom) => Some(self.building.floors.len()),
             Some(Selected::Past(_)) => self
                 .selected_past()
                 .map(|session| self.building.floor_of(session.cwd.as_deref())),
-            Some(Selected::Lane(_)) => self.selected_lane().and_then(|lane| lane.floor),
+            Some(Selected::Lane(_)) => self
+                .selected_lane()
+                .and_then(|lane| lane.floor.or_else(|| self.level_of(lane))),
             None => None,
         };
         floor
@@ -1059,9 +1113,7 @@ impl Board {
         let id = self
             .lanes
             .iter()
-            .find(|lane| {
-                lane.live.is_some() && lane.pane_id == pane && !lane.session.starts_with(MACHINE)
-            })
+            .find(|lane| lane.live.is_some() && Self::desk_key(lane) == pane)
             .map(|lane| lane.id.clone());
         match id {
             Some(id) => {
@@ -1161,7 +1213,7 @@ impl Board {
         self.lanes
             .iter()
             .filter_map(|lane| {
-                let floor = lane.floor?;
+                let floor = lane.floor.or_else(|| self.level_of(lane))?;
                 let status = match lane.live? {
                     Status::Working => DeskStatus::Working,
                     Status::Blocked => DeskStatus::Blocked,
@@ -1171,7 +1223,7 @@ impl Board {
                 let team = self.team_for(lane);
                 let session = self.session_for(lane);
                 Some(Occupant {
-                    pane_id: lane.pane_id.clone(),
+                    pane_id: Self::desk_key(lane).to_owned(),
                     name: lane.desk_name(),
                     kind: lane.kind.clone().unwrap_or_else(|| lane.name.clone()),
                     status,
@@ -1341,11 +1393,9 @@ impl Board {
             .lanes
             .iter()
             .filter(|lane| {
-                lane.floor == Some(floor)
-                    && lane.live.is_some()
-                    && !lane.session.starts_with(MACHINE)
+                lane.live.is_some() && lane.floor.or_else(|| self.level_of(lane)) == Some(floor)
             })
-            .map(|lane| lane.pane_id.clone())
+            .map(|lane| Self::desk_key(lane).to_owned())
             .collect();
         panes.sort();
         panes.dedup();
@@ -1355,9 +1405,11 @@ impl Board {
     /// Walk along the floor: to the next desk (`+1`) or the one before
     /// (`-1`). Past the last desk is the lift, where the floor is selected.
     fn walk(&mut self, step: isize) {
-        let floor = self
-            .selected_floor()
-            .min(self.building.floors.len().saturating_sub(1));
+        let floor = self.selected_floor();
+        // Nothing to walk to in the server room.
+        if floor == self.building.floors.len() {
+            return;
+        }
         let desks = self.desks_on(floor);
         let at = self
             .selected_pane()
@@ -1372,20 +1424,40 @@ impl Board {
             Some(index) => {
                 self.select_pane(&desks[index]);
             }
-            None => self.select(Selected::Floor(floor)),
+            // A machine's level has no lift landing of its own to select.
+            None if floor < self.building.floors.len() => self.select(Selected::Floor(floor)),
+            None => {}
         }
     }
 
-    /// Step to the floor above (`+1`) or below (`-1`) the selection's.
+    /// Take the lift up (`+1`) or down (`-1`). Under the ground floor is the
+    /// server room, and under that a level for each machine with sessions.
     fn floor_step(&mut self, step: isize) {
         let floors = self.building.floors.len() as isize;
-        let current = self.selected_floor().min(self.building.floors.len() - 1) as isize;
-        let next = (current + step).clamp(0, floors - 1) as usize;
-        if self.zoom.is_some() {
-            self.zoom = Some(next);
-            self.tick(self.now);
+        let under = self.undergrounds().len() as isize;
+        // Floors count up from 0, the server room is -1, machines go down.
+        let current = match self.selected_floor() as isize {
+            floor if floor < floors => floor,
+            floor => floors - 1 - floor,
+        };
+        let next = (current + step).clamp(-1 - under, floors - 1);
+        if next >= 0 {
+            let next = next as usize;
+            if self.zoom.is_some() {
+                self.zoom = Some(next);
+                self.tick(self.now);
+            }
+            self.select(Selected::Floor(next));
+        } else if next == -1 {
+            self.set_zoom(None);
+            self.select(Selected::ServerRoom);
+        } else {
+            self.set_zoom(None);
+            let level = (floors - 1 - next) as usize;
+            if let Some(first) = self.desks_on(level).first().cloned() {
+                self.select_pane(&first);
+            }
         }
-        self.select(Selected::Floor(next));
     }
 
     /// Cycle through sessions that are waiting on a human, in list order.
@@ -1440,6 +1512,7 @@ impl Board {
             Some(Selected::Knock(_)) => {
                 self.notice = Some("y lets it into the server room, x refuses.".into());
             }
+            Some(Selected::ServerRoom) => return Outcome::Docker,
             _ => {}
         }
         Outcome::Stay

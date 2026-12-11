@@ -86,7 +86,12 @@ pub struct View<'a> {
     /// The selection is down here.
     pub focused: bool,
     pub frame: u64,
+    /// You, when you have come down here.
+    pub walker: Option<super::paint::Walker<'a>>,
 }
+
+/// Where you stand in the server room: just inside the door.
+pub const VISITOR: (i32, i32) = (RACKS_X - 1, ROWS as i32 * 2 - 2);
 
 /// `7/9 up · cpu 12%`.
 pub fn summary(racks: &[Rack]) -> String {
@@ -169,6 +174,9 @@ pub fn paint(view: &View) -> Canvas {
             canvas.text(RACKS_X, (WALL_H + 2) / 2, "no containers", MUTED, None);
         }
         None => paint_racks(&mut canvas, view, racks_right),
+    }
+    if let Some(walker) = view.walker {
+        super::paint::paint_walker(&mut canvas, walker, view.frame);
     }
     let (line, color) = door_line(view);
     canvas.text(
@@ -355,6 +363,7 @@ mod tests {
             rule: Access::Ask,
             focused: false,
             frame: 0,
+            walker: None,
         }
     }
 
