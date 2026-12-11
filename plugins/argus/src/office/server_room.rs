@@ -17,21 +17,21 @@ const fn c(hex: u32) -> Rgb {
     Rgb::hex(hex)
 }
 
-const WALL: Rgb = c(0x262a35);
-const WALL_TRIM: Rgb = c(0x1b1e26);
-const TILE: Rgb = c(0x3a3f4b);
-const TILE_LINE: Rgb = c(0x31353f);
-const VENT: Rgb = c(0x2f4a5e);
-const FRAME: Rgb = c(0x1a1d23);
-const BAY: Rgb = c(0x0e1014);
-const LED_OFF: Rgb = c(0x2a2e36);
+const WALL: Rgb = c(0x2a1830);
+const WALL_TRIM: Rgb = c(0x1e1122);
+const TILE: Rgb = c(0x3f2c42);
+const TILE_LINE: Rgb = c(0x352438);
+const VENT: Rgb = c(0x4a2e52);
+const FRAME: Rgb = c(0x1c1420);
+const BAY: Rgb = c(0x100a12);
+const LED_OFF: Rgb = c(0x2e2233);
 const GREEN: Rgb = c(0x4cd964);
 const AMBER: Rgb = c(0xffb340);
 const RED: Rgb = c(0xff4d4d);
 const BLUE: Rgb = c(0x5ac8fa);
-const TEXT: Rgb = c(0xd8dce4);
-const MUTED: Rgb = c(0x7d8594);
-const YELLOW: Rgb = c(0xffd166);
+const TEXT: Rgb = c(0xedd4d8);
+const MUTED: Rgb = c(0xab929f);
+const YELLOW: Rgb = c(0xf08aa5);
 
 const WALL_H: i32 = 8;
 const RACK_W: i32 = 7;
@@ -192,8 +192,8 @@ impl ServerRoom {
             2,
             1,
             format!(" SERVER ROOM  {running}/{} up ", sorted.len()),
-            c(0x9ad0ec),
-            Some(c(0x15181e)),
+            c(0xe8bdc9),
+            Some(c(0x241426)),
         );
         for (name, x, row) in &headers {
             canvas.bold(

@@ -1026,8 +1026,8 @@ fn the_trace_shows_events_filters_searches_and_digests() {
     let screen = render(&mut board, 140, 16);
     for needle in [
         "Fix the login",
-        "❯ please fix login",
-        "⏺ fixed",
+        "> please fix login",
+        "  fixed",
         "2 of 3 events",
     ] {
         assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
@@ -1035,7 +1035,7 @@ fn the_trace_shows_events_filters_searches_and_digests() {
     assert!(!screen.contains("cargo test"), "{screen}");
     board.key(KeyCode::Char('f'));
     let screen = render(&mut board, 140, 16);
-    assert!(screen.contains("▸ Bash cargo test"), "{screen}");
+    assert!(screen.contains("● Bash cargo test"), "{screen}");
     assert!(screen.contains("3 events"), "{screen}");
     board.key(KeyCode::Char('f'));
     board.key(KeyCode::Char('/'));
