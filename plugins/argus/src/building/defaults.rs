@@ -144,6 +144,7 @@ pub fn building(home: &Path) -> Building {
         sounds: Sounds::default(),
         prices: Vec::new(),
         brands: Vec::new(),
+        avatar: super::DEFAULT_AVATAR.into(),
         source: None,
     }
 }

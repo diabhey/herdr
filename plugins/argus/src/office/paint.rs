@@ -158,6 +158,81 @@ pub struct View<'a> {
     pub clock: (u32, u32, u32),
     /// Signs to hang on this floor's wall: the lobby has the building's.
     pub brands: &'a [Brand],
+    /// You, when you are on this floor.
+    pub walker: Option<Walker<'a>>,
+    /// The lift is moving to or from this floor.
+    pub lift_busy: bool,
+}
+
+/// The person walking the office: you. Half human, half alien.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Walker<'a> {
+    /// Feet, in the floor's pixels.
+    pub x: i32,
+    pub y: i32,
+    /// The name on the tag over their head.
+    pub name: &'a str,
+    pub moving: bool,
+    /// In the lift: only the tag shows.
+    pub riding: bool,
+}
+
+const ALIEN: Rgb = c(0x7be04a);
+const ALIEN_DARK: Rgb = c(0x3f9c2b);
+const SUIT: Rgb = c(0x8a5cf6);
+
+/// The lift's doors at the right end of the floor, a light over them.
+fn paint_lift(canvas: &mut Canvas, plan: Plan, busy: bool, frame: u64) {
+    let Some((x, feet)) = plan.lift() else {
+        return;
+    };
+    let (left, top) = (x - 3, feet - 9);
+    canvas.rect(left, top, 7, 10, c(0x4a5060));
+    canvas.rect(left + 1, top + 1, 5, 9, c(0x8d95a3));
+    canvas.vline(left + 3, top + 1, 9, c(0x4a5060));
+    let light = if busy && (frame / 2).is_multiple_of(2) {
+        YELLOW
+    } else if busy {
+        AMBER
+    } else {
+        c(0x2a2e36)
+    };
+    canvas.set(left + 3, top - 1, light);
+}
+
+/// You: a human left half and an alien right half, an antenna on the alien
+/// side, and a name tag overhead.
+fn paint_walker(canvas: &mut Canvas, walker: Walker, frame: u64) {
+    let (x, y) = (walker.x, walker.y);
+    if !walker.riding {
+        let blink = (frame / 6).is_multiple_of(5);
+        canvas.set(x + 2, y - 6, if blink { WHITE } else { ALIEN });
+        canvas.set(x + 2, y - 5, ALIEN_DARK);
+        canvas.hline(x - 1, y - 4, 2, c(0x5a3a22));
+        canvas.hline(x + 1, y - 4, 2, ALIEN);
+        canvas.set(x - 1, y - 3, c(0xf2c9a0));
+        canvas.set(x, y - 3, c(0xf2c9a0));
+        canvas.set(x + 1, y - 3, c(0x101010));
+        canvas.set(x + 2, y - 3, ALIEN);
+        canvas.hline(x - 1, y - 2, 2, WHITE);
+        canvas.hline(x + 1, y - 2, 2, SUIT);
+        canvas.hline(x - 1, y - 1, 2, WHITE.darker(0.12));
+        canvas.hline(x + 1, y - 1, 2, SUIT.darker(0.15));
+        // Two legs, swapping places while walking.
+        let stride = walker.moving && (frame / 2).is_multiple_of(2);
+        canvas.set(if stride { x } else { x - 1 }, y, PANTS);
+        canvas.set(if stride { x + 1 } else { x + 2 }, y, PANTS);
+    }
+    let tag = format!(" {} ", walker.name);
+    let width = tag.chars().count() as i32;
+    let tag_x = (x - width / 2 + 1).clamp(0, (canvas.w - width).max(0));
+    canvas.bold(
+        tag_x,
+        (y - 6).div_euclid(2) - 1,
+        tag,
+        c(0x1c1c1c),
+        Some(ALIEN),
+    );
 }
 
 /// Sign colours for brands that pick none.
@@ -191,6 +266,7 @@ pub fn paint(view: &View) -> Canvas {
     let mut canvas = Canvas::new(plan.width, plan.depth, floor);
     paint_floor(&mut canvas, floor_style, plan);
     paint_wall(&mut canvas, wall_style, view);
+    paint_lift(&mut canvas, plan, view.lift_busy, view.frame);
 
     let seats = seats(&plan, view.sessions.len(), view.can_start);
     for (index, session) in view.sessions.iter().take(seats.shown).enumerate() {
@@ -224,6 +300,10 @@ pub fn paint(view: &View) -> Canvas {
             MUTED,
             None,
         );
+    }
+    // You are drawn last, in front of the desks you walk past.
+    if let Some(walker) = view.walker {
+        paint_walker(&mut canvas, walker, view.frame);
     }
     canvas
 }
@@ -629,6 +709,8 @@ mod tests {
             now: 1_000,
             clock: (10, 0, 0),
             brands: &[],
+            walker: None,
+            lift_busy: false,
         }
     }
 

@@ -174,6 +174,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 | Key | In | What it does |
 | --- | --- | --- |
 | `name` | top level | The building's name |
+| `avatar` | top level | The name on the tag over your figure as it walks the office. Defaults to `you` |
 | `brands` | top level | Names to hang as signs in the lobby (the ground floor's wall) and the board room. A string, or `{ name = "example.com", color = "#ff5c8a" }` |
 | `id`, `name` | `[[floors]]` | The floor. Ids are lowercase letters, digits and dashes |
 | `roots` | `[[floors]]` | Folders that belong to the floor |
@@ -208,6 +209,8 @@ Every floor is a strip, the ground floor lowest. The floors share the height the
 
 Shirts follow the harness: Claude orange, Codex green, Cursor blue, Gemini purple, Copilot violet, opencode amber. Desks keep their order by pane, so nobody moves when their status changes. Click a desk to select its session and click it again to inspect it.
 
+You are in the picture too: a small figure, half human and half alien, with a name tag overhead. It walks to whatever you select and takes the lift at the right end of each floor to change floors. The arrow keys are how you walk it, and `Enter` or `i` talks to the session it stands beside.
+
 `z` opens the selected floor to fill the screen. Each desk then has room under it for what the session was asked and what each of its agents is for. An agent that is writing right now is lit. `Esc` goes back to the whole building.
 
 ### The session list
@@ -222,8 +225,9 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 
 | Key | Does |
 | --- | --- |
-| `↑` `↓` / `j` `k` / wheel | Select a floor or session |
-| `[` `]` / `←` `→` | The floor below, the floor above |
+| `←` `→` | Walk along the floor, desk to desk. Past the last desk is the lift |
+| `↑` `↓` / `[` `]` | Take the lift to the floor above or below |
+| `j` `k` / wheel | Select the next floor or session in list order. With the list open the arrows do this too |
 | `z` | Open the floor, or go back to the building |
 | `i` / `Enter` / click a selected row | Inspect: go to the session's terminal |
 | `n` | New session on this floor |

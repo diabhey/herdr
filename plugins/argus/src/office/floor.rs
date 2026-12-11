@@ -12,6 +12,8 @@ pub const POD_W: i32 = 27;
 pub const POD_H: i32 = 18;
 pub const DESK_W: i32 = 10;
 const MARGIN: i32 = 2;
+/// The lift at the right end of every floor: the way between floors.
+pub const LIFT_W: i32 = 9;
 /// A strip in the building view has a low wall; a floor with height to spare
 /// has a full one.
 pub const STRIP_WALL: i32 = 4;
@@ -51,7 +53,21 @@ pub struct Pod {
 
 impl Plan {
     fn per_row(width: i32, pod_w: i32) -> usize {
-        ((width - MARGIN) / pod_w).max(1) as usize
+        ((width - MARGIN - LIFT_W) / pod_w).max(1) as usize
+    }
+
+    /// Where someone stands in the lift: their feet. None on a floor too
+    /// narrow to have one beside its desks.
+    pub fn lift(&self) -> Option<(i32, i32)> {
+        (self.width >= MARGIN + self.pod_w + LIFT_W)
+            .then(|| (self.width - LIFT_W / 2 - 2, self.wall + 12))
+    }
+
+    /// Where a visitor stands at a desk: just left of it, feet level with
+    /// whoever sits there.
+    pub fn beside(&self, index: usize) -> (i32, i32) {
+        let pod = self.pod(index.min(self.capacity().saturating_sub(1)));
+        (pod.x, pod.seat().1)
     }
 
     /// One row of pods under a low wall: the least a floor can be drawn in.
@@ -111,7 +127,7 @@ impl Plan {
 
     /// Pods spread across the width, so a wide floor doesn't crowd its left.
     fn pitch(&self) -> i32 {
-        ((self.width - 2 * MARGIN) / self.per_row as i32).max(self.pod_w)
+        ((self.width - 2 * MARGIN - LIFT_W) / self.per_row as i32).max(self.pod_w)
     }
 
     pub fn pod(&self, index: usize) -> Pod {

@@ -86,6 +86,26 @@ pub struct Office {
     shown: Option<usize>,
     area: Rect,
     hits: Vec<(Rect, Hit)>,
+    /// Where you are in the building. None until the first floor is drawn.
+    avatar: Option<Avatar>,
+}
+
+/// Frames a lift ride between floors takes.
+const RIDE_FRAMES: u8 = 4;
+
+/// You, walking the building toward whatever is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Avatar {
+    floor: usize,
+    /// Feet, in the pixels of the floor you are on.
+    x: i32,
+    y: i32,
+    /// Frames left in the lift.
+    riding: u8,
+    /// Just stepped out of the lift: stand at this floor's doors first.
+    arrived: bool,
+    /// The animation frame of the last step.
+    frame: u64,
 }
 
 fn plural(count: usize, one: &str) -> String {
@@ -125,6 +145,83 @@ fn floor_summary(sessions: &[&Occupant], spent: Option<f64>) -> String {
 }
 
 impl Office {
+    /// Take you a step toward the selection, and say how to draw you on
+    /// `floor`: where you are there, and whether its lift is in use. The
+    /// selection is desk `desk` on `target_floor`, or that floor's lift.
+    fn step_avatar<'a>(
+        &mut self,
+        floor: usize,
+        plan: &Plan,
+        target_floor: usize,
+        desk: Option<usize>,
+        name: &'a str,
+    ) -> (Option<paint::Walker<'a>>, bool) {
+        let now = self.frame;
+        let lift = plan.lift().unwrap_or_else(|| plan.beside(0));
+        let home = match desk {
+            Some(index) if target_floor == floor => plan.beside(index),
+            _ => lift,
+        };
+        let avatar = match &mut self.avatar {
+            Some(avatar) => avatar,
+            // The first time, you are simply there.
+            None if floor == target_floor => self.avatar.insert(Avatar {
+                floor,
+                x: home.0,
+                y: home.1,
+                riding: 0,
+                arrived: false,
+                frame: now,
+            }),
+            None => return (None, false),
+        };
+        if avatar.floor != floor {
+            return (None, avatar.riding > 0 && floor == target_floor);
+        }
+        let steps = now.saturating_sub(avatar.frame).min(3) as i32;
+        avatar.frame = now;
+        if avatar.arrived {
+            (avatar.x, avatar.y) = lift;
+            avatar.arrived = false;
+        }
+        if avatar.riding > 0 {
+            avatar.riding = avatar.riding.saturating_sub(steps as u8);
+            if avatar.riding == 0 {
+                avatar.floor = target_floor;
+                avatar.arrived = true;
+            }
+            let walker = paint::Walker {
+                x: lift.0,
+                y: lift.1,
+                name,
+                moving: false,
+                riding: true,
+            };
+            return (Some(walker), true);
+        }
+        let dest = if target_floor == floor { home } else { lift };
+        // A stride is three pixels; a long way is covered at a run.
+        let toward = |from: i32, to: i32, least: i32| {
+            let gap = to - from;
+            let stride = (gap.abs() / 5).max(least) * steps;
+            from + gap.signum() * stride.min(gap.abs())
+        };
+        avatar.x = toward(avatar.x, dest.0, 3);
+        avatar.y = toward(avatar.y, dest.1, 2);
+        let moving = (avatar.x, avatar.y) != dest;
+        if !moving && target_floor != floor {
+            avatar.riding = RIDE_FRAMES;
+        }
+        let walker = paint::Walker {
+            x: avatar.x,
+            y: avatar.y,
+            name,
+            moving,
+            riding: false,
+        };
+        (Some(walker), false)
+    }
+
     /// One animation frame.
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
@@ -276,18 +373,33 @@ impl Office {
         }
         self.scroll = self.scroll.clamp(0, (content - room).max(0));
         let clock = time::local_clock();
+        // Where the selection is: a desk on its floor, or the floor's lift.
+        let target_desk = scene.selected.and_then(|pane| {
+            on_floor(scene.sessions, focused)
+                .iter()
+                .position(|session| session.pane_id == pane)
+        });
         for floor in (0..floors).rev() {
             let top = top_of(floor) - self.scroll;
+            let sessions = on_floor(scene.sessions, floor);
+            let plan = Plan::fit(area.width as i32, rows_of(floor) * 2);
+            let can_start = scene.can_start && !scene.building.harnesses_on(floor).is_empty();
+            // You keep walking on a floor that is scrolled out of view.
+            let shown = paint::seats(&plan, sessions.len(), can_start).shown;
+            let (walker, lift_busy) = self.step_avatar(
+                floor,
+                &plan,
+                focused,
+                target_desk.map(|desk| desk.min(shown)),
+                &scene.building.avatar,
+            );
             if top + rows_of(floor) <= 0 || top >= room {
                 continue;
             }
-            let sessions = on_floor(scene.sessions, floor);
             let spent = scene
                 .books
                 .and_then(|books| books.floors.get(floor).copied());
             let summary = floor_summary(&sessions, spent);
-            let plan = Plan::fit(area.width as i32, rows_of(floor) * 2);
-            let can_start = scene.can_start && !scene.building.harnesses_on(floor).is_empty();
             let view = paint::View {
                 plan,
                 level: &Building::level(floor),
@@ -302,6 +414,8 @@ impl Office {
                 now: scene.now,
                 clock,
                 brands: lobby_brands(scene.building, floor),
+                walker,
+                lift_busy,
             };
             let canvas = paint::paint(&view);
             // A strip cut off at the top or bottom shows the rows that fit.
@@ -345,6 +459,19 @@ impl Office {
             .books
             .and_then(|books| books.floors.get(floor).copied());
         let summary = floor_summary(&sessions, spent);
+        // An opened floor is the only one there is: you are on it.
+        if let Some(avatar) = &mut self.avatar
+            && avatar.floor != floor
+        {
+            avatar.floor = floor;
+            avatar.riding = 0;
+            avatar.arrived = true;
+        }
+        let desk = scene
+            .selected
+            .and_then(|pane| sessions.iter().position(|session| session.pane_id == pane));
+        let (walker, lift_busy) =
+            self.step_avatar(floor, &plan, floor, desk, &scene.building.avatar);
         let view = paint::View {
             plan,
             level: &Building::level(floor),
@@ -359,6 +486,8 @@ impl Office {
             now: scene.now,
             clock: time::local_clock(),
             brands: lobby_brands(scene.building, floor),
+            walker,
+            lift_busy,
         };
         paint::paint(&view).blit(frame.buffer_mut(), area, self.scroll);
         self.hits.push((area, Hit::Floor(floor)));
@@ -409,6 +538,7 @@ mod tests {
     const TWO_FLOORS: &str = r#"
 name = "HQ"
 brands = ["example.com", "acme.io"]
+avatar = "zed"
 [[floors]]
 id = "personal"
 name = "Personal"
@@ -537,6 +667,62 @@ id = "codex"
         let drawn = draw(&mut office, &unread, 100, 40);
         assert!(drawn.contains("reading the transcripts…"), "{drawn}");
         assert!(!drawn.contains("$0.00"), "{drawn}");
+    }
+
+    #[test]
+    fn you_walk_to_the_selection_and_take_the_lift_between_floors() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let sessions = sessions();
+        let mut office = Office::default();
+        let mut scene = scene(&building, &sessions);
+        let line_of = |drawn: &str, needle: &str| {
+            drawn
+                .lines()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} is not drawn:\n{drawn}"))
+        };
+        // The selection is on the first floor, so that is where you start,
+        // your name over your head.
+        let drawn = draw(&mut office, &scene, 100, 40);
+        let (tag, work, ground) = (
+            line_of(&drawn, " zed "),
+            line_of(&drawn, " 1  Work "),
+            line_of(&drawn, " G  Personal "),
+        );
+        assert!(work < tag && tag < ground, "{drawn}");
+        let start = office.avatar.expect("you are placed");
+        assert_eq!(start.floor, 1);
+
+        // Select a desk on the ground floor: you walk to the lift, ride
+        // down, and walk to the desk.
+        scene.selected = Some("w1:p1");
+        scene.floor = 0;
+        office.tick();
+        draw(&mut office, &scene, 100, 40);
+        let leaving = office.avatar.expect("still there");
+        assert_eq!(leaving.floor, 1, "the lift comes first");
+        assert!(leaving.x > start.x, "the lift is at the right end");
+        let mut drawn = String::new();
+        for _ in 0..80 {
+            office.tick();
+            drawn = draw(&mut office, &scene, 100, 40);
+        }
+        let arrived = office.avatar.expect("still there");
+        assert_eq!((arrived.floor, arrived.riding), (0, 0));
+        assert!(
+            line_of(&drawn, " zed ") > line_of(&drawn, " G  Personal "),
+            "{drawn}"
+        );
+        // You stand at the desk and stay there.
+        office.tick();
+        draw(&mut office, &scene, 100, 40);
+        assert_eq!(
+            office.avatar,
+            Some(Avatar {
+                frame: office.frame,
+                ..arrived
+            })
+        );
     }
 
     #[test]

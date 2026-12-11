@@ -263,7 +263,7 @@ fn enter_on_a_floor_opens_it_and_n_starts_a_session_there() {
     assert_eq!(board.zoom(), None, "Enter on the open floor closes it");
     // From a session, n starts another on that session's floor.
     board.key(KeyCode::Char('['));
-    board.key(KeyCode::Down);
+    board.key(KeyCode::Char('j'));
     assert_eq!(selected_pane(&board), "home");
     assert_eq!(board.key(KeyCode::Char('n')), Outcome::Launch(0));
 }
@@ -854,7 +854,7 @@ fn selection_follows_the_most_urgent_session_until_the_user_picks() {
     assert_eq!(selected_pane(&board), "a");
     board.ingest(poll(Status::Working, Status::Blocked), 110);
     assert_eq!(selected_pane(&board), "b");
-    board.key(KeyCode::Down);
+    board.key(KeyCode::Char('j'));
     assert_eq!(selected_pane(&board), "a");
     board.ingest(poll(Status::Blocked, Status::Working), 120);
     assert_eq!(selected_pane(&board), "a");
@@ -965,7 +965,7 @@ fn live_sessions_link_to_their_transcripts_and_the_rest_are_recent_sessions() {
     board.key(KeyCode::Char('g'));
     assert!(board.floor_is_selected(0), "the list starts at its floor");
     for _ in 0..3 {
-        board.key(KeyCode::Down);
+        board.key(KeyCode::Char('j'));
     }
     assert_eq!(selected_pane(&board), "c");
     assert!(board.trace.session.is_none());
@@ -1148,7 +1148,7 @@ fn a_past_session_goes_to_the_trash_only_after_yes() {
     let old = session(Provider::Codex, "old", "/w", now - 60);
     board.set_catalog(vec![old.clone()]);
     // With nobody in, the list starts at its floor; the past session is below.
-    board.key(KeyCode::Down);
+    board.key(KeyCode::Char('j'));
     assert_eq!(
         board.trace.session.as_ref().map(|s| s.id.as_str()),
         Some("old")
@@ -1278,4 +1278,46 @@ fn ending_a_session_can_delete_its_transcript_too() {
         Outcome::Delete(target, Some(Box::new(transcript)))
     );
     assert!(board.pending.is_none());
+}
+
+#[test]
+fn the_arrows_walk_a_floor_desk_by_desk_and_take_the_lift_between_floors() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![
+            claude("a", Status::Working, "/code/x"),
+            claude("b", Status::Idle, "/code/y"),
+            claude("c", Status::Idle, "/work/z"),
+        ]),
+        1000,
+    );
+    board.select_pane("a");
+    board.key(KeyCode::Right);
+    assert_eq!(board.selected_pane(), Some("b"));
+    // Past the last desk is the lift: the floor itself is selected.
+    board.key(KeyCode::Right);
+    assert_eq!(board.selected_pane(), None);
+    assert!(board.floor_is_selected(0));
+    board.key(KeyCode::Left);
+    assert_eq!(board.selected_pane(), Some("b"));
+    board.key(KeyCode::Left);
+    board.key(KeyCode::Left);
+    assert_eq!(
+        board.selected_pane(),
+        Some("a"),
+        "the first desk is the end"
+    );
+    // Up and down ride the lift; stepping off, you walk to the nearest desk.
+    board.key(KeyCode::Up);
+    assert!(board.floor_is_selected(1));
+    board.key(KeyCode::Left);
+    assert_eq!(board.selected_pane(), Some("c"));
+    board.key(KeyCode::Down);
+    assert!(board.floor_is_selected(0));
+    // With the list open the arrows move through the list instead.
+    board.select_pane("a");
+    board.key(KeyCode::Char('l'));
+    board.key(KeyCode::Down);
+    assert_ne!(board.selected_pane(), Some("a"));
+    assert!(!board.floor_is_selected(0));
 }

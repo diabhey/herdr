@@ -165,6 +165,8 @@ pub struct Building {
     pub prices: Vec<(String, Price)>,
     /// Signs in the lobby and the board room.
     pub brands: Vec<Brand>,
+    /// The name over your head as you walk the office.
+    pub avatar: String,
     /// The file it was read from. None for the built-in building.
     pub source: Option<PathBuf>,
 }
@@ -282,6 +284,7 @@ struct RawBuilding {
     prices: Vec<RawPrice>,
     #[serde(default)]
     brands: Vec<RawBrand>,
+    avatar: Option<String>,
 }
 
 /// `"example.com"`, or `{ name = "example.com", color = "#ff5c8a" }`.
@@ -291,6 +294,9 @@ enum RawBrand {
     Name(String),
     Full { name: String, color: Option<String> },
 }
+
+/// The name tag when the building file gives none.
+pub const DEFAULT_AVATAR: &str = "you";
 
 /// The longest sign that still leaves the wall to its windows.
 const BRAND_MAX: usize = 24;
@@ -624,10 +630,18 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
         .into_iter()
         .map(brand_from)
         .collect::<Result<Vec<_>>>()?;
+    let avatar = raw.avatar.map(|name| name.trim().to_owned());
+    if avatar
+        .as_ref()
+        .is_some_and(|name| name.is_empty() || name.chars().count() > BRAND_MAX)
+    {
+        bail!("avatar: a name tag is 1 to {BRAND_MAX} characters");
+    }
     Ok(Building {
         name: raw.name.unwrap_or_else(|| "Office".into()),
         prices,
         brands,
+        avatar: avatar.unwrap_or_else(|| DEFAULT_AVATAR.into()),
         floors,
         harnesses,
         personas,
@@ -846,7 +860,11 @@ brands = ["example.com", { name = "acme.io", color = "#ff5c8a" }]
                 },
             ]
         );
+        assert_eq!(building.avatar, "you");
+        let named = parse("avatar = \"zed\"\n", Path::new(HOME)).expect("parses");
+        assert_eq!(named.avatar, "zed");
         for bad in [
+            "avatar = \" \"\n",
             "brands = [\"\"]\n",
             "brands = [\"a name far too long to hang on any wall\"]\n",
             "brands = [{ name = \"x\", color = \"pink\" }]\n",
