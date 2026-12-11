@@ -1,9 +1,9 @@
 # argus
 
-A herdr plugin with two screens. Agents lists every coding agent you have running, with whoever needs you at the top. Docker is a Rust rewrite of my LazyDocker fork, with a live map of which containers talk to which.
+A herdr plugin with two screens. Office puts your coding agents in an office, a small idle game, with the agent board beside it: every agent you have running, whoever needs you at the top. Server room is the office's Docker side: a Rust rewrite of my LazyDocker fork whose live map is a server room, a rack for every container and a cable for every connection.
 
 ```
- argus   1 Agents   2 Docker
+ argus   1 Office   2 Server room
  3 agents   ◌ 1 waiting on you   sync ▂▄▆█   2.2M tokens today   4 days in sync
 
 ▸ ◌ herdr  which sound plays when an agent finishes?             waiting 41s
@@ -29,7 +29,7 @@ herdr plugin link ~/code/diabhey/herdr/plugins/argus
 
 ## Open it
 
-Bind both entry points in `~/.config/herdr/config.toml`:
+Bind the entry points in `~/.config/herdr/config.toml`:
 
 ```toml
 [[keys.command]]
@@ -39,19 +39,39 @@ command = "argus.board"
 description = "argus agents"
 
 [[keys.command]]
+key = "prefix+shift+o"
+type = "plugin_action"
+command = "argus.office"
+description = "office"
+
+[[keys.command]]
 key = "prefix+d"
 type = "plugin_action"
 command = "argus.docker"
 description = "argus docker"
 ```
 
-`argus.board` opens a popup on the Agents screen. It closes when you jump to an agent. `argus.docker` opens a tab named `argus` on the Docker screen. Both are the same app, so `1` and `2` (or a click on the tab bar) switch screens in either one.
+`argus.board` opens a popup on the Office screen. It closes when you jump to an agent. `argus.office` and `argus.docker` show the one pinned argus, on the Office or Server room screen. There is only ever one: when argus is already running these bring it back, from any space, and switch it to that screen; otherwise argus starts in a space of its own called `argus`, made the first time. herdr's sidebar office (`▣ open`) runs the office binding, so it lands on the same argus. Both are the same app, so `1` and `2` (or a click on the tab bar) switch screens in either one.
 
-To keep the Agents screen open next to your work, open it in a split: `herdr plugin pane open --plugin argus --entrypoint board --placement split`.
+To keep the Office screen open next to your work, open it in a split: `herdr plugin pane open --plugin argus --entrypoint board --placement split`.
 
-## The Agents screen
+## The Office screen
 
-The screen lists live agents, one row each, most urgent first: blocked, then done with output you haven't read, then working, then idle. Each row shows the agent's tab name when you named the tab, then, dimmed, the last thing you asked it. A tab still called by its number shows the last thing you asked on its own. Slash commands and one-word replies like `exit` or `yes` are skipped, since they don't say what the session is about. Two rows that would read the same get their workspace and tab added. On the right is the status and how long it has held it. When argus has no record of when the status began, because the agent was already idle before the journal saw it, the row shows the status without a time rather than guess. The selection follows the most urgent agent until you move it, so opening argus and pressing Enter takes you to whoever has waited longest.
+The left side is the office, a terminal port of [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). The room is half-block pixel art, two pixels to a terminal cell. The right side is the agent board, described below, and every board key works as before.
+
+Each agent has a desk. Working agents sit with their back to you and type while code scrolls up their laptop. An agent that needs you stands and waves under a blinking `!`. Idle and finished agents walk to the open floor to chat, sit on the sofa, get coffee or play ping-pong. Shirts follow the agent: Claude orange, Codex green, Cursor blue, Gemini purple, Copilot violet, opencode amber. The agent selected on the board gets a yellow outline round its desk, and clicking a person or a desk jumps to that agent. A vacant desk opens a new tab for one.
+
+Working agents earn $0.01 a second. `s` opens the shop in place of the board, `u` shows growth and `t` trophies; `esc` brings the board back.
+
+- **Shop.** Desk upgrades (an ergonomic chair is +5%, a monitor +10%, two per desk), floor furniture (a coffee machine is +5% at every desk) and wall pieces. After buying a desk item, pick desks with the arrows and `⏎`. A piece of furniture follows the arrows or the mouse, outlined green where it fits. **Arrange furniture** moves pieces or stores them with `x`. Floor and wall styles cost $25 once, from the Loft on.
+- **Growth.** Garage, Loft, Office floor, Penthouse. Moving needs that office's goals: $150 earned and 3 pieces of furniture for the Loft, $500 and 4 upgraded desks for the Office floor, $1,500 and 4 agents working at once for the Penthouse. From there, $3,000 raises a funding round (`⏎` twice): you start over in the garage with +50% income for good. Each round makes the goals harder.
+- **◆ Credits** count what your agents' usage would have cost at API list prices since the office first ran, from Claude Code logs and the nuncius log for Codex and Cursor. They buy the gold laptop, the aquarium, the ping-pong table and the arcade. The price table is in `src/office/credits.rs`.
+
+The office keeps paying while argus is shut: on opening, it pays for the working time in the journal, capping any one stretch that no event ended at three hours. Only one argus runs the office at a time so nobody is paid twice; a second one shows it read-only and takes over when the first closes. The game saves to `office.json` in the plugin state directory every ten seconds and when argus closes.
+
+### The agent board
+
+The board lists live agents, one row each, most urgent first: blocked, then done with output you haven't read, then working, then idle. Each row shows the agent's tab name when you named the tab, then, dimmed, the last thing you asked it. A tab still called by its number shows the last thing you asked on its own. Slash commands and one-word replies like `exit` or `yes` are skipped, since they don't say what the session is about. Two rows that would read the same get their workspace and tab added. On the right is the status and how long it has held it. When argus has no record of when the status began, because the agent was already idle before the journal saw it, the row shows the status without a time rather than guess. The selection follows the most urgent agent until you move it, so opening argus and pressing Enter takes you to whoever has waited longest.
 
 Each agent's mark shows its state: `∿` thinking (working), `◌` waiting on you (blocked, an open thought bubble), `✓` done with output you haven't read, `─` resting (idle).
 
@@ -96,7 +116,7 @@ Agents on your saved SSH machines get a section per machine, but only while the 
 | `h` | Show recent sessions and the transcript, then every session, then neither |
 | `+` `-` | Widen or narrow the window sync covers, from 5m to 24h |
 | `?` | Show every key in the footer, or only the essentials |
-| `D` / `2` | Docker screen |
+| `D` / `2` | Server room screen |
 | `q` / `Esc` | Close |
 
 Pause works with agents that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
@@ -141,7 +161,11 @@ argus sessions --days 7     # every session, newest first
 argus digest 6a0879ae       # a session's digest, by id or its first characters
 ```
 
-## The Docker screen
+## The Server room screen
+
+The screen is the Docker workspace, and its Live map is the office's server room: a rack for every container in the map's scope, grouped by Compose project, filling the whole detail area. A running container's lights blink green, faster the more CPU it uses, with a blue flicker for activity. A paused one glows amber, a restarting one flashes amber, and a stopped one shows a single red light. Under each rack are the container's name, its CPU or state, and the port it serves when something is connected to it. A handful of containers in a big pane get the room drawn twice as large, so it fills the space; many pack in at normal size. Containers Docker no longer lists drop out of the room. Click a rack to select that container; the room stays whole. The wheel scrolls a room taller than the pane, and `v` swaps the room for the text list of endpoints.
+
+Every connection the map finds is a cable: up out of the rack, along its own lane in the tray under the ceiling, and down into the container it talks to, or up to the host switch or the internet uplink on the wall. Cables into one container share a colour. A cable carrying traffic is bright, with packets running along it, faster the more it carries; an open but quiet one is dimmer; one that has closed is a grey dashed line.
 
 Containers, Compose projects, images, volumes and networks sit in stacked panels on the left. The right side shows the selection: overview, logs, stats, processes, environment, config, or a live map of which containers talk to which. Press `?` there for every key. `Esc` steps back until nothing is open, then returns to the board. `1` goes straight back.
 
@@ -210,9 +234,11 @@ Inside a plugin pane `--journal` defaults to `$HERDR_PLUGIN_STATE_DIR/journal.js
 | `open-pane.sh` | Action that opens the pane with the same name |
 | `record.sh` | Event hook for `pane.agent_status_changed`, `pane.moved` and `pane.closed`. Appends one JSON line with a timestamp and the server socket. Rotates at 1 MiB, keeping one old file. A `mkdir` lock covers the size check, rotation and append, because hooks run concurrently |
 | `src/main.rs` | Arguments, terminal setup, the tab bar, pollers and screen switching |
-| `src/board/` | The Agents screen. `mod.rs` builds the list and handles keys, `view.rs` draws it, `trace.rs` lays out a session for the right side, `model.rs` is pure timeline math, `journal.rs` reads the journal, `days.rs` keeps each day's sync score and the streak, `host.rs` talks to herdr and saved machines |
+| `src/board/` | The agent board. `mod.rs` builds the list and handles keys, `view.rs` draws it, `trace.rs` lays out a session for the right side, `model.rs` is pure timeline math, `journal.rs` reads the journal, `days.rs` keeps each day's sync score and the streak, `host.rs` talks to herdr and saved machines |
 | `src/sessions/` | Transcripts. `catalog.rs` finds Claude, Codex and Cursor sessions from each file's first and last few hundred kilobytes, `parse.rs` turns their lines into events and follows a file as it grows, `digest.rs` writes the markdown hand-off, `usage.rs` adds up the tokens used today |
-| `src/workspace.rs` | The Docker screen and its forms |
+| `src/office/` | The office. `mod.rs` lays out the screen and handles its keys and clicks, `engine.rs` is the economy and saving, `catalog.rs` the shop, offices and rounds, `room.rs` the floor plan and walking paths, `people.rs` moves the agents, `paint.rs` and `canvas.rs` draw the half-block room, `credits.rs` counts ◆ credits, `journal.rs` pays for time argus was shut |
+| `src/office/server_room.rs` | The server room: racks laid out by project, their lights, and which rack a click hit |
+| `src/workspace.rs` | The Docker workspace and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
 Argus polls herdr once a second on its own thread. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds; a scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes. The Docker screen refreshes its lists and runs `docker stats` every two seconds while it is showing.
@@ -224,6 +250,7 @@ This crate declares its own empty `[workspace]`, so herdr's root `cargo` command
 ```sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked print_board -- --ignored --nocapture       # the Agents screen with sample data
+cargo test --locked print_board -- --ignored --nocapture       # the agent board with sample data
 cargo test --locked print_live_board -- --ignored --nocapture  # the same with this machine's agents and transcripts
+cargo run --release -- office-snapshot office.json [garage|loft|office|shop|growth]  # a demo office as JSON cells
 ```

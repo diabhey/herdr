@@ -564,14 +564,13 @@ impl Board {
                 .map(|lane| Selected::Lane(lane.id.clone()))
                 .or_else(|| entries.iter().find_map(|entry| self.selection_of(entry)));
         }
-        if let Some(Pending::Close { target, .. }) = &self.pending {
-            if self
+        if let Some(Pending::Close { target, .. }) = &self.pending
+            && self
                 .selected_agent()
                 .is_none_or(|agent| &agent.target != target)
-            {
-                self.pending = None;
-                self.notice = Some("Cancelled. The selection is no longer available.".into());
-            }
+        {
+            self.pending = None;
+            self.notice = Some("Cancelled. The selection is no longer available.".into());
         }
         let wanted = self.wanted_session();
         self.trace.open(wanted);
@@ -710,6 +709,27 @@ impl Board {
         agents
             .iter()
             .find(|agent| agent.target.pane_id == lane.pane_id)
+    }
+
+    /// The local pane the selection is on, for the office to light its desk.
+    pub fn selected_pane(&self) -> Option<&str> {
+        let lane = self.selected_lane()?;
+        (lane.live.is_some() && !lane.session.starts_with(MACHINE)).then_some(lane.pane_id.as_str())
+    }
+
+    /// The target to focus for a live local pane, if the board knows it.
+    pub fn local_target(&self, pane_id: &str) -> Option<host::AgentTarget> {
+        self.feed
+            .agents
+            .as_ref()?
+            .iter()
+            .find(|agent| agent.target.pane_id == pane_id)
+            .map(|agent| agent.target.clone())
+    }
+
+    /// A question or a search has the keys.
+    pub fn busy(&self) -> bool {
+        self.editing() || self.pending.is_some()
     }
 
     fn selected_agent(&self) -> Option<&Agent> {
@@ -1004,14 +1024,14 @@ impl Board {
             Some(Hit::ConfirmWithSession) => return self.confirm_with_session(),
             Some(Hit::Cancel) => self.pending = None,
             Some(Hit::Key(key)) if self.pending == Some(Pending::Choose) => {
-                return self.key(KeyCode::Char(key))
+                return self.key(KeyCode::Char(key));
             }
             _ if self.pending.is_some() => {}
             Some(Hit::Key(key)) if matches!(key, 'p' | 'r' | 'd') => return self.verb(key),
             Some(Hit::Key(key)) => return self.key(KeyCode::Char(key)),
             Some(Hit::Open) => return self.open(),
             Some(Hit::Pick(selected)) if self.selected.as_ref() == Some(&selected) => {
-                return self.open()
+                return self.open();
             }
             Some(Hit::Pick(selected)) => self.select(selected),
             Some(Hit::Trace) | None => {}

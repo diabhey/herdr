@@ -1,7 +1,7 @@
 //! Live resource usage. A background poller samples `docker stats` for every
 //! running container, and each container keeps a short history for the graphs.
 
-use super::engine::{json_lines, Engine};
+use super::engine::{Engine, json_lines};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};

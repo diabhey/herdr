@@ -1,10 +1,10 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{self, Read};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(8);
@@ -153,11 +153,11 @@ impl Engine {
             .map(|pipe| std::thread::spawn(move || read_output(pipe)));
         let started = Instant::now();
         let status = loop {
-            if let Some(status) = child.try_wait()? {
-                if stdout.is_finished() && stderr.as_ref().is_none_or(|thread| thread.is_finished())
-                {
-                    break status;
-                }
+            if let Some(status) = child.try_wait()?
+                && stdout.is_finished()
+                && stderr.as_ref().is_none_or(|thread| thread.is_finished())
+            {
+                break status;
             }
             if started.elapsed() >= timeout || (self.stopped() && !cleanup) {
                 #[cfg(unix)]

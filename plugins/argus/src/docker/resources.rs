@@ -1,4 +1,4 @@
-use super::engine::{json_lines, Engine};
+use super::engine::{Engine, json_lines};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;

@@ -257,6 +257,55 @@ struct Inventory {
     offset: usize,
 }
 
+/// The host and the outside world, as cable ends next to container ids.
+pub const HOST_END: &str = netmap::HOST;
+pub const EXTERNAL_END: &str = netmap::EXTERNAL;
+
+/// One connection on the live map: `from` opened it to `to` (container ids,
+/// or the host or outside world).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cable {
+    pub from: String,
+    pub to: String,
+    /// What `to` listens on: `:5432`, or `sock` for a unix socket.
+    pub port: String,
+    /// Bytes a second, when the map can count them.
+    pub rate: u64,
+    /// Connections are open now.
+    pub open: bool,
+    /// Traffic moved in the last few seconds.
+    pub busy: bool,
+}
+
+fn cable_of(link: &netmap::Link) -> Cable {
+    Cable {
+        from: link.key.from.clone(),
+        to: link.key.to.clone(),
+        port: match &link.key.target {
+            netmap::Endpoint::Tcp(port) => format!(":{port}"),
+            netmap::Endpoint::Unix(_) => "sock".into(),
+        },
+        rate: link.rate,
+        open: link.open(),
+        busy: link.rate > 0
+            || link
+                .activity
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(3)),
+    }
+}
+
+/// A container as the server room draws it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rack {
+    pub id: String,
+    pub name: String,
+    pub project: String,
+    /// Docker's state: running, exited, paused, restarting, created, dead.
+    pub state: String,
+    /// Percent of one CPU, once stats have come in.
+    pub cpu: Option<f64>,
+}
+
 pub struct App {
     engine: Engine,
     resource: Resource,
@@ -289,6 +338,8 @@ pub struct App {
     busy: Option<String>,
     operation_worker: Option<JoinHandle<()>>,
     notice: String,
+    /// The live map's diagram: the office's server room.
+    room: crate::office::server_room::ServerRoom,
     /// Container to select once the container list arrives (from the board).
     pending_focus: Option<String>,
     /// When the confirm dialog opened. Enter is ignored for a moment after,
@@ -339,6 +390,7 @@ impl App {
             operation_worker: None,
             notice: String::new(),
             pending_focus: None,
+            room: Default::default(),
             confirm_opened: now,
             stats: Stats::default(),
             stats_loading: false,
@@ -507,19 +559,19 @@ impl App {
             changed = true;
         }
 
-        if let Some((_, rx, _)) = &self.map_worker {
-            if let Ok(result) = rx.try_recv() {
-                self.map_loading = false;
-                self.next_map = now + Duration::from_secs(1);
-                match result {
-                    Ok(snapshot) => {
-                        self.map = Some(snapshot);
-                        self.map_error = None;
-                    }
-                    Err(error) => self.map_error = Some(error.to_string()),
+        if let Some((_, rx, _)) = &self.map_worker
+            && let Ok(result) = rx.try_recv()
+        {
+            self.map_loading = false;
+            self.next_map = now + Duration::from_secs(1);
+            match result {
+                Ok(snapshot) => {
+                    self.map = Some(snapshot);
+                    self.map_error = None;
                 }
-                changed = true;
+                Err(error) => self.map_error = Some(error.to_string()),
             }
+            changed = true;
         }
 
         if !visible {
@@ -723,10 +775,10 @@ impl App {
                     if let Modal::Confirm(operation) =
                         std::mem::replace(&mut self.modal, Modal::None)
                     {
-                        if operation.attach {
-                            if let Some(Step::Shell(script)) = operation.steps.first() {
-                                return Some(self.engine.shell_command(script));
-                            }
+                        if operation.attach
+                            && let Some(Step::Shell(script)) = operation.steps.first()
+                        {
+                            return Some(self.engine.shell_command(script));
                         }
                         self.run(operation);
                     }
@@ -788,14 +840,12 @@ impl App {
                     KeyCode::Char(c) => choices.iter().position(|choice| choice.key == c),
                     _ => None,
                 };
-                if let Some(index) = chosen {
-                    if let Modal::Menu { mut choices, .. } =
+                if let Some(index) = chosen
+                    && let Modal::Menu { mut choices, .. } =
                         std::mem::replace(&mut self.modal, Modal::None)
-                    {
-                        if index < choices.len() {
-                            self.ask(choices.swap_remove(index).operation);
-                        }
-                    }
+                    && index < choices.len()
+                {
+                    self.ask(choices.swap_remove(index).operation);
                 }
                 return None;
             }
@@ -964,7 +1014,7 @@ impl App {
             KeyCode::Char('e')
                 if matches!(self.resource, Resource::Containers | Resource::Compose) =>
             {
-                return self.act(ItemAction::Shell, None)
+                return self.act(ItemAction::Shell, None);
             }
             KeyCode::Char('r') => {
                 self.next_list = Instant::now();
@@ -1011,6 +1061,37 @@ impl App {
         }
     }
 
+    /// The container selected in the list, when the list shows containers.
+    pub fn selected_container(&self) -> Option<&str> {
+        (self.resource == Resource::Containers)
+            .then(|| self.selected())
+            .flatten()
+            .map(|item| item.id.as_str())
+    }
+
+    /// A click on a rack in the server room selects its container. Returns
+    /// whether the click landed on one.
+    pub fn room_click(&mut self, column: u16, row: u16) -> bool {
+        if self.map_scope.is_none() || self.map_details {
+            return false;
+        }
+        match self.room.click(column, row) {
+            Some((id, name)) => {
+                // Selecting it would narrow the map to it; the room stays whole.
+                let (scope, details, pan) = (self.map_scope.clone(), self.map_details, self.map_x);
+                self.focus_container(&id, &name);
+                (self.map_scope, self.map_details, self.map_x) = (scope, details, pan);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Select a container from the server room.
+    pub fn focus_container(&mut self, id: &str, name: &str) {
+        self.click_item(Resource::Containers, id, name);
+    }
+
     pub fn click_item(&mut self, resource: Resource, id: &str, name: &str) {
         let on_map = self.map_scope.is_some();
         if self.resource != resource {
@@ -1026,12 +1107,10 @@ impl App {
             self.list.select(Some(index));
             self.reset_detail();
             // Stay on the map, focused on what was clicked, when it can be mapped.
-            if on_map {
-                if let Some(scope) = self.selection_scope() {
-                    let (details, pan) = (self.map_details, self.map_x);
-                    self.open_map(scope);
-                    (self.map_details, self.map_x) = (details, pan);
-                }
+            if on_map && let Some(scope) = self.selection_scope() {
+                let (details, pan) = (self.map_details, self.map_x);
+                self.open_map(scope);
+                (self.map_details, self.map_x) = (details, pan);
             }
         }
     }
@@ -1138,6 +1217,9 @@ impl App {
             if resource == self.resource {
                 self.move_selection(delta as isize);
             }
+        } else if self.map_scope.is_some() && !self.map_details {
+            // The live map's server room scrolls on its own.
+            self.room.wheel(i32::from(delta.signum()));
         } else {
             self.scroll_by(delta);
         }

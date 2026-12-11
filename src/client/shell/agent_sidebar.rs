@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::Line,
     widgets::{Paragraph, Widget},
 };
@@ -12,6 +12,10 @@ use super::*;
 
 pub(super) struct AgentRow {
     pub(super) pane_id: String,
+    /// A short name for the office desk: the tab's name, else the space's.
+    pub(super) label: String,
+    /// The agent program (claude, codex, …), for its shirt in the office.
+    pub(super) kind: Option<String>,
     pub(super) status: crate::api::schema::AgentStatus,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
@@ -55,14 +59,18 @@ pub(super) fn render_agent_panel(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     collapsed: bool,
+    office_view: bool,
+    office_cash: Option<u64>,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
+    let office_view = office_command(snapshot).map(|_| office_view);
     if !render_agent_panel_header(
         buffer,
         area,
         snapshot.agent_view_label.as_deref(),
         collapsed,
+        office_view,
         AgentAttention::count(&snapshot.agents),
         config,
         hits,
@@ -70,7 +78,15 @@ pub(super) fn render_agent_panel(
         return;
     }
 
+    render_office_row(buffer, area, snapshot, office_cash, config, hits);
     let rows = agent_rows(snapshot, config, None);
+    if office_view == Some(true) {
+        let desks: Vec<&AgentRow> = rows.iter().collect();
+        for (rect, index) in render_office_floor(buffer, area, &desks, config, hits) {
+            hits.agents.push((rect, rows[index].pane_id.clone()));
+        }
+        return;
+    }
     render_agent_list(
         buffer,
         area,
@@ -88,6 +104,293 @@ pub(super) fn render_agent_panel(
             render_agent_row(buffer, rect, row, config);
         },
     );
+}
+
+/// The key binding that opens the argus office: a plugin action described as
+/// `office`. The sidebar shows it as the office row instead of a tool.
+pub(super) fn office_command(
+    snapshot: &ClientShellSnapshot,
+) -> Option<&crate::protocol::ClientShellCommand> {
+    snapshot
+        .commands
+        .iter()
+        .find(|command| is_office_command(command))
+}
+
+pub(super) fn is_office_command(command: &crate::protocol::ClientShellCommand) -> bool {
+    command.action == crate::protocol::ClientShellCommandAction::PluginAction
+        && command
+            .description
+            .as_deref()
+            .is_some_and(|description| description.trim().eq_ignore_ascii_case("office"))
+}
+
+/// ` ▣ open      $6.02 · 2 working` in the blank row under the section header.
+/// A click runs the office binding, which opens the office and its agent board.
+pub(super) fn render_office_row(
+    buffer: &mut Buffer,
+    area: Rect,
+    snapshot: &ClientShellSnapshot,
+    office_cash: Option<u64>,
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) {
+    let Some(command) = office_command(snapshot) else {
+        return;
+    };
+    if area.height < 3 || area.width < 8 {
+        return;
+    }
+    // Leave the collapse toggle's gutter free, as the tools rows do.
+    let row = Rect::new(area.x, area.y + 2, area.width.saturating_sub(2), 1);
+    let working = snapshot
+        .agents
+        .iter()
+        .filter(|agent| agent.agent_status == crate::api::schema::AgentStatus::Working)
+        .count();
+    // The header already says office; this row opens it.
+    let label = " ▣ open";
+    let label_width = display_width(label) as u16;
+    put_text(
+        buffer,
+        row.x,
+        row.y,
+        row.width,
+        label,
+        Style::default()
+            .fg(config.palette.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    // The longest detail that fits beside the label.
+    let room = row.width.saturating_sub(label_width + 1);
+    if let Some(detail) = office_details(office_cash, working)
+        .into_iter()
+        .find(|detail| display_width(detail) as u16 <= room)
+    {
+        let detail_width = display_width(&detail) as u16;
+        put_text(
+            buffer,
+            row.right() - detail_width,
+            row.y,
+            detail_width,
+            &detail,
+            Style::default().fg(config.palette.overlay0),
+        );
+    }
+    if config.mouse_capture {
+        hits.tools
+            .push((row, command.command_id.clone(), command.action));
+    }
+}
+
+/// What the office row can say on its right, longest first: `$6.02 · 2 working`,
+/// `$6.02 ▶2`, `$6.02`. Before the office has saved, just who is working.
+fn office_details(cents: Option<u64>, working: usize) -> Vec<String> {
+    match cents {
+        Some(cents) => {
+            let cash = format!("${}.{:02}", cents / 100, cents % 100);
+            vec![
+                format!("{cash} · {working} working"),
+                format!("{cash} ▶{working}"),
+                cash,
+            ]
+        }
+        None => vec![format!("{working} working"), format!("▶{working}")],
+    }
+}
+
+const DESK_W: u16 = 6;
+const DESK_H: u16 = 4;
+
+/// The office: a desk for every agent, three pixel rows of half blocks and a
+/// name. Working agents sit at a lit screen, a blocked one stands and waves
+/// under `!`, an idle one has left an empty chair. Returns each desk drawn with
+/// its index in `desks`, for the caller's click targets.
+pub(super) fn render_office_floor(
+    buffer: &mut Buffer,
+    area: Rect,
+    desks: &[&AgentRow],
+    config: &ClientShellConfig,
+    hits: &mut ShellHitMap,
+) -> Vec<(Rect, usize)> {
+    // Under the header and the office row; the collapse gutter stays free.
+    let floor = Rect::new(
+        area.x,
+        area.y.saturating_add(3),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(3),
+    );
+    hits.agent_body = floor;
+    if floor.is_empty() {
+        return Vec::new();
+    }
+    if config.mouse_capture {
+        hits.office_floor = floor;
+    }
+    if desks.is_empty() {
+        put_text(
+            buffer,
+            floor.x,
+            floor.y,
+            floor.width,
+            " nobody in yet",
+            Style::default()
+                .fg(config.palette.overlay0)
+                .add_modifier(Modifier::DIM),
+        );
+        return Vec::new();
+    }
+    let across = (floor.width / DESK_W).max(1);
+    let down = (floor.height / DESK_H).max(1);
+    let room = (across * down) as usize;
+    let left = floor.x + floor.width.saturating_sub(across * DESK_W) / 2;
+    // With more agents than desks, the last desk says how many more there are.
+    let shown = if desks.len() > room {
+        room.saturating_sub(1)
+    } else {
+        desks.len()
+    };
+    let mut drawn = Vec::new();
+    for (index, desk) in desks.iter().take(shown).enumerate() {
+        let x = left + (index as u16 % across) * DESK_W;
+        let y = floor.y + (index as u16 / across) * DESK_H;
+        if y + DESK_H > floor.bottom() {
+            break;
+        }
+        let rect = Rect::new(x, y, DESK_W - 1, DESK_H);
+        paint_desk(buffer, rect, desk, config);
+        drawn.push((rect, index));
+    }
+    if shown < desks.len() {
+        let index = shown as u16;
+        let x = left + (index % across) * DESK_W;
+        let y = floor.y + (index / across) * DESK_H + 1;
+        put_text(
+            buffer,
+            x,
+            y,
+            DESK_W,
+            &format!("+{}", desks.len() - shown),
+            Style::default().fg(config.palette.overlay0),
+        );
+    }
+    drawn
+}
+
+fn office_shirt(kind: Option<&str>) -> Color {
+    let kind = kind.unwrap_or_default().to_ascii_lowercase();
+    let (r, g, b) = [
+        ("claude", (0xd9, 0x77, 0x57)),
+        ("codex", (0x10, 0xa3, 0x7f)),
+        ("cursor", (0x4b, 0x7b, 0xec)),
+        ("gemini", (0x8e, 0x75, 0xb2)),
+        ("copilot", (0x6e, 0x40, 0xc9)),
+        ("opencode", (0xe5, 0xa0, 0x0d)),
+    ]
+    .into_iter()
+    .find(|(name, _)| kind.contains(name))
+    .map_or((0x8a, 0x93, 0xa6), |(_, rgb)| rgb);
+    Color::Rgb(r, g, b)
+}
+
+/// One desk: rows 0-2 are pixels (two per cell, top and bottom), row 3 the name.
+fn paint_desk(buffer: &mut Buffer, rect: Rect, desk: &AgentRow, config: &ClientShellConfig) {
+    use crate::api::schema::AgentStatus;
+    const MONITOR: Color = Color::Rgb(0x26, 0x2a, 0x35);
+    const DESK: Color = Color::Rgb(0xa8, 0x74, 0x44);
+    const DESK_FRONT: Color = Color::Rgb(0x7d, 0x54, 0x34);
+    const CHAIR: Color = Color::Rgb(0x55, 0x5b, 0x6b);
+    const SKIN: Color = Color::Rgb(0xe0, 0xac, 0x7e);
+    let hair = [
+        Color::Rgb(0x2b, 0x1d, 0x14),
+        Color::Rgb(0x5a, 0x3a, 0x22),
+        Color::Rgb(0xa0, 0x64, 0x3a),
+        Color::Rgb(0x1c, 0x1c, 0x1c),
+    ][desk.pane_id.bytes().map(usize::from).sum::<usize>() % 4];
+    let shirt = office_shirt(desk.kind.as_deref());
+    let screen = match desk.status {
+        AgentStatus::Working => Color::Rgb(0x4c, 0xd9, 0x64),
+        AgentStatus::Blocked => Color::Rgb(0xff, 0xd1, 0x66),
+        _ => Color::Rgb(0x1c, 0x1f, 0x26),
+    };
+    // Six pixel rows by five columns; None shows the sidebar through.
+    let mut pixels: [[Option<Color>; 5]; 6] = [[None; 5]; 6];
+    pixels[0][1] = Some(MONITOR);
+    pixels[0][2] = Some(MONITOR);
+    pixels[0][3] = Some(MONITOR);
+    pixels[1][1] = Some(MONITOR);
+    pixels[1][2] = Some(screen);
+    pixels[1][3] = Some(MONITOR);
+    pixels[2] = [Some(DESK); 5];
+    pixels[3] = [Some(DESK_FRONT); 5];
+    match desk.status {
+        AgentStatus::Working => {
+            // Seated, back to you.
+            pixels[4][2] = Some(hair);
+            pixels[5][1] = Some(shirt);
+            pixels[5][2] = Some(shirt);
+            pixels[5][3] = Some(shirt);
+        }
+        AgentStatus::Blocked => {
+            // Standing, facing you, a hand up.
+            pixels[4][2] = Some(SKIN);
+            pixels[4][4] = Some(SKIN);
+            pixels[5][1] = Some(shirt);
+            pixels[5][2] = Some(shirt);
+            pixels[5][3] = Some(shirt);
+            pixels[5][4] = Some(shirt);
+        }
+        _ => {
+            // An empty chair.
+            pixels[4][2] = Some(CHAIR);
+            pixels[5][1] = Some(CHAIR);
+            pixels[5][3] = Some(CHAIR);
+        }
+    }
+    let background = buffer[(rect.x, rect.y)].bg;
+    for row in 0..3u16 {
+        for column in 0..5u16 {
+            let (x, y) = (rect.x + column, rect.y + row);
+            if x >= buffer.area.right() || y >= buffer.area.bottom() {
+                continue;
+            }
+            let top = pixels[row as usize * 2][column as usize];
+            let bottom = pixels[row as usize * 2 + 1][column as usize];
+            let cell = &mut buffer[(x, y)];
+            match (top, bottom) {
+                (None, None) => {}
+                (Some(top), None) => {
+                    cell.set_symbol("▀")
+                        .set_style(Style::default().fg(top).bg(background));
+                }
+                (None, Some(bottom)) => {
+                    cell.set_symbol("▄")
+                        .set_style(Style::default().fg(bottom).bg(background));
+                }
+                (Some(top), Some(bottom)) if top == bottom => {
+                    cell.set_symbol("█")
+                        .set_style(Style::default().fg(top).bg(background));
+                }
+                (Some(top), Some(bottom)) => {
+                    cell.set_symbol("▀")
+                        .set_style(Style::default().fg(top).bg(bottom));
+                }
+            }
+        }
+    }
+    let palette = &config.palette;
+    let (prefix, color) = match desk.status {
+        AgentStatus::Working => ("", status_color(desk.status, palette)),
+        AgentStatus::Blocked => ("!", status_color(desk.status, palette)),
+        AgentStatus::Done => ("✓", status_color(desk.status, palette)),
+        _ => ("", palette.overlay0),
+    };
+    let name: String = format!("{prefix}{}", desk.label).chars().take(5).collect();
+    let mut style = Style::default().fg(color);
+    if desk.focused {
+        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    put_text(buffer, rect.x, rect.y + 3, 5, &name, style);
 }
 
 /// Agents waiting on the user, shown on the header while the list is folded away.
@@ -141,10 +444,14 @@ pub(super) fn render_agent_panel_header(
     area: Rect,
     agent_view_label: Option<&str>,
     collapsed: bool,
+    // None without an office binding: the section is the plain agent list.
+    office_view: Option<bool>,
     attention: AgentAttention,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) -> bool {
+    hits.office_view_toggle = Rect::default();
+    hits.office_floor = Rect::default();
     if area.height == 0 {
         return false;
     }
@@ -165,7 +472,11 @@ pub(super) fn render_agent_panel_header(
         area.y + 1,
         area.width,
         super::sidebar_sections::SidebarSection::Agents,
-        "agents",
+        if office_view.is_some() {
+            "office"
+        } else {
+            "agents"
+        },
         collapsed,
         config,
         hits,
@@ -186,6 +497,27 @@ pub(super) fn render_agent_panel_header(
         }
         return false;
     }
+    if office_view == Some(true) {
+        // The office replaces the list; `☰ list` swaps it back in.
+        hits.agent_sort_toggle = Rect::default();
+        let label = "☰ list";
+        let width = display_width(label) as u16;
+        let rect = Rect::new(area.right().saturating_sub(width), area.y + 1, width, 1);
+        put_text(
+            buffer,
+            rect.x,
+            rect.y,
+            rect.width,
+            label,
+            Style::default()
+                .fg(config.palette.overlay0)
+                .add_modifier(Modifier::BOLD),
+        );
+        if config.mouse_capture {
+            hits.office_view_toggle = rect;
+        }
+        return true;
+    }
     let sort_label = agent_view_label.unwrap_or(match config.agent_panel_sort {
         crate::config::AgentPanelSortConfig::Spaces => "grouped",
         crate::config::AgentPanelSortConfig::Priority => "priority",
@@ -202,6 +534,21 @@ pub(super) fn render_agent_panel_header(
     } else {
         Rect::default()
     };
+    // `▣` left of the sort label brings the office back.
+    let office_rect = Rect::new(sort_rect.x.saturating_sub(2), area.y + 1, 1, 1);
+    if office_view.is_some() && office_rect.x > area.x + 8 {
+        put_text(
+            buffer,
+            office_rect.x,
+            office_rect.y,
+            1,
+            "▣",
+            Style::default().fg(config.palette.accent),
+        );
+        if config.mouse_capture {
+            hits.office_view_toggle = office_rect;
+        }
+    }
     put_text(
         buffer,
         sort_rect.x,
@@ -380,6 +727,8 @@ pub(super) fn agent_row(
     );
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
+        label: tab_label.unwrap_or(&workspace.label).to_string(),
+        kind: agent.agent.clone(),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
@@ -460,5 +809,20 @@ fn sidebar_status_text(status: crate::api::schema::AgentStatus) -> &'static str 
         AgentStatus::Done => "done",
         AgentStatus::Working => "working",
         AgentStatus::Idle | AgentStatus::Unknown => "idle",
+    }
+}
+
+#[cfg(test)]
+mod office_tests {
+    use super::office_details;
+
+    #[test]
+    fn office_details_shorten_to_fit() {
+        assert_eq!(
+            office_details(Some(602), 2),
+            vec!["$6.02 · 2 working", "$6.02 ▶2", "$6.02"]
+        );
+        assert_eq!(office_details(Some(5), 0)[2], "$0.05");
+        assert_eq!(office_details(None, 1), vec!["1 working", "▶1"]);
     }
 }

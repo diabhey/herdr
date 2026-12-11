@@ -299,6 +299,8 @@ pub(super) fn render_expanded(
         state.active_endpoint_id,
         config,
         collapsed.contains(sections::SidebarSection::Agents),
+        state.office_view,
+        (active_snapshot, state.system_widgets.office_cash()),
         state.agent_scroll,
         hits,
     );

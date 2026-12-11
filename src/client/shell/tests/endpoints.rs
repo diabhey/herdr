@@ -3031,3 +3031,35 @@ fn local_machine_takes_its_configured_name() {
     let state = ClientShellState::new(ClientShellConfig::from_config(&blank));
     assert_eq!(state.endpoint_label(&ClientEndpointId::Local), "Local");
 }
+
+#[test]
+fn the_office_row_shows_with_a_saved_machine_too() {
+    let (mut state, _) = state_with_remote();
+    let mut local = snapshot();
+    local.commands = vec![crate::protocol::ClientShellCommand {
+        command_id: "office-cmd".into(),
+        binding_label: "prefix+shift+o".into(),
+        binding_labels: vec!["prefix+shift+o".into()],
+        action: crate::protocol::ClientShellCommandAction::PluginAction,
+        description: Some("office".into()),
+    }];
+    state.set_snapshot(Box::new(local));
+    state.receive_office_cash(Some(602));
+    let frame = state
+        .compose(106, 30)
+        .expect("sidebar with a saved machine");
+
+    let (row, _, _) = state
+        .hits
+        .tools
+        .iter()
+        .find(|(_, id, _)| id == "office-cmd")
+        .cloned()
+        .expect("office row");
+    let buffer = frame.to_ratatui_buffer().expect("sidebar buffer");
+    let text: String = (row.x..row.right())
+        .map(|x| buffer[(x, row.y)].symbol().to_string())
+        .collect();
+    assert!(text.contains("▣ open"), "{text:?}");
+    assert!(text.contains("$6.02"), "{text:?}");
+}

@@ -1,11 +1,11 @@
-use crate::docker::{accent, muted, panel_block, Operation};
+use crate::docker::{Operation, accent, muted, panel_block};
 use crate::theme;
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
-use crate::navigation::{row, Hits, Target};
+use crate::navigation::{Hits, Target, row};
 
 #[derive(Clone, Copy)]
 pub enum FormKind {
@@ -63,8 +63,8 @@ pub enum FormAction {
 impl Form {
     pub fn new(kind: FormKind) -> Self {
         let mut values = vec![String::new(); kind.fields().len()];
-        if matches!(kind, FormKind::Compose) {
-            if let Some(path) = [
+        if matches!(kind, FormKind::Compose)
+            && let Some(path) = [
                 "compose.yaml",
                 "compose.yml",
                 "docker-compose.yml",
@@ -72,9 +72,8 @@ impl Form {
             ]
             .into_iter()
             .find(|file| std::path::Path::new(file).is_file())
-            {
-                values[0] = path.into();
-            }
+        {
+            values[0] = path.into();
         }
         Self {
             kind,

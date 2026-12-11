@@ -14,8 +14,8 @@
 //! on the right.
 
 use super::{
-    clean_title, fit, model, Board, Entry, Hit, Lane, Pending, Selected, SessionsView,
-    CLEANUP_DAYS, MACHINE,
+    Board, CLEANUP_DAYS, Entry, Hit, Lane, MACHINE, Pending, Selected, SessionsView, clean_title,
+    fit, model,
 };
 use crate::sessions::{self, Session};
 use crate::theme;

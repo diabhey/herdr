@@ -219,15 +219,19 @@ fn saved_machines_with_agents_get_a_section_and_route_actions_there() {
     );
 
     board.ingest_remote("m1", Err("ssh: timeout".into()), 1010);
-    assert!(board
-        .entries()
-        .contains(&Entry::Section("laptop · unreachable, last known".into())));
+    assert!(
+        board
+            .entries()
+            .contains(&Entry::Section("laptop · unreachable, last known".into()))
+    );
 
     board.set_machines(Vec::new(), 1020);
-    assert!(board
-        .lanes
-        .iter()
-        .all(|lane| !lane.session.starts_with(MACHINE)));
+    assert!(
+        board
+            .lanes
+            .iter()
+            .all(|lane| !lane.session.starts_with(MACHINE))
+    );
 }
 
 #[test]

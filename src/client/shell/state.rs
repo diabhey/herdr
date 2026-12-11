@@ -102,6 +102,10 @@ pub(super) struct ShellHitMap {
     pub(super) agent_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) agent_max_scroll: usize,
     pub(super) agent_sort_toggle: Rect,
+    /// The agents section's switch between the office and the agent list.
+    pub(super) office_view_toggle: Rect,
+    /// Open office floor: a click there shows the agent list.
+    pub(super) office_floor: Rect,
     pub(super) sidebar_divider: Rect,
     pub(super) sidebar_section_divider: Rect,
     pub(super) sidebar_section_toggles: Vec<(Rect, super::sidebar_sections::SidebarSection)>,
@@ -887,6 +891,8 @@ pub(crate) struct ClientShellState {
     pub(super) collapsed_sidebar_sections: super::sidebar_sections::CollapsedSidebarSections,
     pub(super) foot_row_limits: super::sidebar_sections::FootRowLimits,
     pub(super) agent_panel_sort_manual: bool,
+    /// The agents section shows the office (true) or the agent list.
+    pub(super) office_view: bool,
     pub(super) last_sidebar_divider_click: Option<std::time::Instant>,
     pub(super) chrome_drag: Option<ClientChromeDrag>,
     pub(super) workspace_press: Option<ClientWorkspacePress>,
@@ -1071,6 +1077,7 @@ impl ClientShellState {
                 system: preferences.sidebar_system_rows,
             },
             agent_panel_sort_manual: preferences.agent_panel_sort.is_some(),
+            office_view: true,
             last_sidebar_divider_click: None,
             chrome_drag: None,
             workspace_press: None,

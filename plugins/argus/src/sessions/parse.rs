@@ -1,7 +1,7 @@
 //! One JSONL line in, zero or more events out, per provider. `Reader` follows a
 //! transcript and its subagent files, reading only what was appended.
 
-use super::{parse_cursor_stamp, parse_rfc3339, Event, Kind, Meta, Provider, Session};
+use super::{Event, Kind, Meta, Provider, Session, parse_cursor_stamp, parse_rfc3339};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -122,10 +122,10 @@ impl Parser {
                 }
             }
             "assistant" => {
-                if let Some(model) = value["message"]["model"].as_str() {
-                    if !model.starts_with('<') {
-                        meta.model = Some(model.to_owned());
-                    }
+                if let Some(model) = value["message"]["model"].as_str()
+                    && !model.starts_with('<')
+                {
+                    meta.model = Some(model.to_owned());
                 }
                 let Some(blocks) = value["message"]["content"].as_array() else {
                     return;
@@ -340,11 +340,7 @@ trait OrIfEmpty {
 
 impl OrIfEmpty for String {
     fn or_if_empty(self, other: String) -> String {
-        if self.is_empty() {
-            other
-        } else {
-            self
-        }
+        if self.is_empty() { other } else { self }
     }
 }
 
@@ -502,10 +498,10 @@ impl Tail {
             return Ok(());
         };
         for line in buffer[..last_newline].split(|&b| b == b'\n') {
-            if let Ok(line) = std::str::from_utf8(line) {
-                if !line.trim().is_empty() {
-                    self.parser.line(line, meta, out);
-                }
+            if let Ok(line) = std::str::from_utf8(line)
+                && !line.trim().is_empty()
+            {
+                self.parser.line(line, meta, out);
             }
         }
         self.offset += last_newline as u64 + 1;
