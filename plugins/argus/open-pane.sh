@@ -26,26 +26,63 @@ fi
 
 state="${HERDR_PLUGIN_STATE_DIR:?}"
 lock="$state/office.pid"
+root="${HERDR_PLUGIN_ROOT:-/plugins/argus}"
 
-# The running argus: the pane its office lock names, else any argus tab pane
-# (one started before argus wrote its pane id).
-running=""
+# The pinned argus: the pane its office lock names, while its process lives.
+pinned=""
 if [ -f "$lock" ]; then
     pid=$(sed -n 1p "$lock")
     pane=$(sed -n 2p "$lock")
     if [ -n "$pid" ] && [ -n "$pane" ] && kill -0 "$pid" 2>/dev/null; then
-        running=$pane
+        pinned=$pane
     fi
 fi
-if [ -z "$running" ]; then
-    running=$("$herdr" pane list | jq -r --arg root "${HERDR_PLUGIN_ROOT:-/plugins/argus}" \
-        '[.result.panes[] | select((.cwd // "") == $root)][0].pane_id // empty')
-fi
 
-if [ -n "$running" ] && "$herdr" plugin pane focus "$running" >/dev/null 2>&1; then
-    # Ask it for the screen; it checks once a second.
-    printf '%s\n' "$screen" > "$state/argus-screen"
-    exit 0
+# Focus a pane as a plugin pane. 0: done. 2: it is not a plugin pane. 1: any
+# other failure, which proves nothing about the pane.
+focus_plugin_pane() {
+    out=$("$herdr" plugin pane focus "$1" 2>&1) && return 0
+    case "$out" in
+        *plugin_pane_not_found*) return 2 ;;
+    esac
+    return 1
+}
+
+# Other panes that look like argus: titled argus, in the plugin's folder. One
+# is either an argus started before it wrote its pane id, or what a server
+# restart left of the office, since herdr brings a plugin pane back as a plain
+# shell. Only a live one can be focused as a plugin pane, so trying tells.
+running=$pinned
+stale=""
+for pane in $("$herdr" pane list | jq -r --arg root "$root" \
+    '.result.panes[] | select((.label // "") == "argus" and (.cwd // "") == $root) | .pane_id'); do
+    [ "$pane" = "$pinned" ] && continue
+    code=0
+    focus_plugin_pane "$pane" || code=$?
+    case $code in
+        0) [ -n "$running" ] || running=$pane ;;
+        2) stale="$stale $pane" ;;
+    esac
+done
+
+# The office is somewhere else now: a leftover shell only clutters the space.
+close_stale() {
+    for pane in $stale; do
+        "$herdr" pane close "$pane" >/dev/null 2>&1 || true
+    done
+}
+
+if [ -n "$running" ]; then
+    code=0
+    focus_plugin_pane "$running" || code=$?
+    if [ "$code" -eq 0 ]; then
+        # Ask it for the screen; it checks once a second.
+        printf '%s\n' "$screen" > "$state/argus-screen"
+        close_stale
+        exit 0
+    fi
+    # The lock named a pane that is no longer an argus.
+    [ "$code" -eq 2 ] && stale="$stale $running"
 fi
 
 # Start argus in the argus space, making the space the first time.
@@ -67,3 +104,4 @@ fi
 if [ -n "$starter" ]; then
     "$herdr" pane close "$starter" >/dev/null 2>&1 || true
 fi
+close_stale
