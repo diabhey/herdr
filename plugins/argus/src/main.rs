@@ -1354,6 +1354,16 @@ impl App {
                         _ => {}
                     }
                 }
+                // Esc with nothing left to close goes back to the terminal the
+                // office was opened from, and leaves the office running.
+                if key.code == KeyCode::Esc
+                    && !self.popup
+                    && self.board.at_rest()
+                    && let Some((pane, tab)) = return_target(&self.state_dir)
+                    && herdr::focus_pane(&pane, &tab).is_ok()
+                {
+                    return Ok(false);
+                }
                 // Without a transcript to scroll, the page keys scroll the office.
                 if !self.board.busy() && !self.board.shows_transcripts() {
                     match key.code {
@@ -1886,6 +1896,15 @@ impl App {
     }
 }
 
+/// The pane and tab the office key was last pressed in, written by
+/// `open-pane.sh`. None when the office was never opened from a terminal.
+fn return_target(state_dir: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(state_dir.join("return-to")).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let pane = lines.next().filter(|pane| !pane.is_empty())?;
+    Some((pane.to_owned(), lines.next().unwrap_or_default().to_owned()))
+}
+
 /// herdr's sidebar has a row for the office with a dollar figure it reads from
 /// `office.json` in the plugin state folder (`cash`). It is what the sessions
 /// spent today. A save left by the idle game argus used to be is kept beside
@@ -2223,6 +2242,12 @@ mod tests {
         assert_eq!(read("office-game-save.json"), save);
         let figure: serde_json::Value = serde_json::from_str(&read("office.json")).expect("json");
         assert_eq!(figure["cash"], 13.0);
+        // The office key leaves the pane and tab it was pressed in.
+        assert_eq!(return_target(&dir), None);
+        std::fs::write(dir.join("return-to"), "w3:p1\nw3:t2\n").expect("write");
+        assert_eq!(return_target(&dir), Some(("w3:p1".into(), "w3:t2".into())));
+        std::fs::write(dir.join("return-to"), "\n").expect("write");
+        assert_eq!(return_target(&dir), None);
         // Without an office running, nothing else keeps the ledger.
         assert!(!office_running(&dir));
         std::fs::write(dir.join("office.pid"), format!("{}\n", std::process::id())).expect("write");

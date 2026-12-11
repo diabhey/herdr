@@ -1050,6 +1050,12 @@ impl Board {
             .map(|agent| agent.target.clone())
     }
 
+    /// Nothing is open that Esc would close first: no question, search, text
+    /// field or opened floor. Esc here leaves the office.
+    pub fn at_rest(&self) -> bool {
+        !self.busy() && self.trace.search.is_empty() && self.zoom.is_none()
+    }
+
     /// A question or a text field has the keys.
     pub fn busy(&self) -> bool {
         self.editing() || self.pending.is_some()
