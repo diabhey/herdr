@@ -91,6 +91,12 @@ if [ -n "$running" ]; then
     code=0
     focus_plugin_pane "$running" || code=$?
     if [ "$code" -eq 0 ]; then
+        # herdr moves the attached screens for a tab focus, not for a plugin
+        # pane focus, so name the office's tab as well.
+        tab=$("$herdr" pane get "$running" | jq -r '.result.pane.tab_id // empty')
+        if [ -n "$tab" ]; then
+            "$herdr" tab focus "$tab" >/dev/null 2>&1 || true
+        fi
         # Ask it for the screen; it checks once a second.
         printf '%s\n' "$screen" > "$state/argus-screen"
         close_stale
