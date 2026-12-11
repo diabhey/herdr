@@ -1335,6 +1335,47 @@ impl Board {
         self.trace.open(wanted);
     }
 
+    /// The floor's sessions in desk order, as the office seats them.
+    fn desks_on(&self, floor: usize) -> Vec<String> {
+        let mut panes: Vec<String> = self
+            .lanes
+            .iter()
+            .filter(|lane| {
+                lane.floor == Some(floor)
+                    && lane.live.is_some()
+                    && !lane.session.starts_with(MACHINE)
+            })
+            .map(|lane| lane.pane_id.clone())
+            .collect();
+        panes.sort();
+        panes.dedup();
+        panes
+    }
+
+    /// Walk along the floor: to the next desk (`+1`) or the one before
+    /// (`-1`). Past the last desk is the lift, where the floor is selected.
+    fn walk(&mut self, step: isize) {
+        let floor = self
+            .selected_floor()
+            .min(self.building.floors.len().saturating_sub(1));
+        let desks = self.desks_on(floor);
+        let at = self
+            .selected_pane()
+            .and_then(|pane| desks.iter().position(|desk| desk == pane));
+        let next = match (at, step > 0) {
+            (Some(index), true) => (index + 1 < desks.len()).then_some(index + 1),
+            (Some(index), false) => Some(index.saturating_sub(1)),
+            (None, true) => None,
+            (None, false) => desks.len().checked_sub(1),
+        };
+        match next {
+            Some(index) => {
+                self.select_pane(&desks[index]);
+            }
+            None => self.select(Selected::Floor(floor)),
+        }
+    }
+
     /// Step to the floor above (`+1`) or below (`-1`) the selection's.
     fn floor_step(&mut self, step: isize) {
         let floors = self.building.floors.len() as isize;
@@ -1516,6 +1557,13 @@ impl Board {
             // Esc steps back: out of a floor first, then out of the office.
             KeyCode::Esc if self.zoom.is_some() => self.set_zoom(None),
             KeyCode::Char('q') | KeyCode::Esc => return Outcome::Quit,
+            // With the building filling the office the arrows walk it: along
+            // the floor from desk to desk, and by lift to the next floor. With
+            // the list open they move through the list as `j` and `k` do.
+            KeyCode::Up if !self.shows_list() => self.floor_step(1),
+            KeyCode::Down if !self.shows_list() => self.floor_step(-1),
+            KeyCode::Right if !self.shows_list() => self.walk(1),
+            KeyCode::Left if !self.shows_list() => self.walk(-1),
             KeyCode::Up | KeyCode::Char('k') => self.select_offset(-1),
             KeyCode::Down | KeyCode::Char('j') => self.select_offset(1),
             KeyCode::Home | KeyCode::Char('g') => self.select_offset(isize::MIN / 2),

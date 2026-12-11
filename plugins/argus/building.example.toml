@@ -93,6 +93,11 @@ tools = ["docker", "docker-compose"]
 # cache_write = 3.75     # left out: 1.25 times input
 # cache_write_1h = 6.00  # left out: twice input
 
+# You. A small figure walks the office to whatever you select, half human and
+# half alien, with this name on the tag over its head. Top-level, like brands.
+#
+# avatar = "you"
+
 # Signs. Names to hang in the lobby and the board room: yours, your company's,
 # a product's. A sign is up to 24 characters. Colours are optional.
 #
