@@ -218,10 +218,10 @@ fn cursor_folder(project: &str) -> String {
             let joined = parts[..take].join("-");
             for name in [joined.clone(), joined.replace('-', ".")] {
                 let candidate = base.join(&name);
-                if candidate.is_dir() {
-                    if let Some(found) = walk(&candidate, &parts[take..]) {
-                        return Some(found);
-                    }
+                if candidate.is_dir()
+                    && let Some(found) = walk(&candidate, &parts[take..])
+                {
+                    return Some(found);
                 }
             }
         }

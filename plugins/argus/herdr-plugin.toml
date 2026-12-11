@@ -1,8 +1,8 @@
 id = "argus"
 name = "Argus"
-version = "0.5.0"
+version = "0.6.0"
 min_herdr_version = "0.9.5"
-description = "Your coding agents and their live sessions, plus a full Docker workspace"
+description = "Your coding agents in an office idle game beside their live sessions, plus a full Docker workspace"
 platforms = ["linux", "macos"]
 
 [[build]]
@@ -11,7 +11,7 @@ command = ["cargo", "build", "--release", "--locked"]
 # ── Agent recorder ───────────────────────────────────────────────────────
 # Every agent status change, pane move and pane close becomes one line in the
 # journal under HERDR_PLUGIN_STATE_DIR, so agent history exists even while
-# argus is shut.
+# argus is shut, and the office pays agents for work done while it was.
 [[events]]
 on = "pane.agent_status_changed"
 command = ["sh", "record.sh"]
@@ -27,10 +27,10 @@ on = "pane.closed"
 command = ["sh", "record.sh"]
 
 # ── Panes ────────────────────────────────────────────────────────────────
-# One app, two ways in. Both have the Agents and Docker screens; press 1
-# or 2 to switch.
+# One app, three ways in. All have the Office and Docker screens; press 1
+# or 2 to switch. The Office screen is the office room beside the agent board.
 
-# Quick look: a popup on the Agents screen that closes once you jump to an agent.
+# Quick look: a popup on the Office screen that closes once you jump to an agent.
 [[panes]]
 id = "board"
 title = "argus"
@@ -38,6 +38,13 @@ placement = "popup"
 width = "90%"
 height = "80%"
 command = ["sh", "run.sh", "board"]
+
+# The office in its own tab.
+[[panes]]
+id = "office"
+title = "argus"
+placement = "tab"
+command = ["sh", "run.sh", "office"]
 
 # Workbench: its own tab, opened on the Docker screen.
 [[panes]]
@@ -52,6 +59,12 @@ id = "board"
 title = "Open argus agents"
 contexts = ["workspace"]
 command = ["sh", "open-pane.sh", "board"]
+
+[[actions]]
+id = "office"
+title = "Open the argus office in a tab"
+contexts = ["workspace"]
+command = ["sh", "open-pane.sh", "office"]
 
 [[actions]]
 id = "docker"

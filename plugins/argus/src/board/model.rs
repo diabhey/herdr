@@ -119,10 +119,10 @@ pub fn segments(
     let mut out = Vec::new();
     let mut open: Option<(i64, Status)> = None;
     let close = |out: &mut Vec<Segment>, open: Option<(i64, Status)>, end: i64| {
-        if let Some((start, status)) = open {
-            if end > start {
-                out.push(Segment { start, end, status });
-            }
+        if let Some((start, status)) = open
+            && end > start
+        {
+            out.push(Segment { start, end, status });
         }
     };
     for transition in transitions {
@@ -133,10 +133,10 @@ pub fn segments(
             // id follows as its own transition.
             Change::MovedTo(_) => continue,
         };
-        if let (Some((_, current)), Some(next)) = (open, next) {
-            if current == next {
-                continue;
-            }
+        if let (Some((_, current)), Some(next)) = (open, next)
+            && current == next
+        {
+            continue;
         }
         close(&mut out, open, transition.at);
         open = next.map(|status| (transition.at, status));
@@ -477,9 +477,11 @@ mod tests {
         assert_eq!(grouped.panes.len(), 1);
         let moved = PaneKey::new("/run/a.sock", "w2:p1");
         assert_eq!(grouped.current.get(&moved), Some(&0));
-        assert!(!grouped
-            .current
-            .contains_key(&PaneKey::new("/run/a.sock", "w1:p1")));
+        assert!(
+            !grouped
+                .current
+                .contains_key(&PaneKey::new("/run/a.sock", "w1:p1"))
+        );
         assert_eq!(
             segments(&grouped.panes[0].1, observed(Status::Blocked, 0), 100, 60),
             vec![seg(10, 60, Status::Working), seg(60, 100, Status::Blocked)]

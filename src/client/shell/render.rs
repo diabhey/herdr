@@ -251,6 +251,8 @@ pub(super) struct ShellRenderState<'a> {
     pub(super) reveal_navigation_workspace: &'a mut bool,
     pub(super) dragged_workspace_id: Option<&'a str>,
     pub(super) workspace_drop_indicator_row: Option<u16>,
+    /// The agents section shows the office instead of the agent list.
+    pub(super) office_view: bool,
 }
 
 pub(super) fn render_shell(

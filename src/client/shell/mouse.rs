@@ -2052,6 +2052,26 @@ impl ClientShellState {
                 if self.click_tool(point, outcome) {
                     return;
                 }
+                // The office and the agent list swap places: the header's switch,
+                // or a click on open office floor (not on a desk).
+                let on_desk = self
+                    .hits
+                    .agents
+                    .iter()
+                    .any(|(rect, _)| super::contains(*rect, point))
+                    || self
+                        .hits
+                        .endpoint_agents
+                        .iter()
+                        .any(|(rect, _, _)| super::contains(*rect, point));
+                if super::contains(self.hits.office_view_toggle, point)
+                    || (super::contains(self.hits.office_floor, point) && !on_desk)
+                {
+                    self.office_view = !self.office_view;
+                    self.agent_scroll = 0;
+                    outcome.repaint = true;
+                    return;
+                }
                 if super::contains(self.hits.agent_sort_toggle, point) {
                     let sort = match self.config.agent_panel_sort {
                         crate::config::AgentPanelSortConfig::Spaces => {

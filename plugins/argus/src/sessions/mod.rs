@@ -132,16 +132,17 @@ pub fn claude_roots(home: &Path) -> Vec<(String, PathBuf)> {
         extra.sort();
         roots.extend(extra);
     }
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) {
-        if dir.join("projects").is_dir() && !roots.iter().any(|(_, root)| *root == dir) {
-            let profile = dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.trim_start_matches('.').trim_start_matches("claude-"))
-                .unwrap_or("custom")
-                .to_owned();
-            roots.push((profile, dir));
-        }
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+        && dir.join("projects").is_dir()
+        && !roots.iter().any(|(_, root)| *root == dir)
+    {
+        let profile = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.trim_start_matches('.').trim_start_matches("claude-"))
+            .unwrap_or("custom")
+            .to_owned();
+        roots.push((profile, dir));
     }
     roots
 }
@@ -155,13 +156,12 @@ pub fn locate<'a>(
     session_id: Option<&str>,
     cwd: Option<&str>,
 ) -> Option<&'a Session> {
-    if let Some(id) = session_id.filter(|id| !id.is_empty()) {
-        if let Some(found) = catalog
+    if let Some(id) = session_id.filter(|id| !id.is_empty())
+        && let Some(found) = catalog
             .iter()
             .find(|s| s.provider == provider && s.id == id)
-        {
-            return Some(found);
-        }
+    {
+        return Some(found);
     }
     let cwd = cwd?.trim_end_matches('/');
     let key = cursor_key(cwd);
@@ -206,11 +206,7 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
             let hours: i64 = rest.get(1..3)?.parse().ok()?;
             let minutes: i64 = rest.get(4..6).and_then(|m| m.parse().ok()).unwrap_or(0);
             let total = hours * 3600 + minutes * 60;
-            if *sign == b'-' {
-                -total
-            } else {
-                total
-            }
+            if *sign == b'-' { -total } else { total }
         }
         _ => return None,
     };

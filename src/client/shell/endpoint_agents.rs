@@ -50,14 +50,21 @@ pub(super) fn render_expanded(
     active_endpoint_id: &ClientEndpointId,
     config: &ClientShellConfig,
     collapsed: bool,
+    office_view: bool,
+    office: (Option<&ClientShellSnapshot>, Option<u64>),
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
+    let office_view = office
+        .0
+        .and_then(super::agent_sidebar::office_command)
+        .map(|_| office_view);
     if !super::agent_sidebar::render_agent_panel_header(
         buffer,
         area,
         agent_view_label,
         collapsed,
+        office_view,
         super::agent_sidebar::AgentAttention::count(
             endpoints
                 .iter()
@@ -69,7 +76,23 @@ pub(super) fn render_expanded(
     ) {
         return;
     }
+    // The office row comes from the focused machine's key bindings.
+    if let (Some(snapshot), office_cash) = office {
+        super::agent_sidebar::render_office_row(buffer, area, snapshot, office_cash, config, hits);
+    }
     let rows = agent_rows(endpoints, active_endpoint_id, config);
+    if office_view == Some(true) {
+        let desks: Vec<&super::agent_sidebar::AgentRow> =
+            rows.iter().map(|row| &row.agent).collect();
+        for (rect, index) in
+            super::agent_sidebar::render_office_floor(buffer, area, &desks, config, hits)
+        {
+            let row = &rows[index];
+            hits.endpoint_agents
+                .push((rect, row.endpoint_id.clone(), row.agent.pane_id.clone()));
+        }
+        return;
+    }
     super::agent_sidebar::render_agent_list(
         buffer,
         area,

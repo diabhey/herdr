@@ -260,6 +260,8 @@ pub(crate) fn render_sidebar(
         snapshot,
         config,
         collapsed.contains(sections::SidebarSection::Agents),
+        state.office_view,
+        state.system_widgets.office_cash(),
         state.agent_scroll,
         hits,
     );

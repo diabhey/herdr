@@ -107,6 +107,8 @@ fn tool_commands(snapshot: Option<&ClientShellSnapshot>) -> Vec<&ClientShellComm
             snapshot
                 .commands
                 .iter()
+                // The office binding has its own row in the agents section.
+                .filter(|command| !super::agent_sidebar::is_office_command(command))
                 .filter(|command| {
                     matches!(
                         command.action,

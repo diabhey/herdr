@@ -3,7 +3,7 @@
 //! are reached the same way, with `herdr --machine <id>` in front.
 
 use super::model::Status;
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
@@ -212,6 +212,16 @@ pub fn labels(machine: Option<&str>) -> anyhow::Result<Labels> {
         )?);
     }
     Ok(Labels { workspaces, tabs })
+}
+
+/// A new tab in argus's workspace, for an agent at a vacant office desk.
+pub fn new_tab() -> anyhow::Result<()> {
+    let workspace = std::env::var("HERDR_WORKSPACE_ID").ok();
+    let mut args = vec!["tab", "create", "--focus"];
+    if let Some(workspace) = workspace.as_deref() {
+        args.extend(["--workspace", workspace]);
+    }
+    call(None, &args).map(|_| ())
 }
 
 pub fn focus(target: &AgentTarget) -> anyhow::Result<()> {

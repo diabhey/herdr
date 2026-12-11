@@ -92,11 +92,17 @@ impl SystemReadings {
 pub(crate) struct SystemWidgets {
     readings: Option<SystemReadings>,
     agent_usage: Option<AgentUsage>,
+    /// The argus office's cash in cents, for the agents section's office row.
+    office_cash: Option<u64>,
     cpu_history: VecDeque<u8>,
     gpu_history: VecDeque<u8>,
 }
 
 impl SystemWidgets {
+    pub(super) fn office_cash(&self) -> Option<u64> {
+        self.office_cash
+    }
+
     fn receive(&mut self, readings: SystemReadings) {
         push_history(&mut self.cpu_history, readings.cpu_percent);
         push_history(&mut self.gpu_history, readings.gpu_percent);
@@ -177,6 +183,13 @@ impl ClientShellState {
     pub(crate) fn receive_system_readings(&mut self, readings: SystemReadings) -> bool {
         self.system_widgets.receive(readings);
         true
+    }
+
+    /// Returns true when the office's cash changed.
+    pub(crate) fn receive_office_cash(&mut self, cents: Option<u64>) -> bool {
+        let changed = self.system_widgets.office_cash != cents;
+        self.system_widgets.office_cash = cents;
+        changed
     }
 
     /// Returns true when the shown usage changed.

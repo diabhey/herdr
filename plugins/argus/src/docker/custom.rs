@@ -12,7 +12,7 @@
 //! ```
 
 use super::resources::{Item, Kind};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::PathBuf;
 

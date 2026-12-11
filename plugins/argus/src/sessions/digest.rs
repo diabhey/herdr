@@ -1,7 +1,7 @@
 //! A markdown hand-off for a session: what was asked, what ran, what changed,
 //! and where it stopped. Paste it into a new session to carry on.
 
-use super::{clock, first_line, truncate, Event, Kind, Meta, Session};
+use super::{Event, Kind, Meta, Session, clock, first_line, truncate};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 

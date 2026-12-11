@@ -1,10 +1,10 @@
 use super::diagram::{self, Card, Direction, Wire};
 use super::engine::display_text;
 use super::logs::highlight;
-use super::netmap::{Endpoint, Link, Node, EXTERNAL, HOST};
+use super::netmap::{EXTERNAL, Endpoint, HOST, Link, Node};
 use super::resources::{Item, Kind};
 use super::{App, Detail, MapScope, Modal, Resource};
-use crate::navigation::{row, Hits, Target};
+use crate::navigation::{Hits, Target, row};
 use crate::{host::format_bytes, theme};
 use crossterm::event::KeyCode;
 use ratatui::prelude::*;
@@ -944,25 +944,20 @@ fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut header = vec![Line::from(status)];
     if membership && !app.map_details {
         header.push(Line::styled(
-            "No observed traffic · showing Docker network membership",
+            "No observed traffic yet · cables appear when containers connect",
             muted(),
         ));
     } else if !app.map_details {
-        let mut legend = vec![
-            Span::styled("─▶ ", Style::new().fg(theme::INFO)),
-            Span::styled("Open   ", muted()),
-            Span::styled("●─▶ ", accent()),
-            Span::styled("Activity   ", muted()),
-            Span::styled("┄▶ ", Style::new().fg(theme::WARN)),
-            Span::styled("Connecting", muted()),
-        ];
-        if inner.width >= 55 {
-            legend.extend([
-                Span::styled("   ─▶ ", muted()),
-                Span::styled("Recent", muted()),
-            ]);
-        }
-        header.push(Line::from(legend));
+        // The server room's cables.
+        header.push(Line::from(vec![
+            Span::styled("━ ", Style::new().fg(Color::Rgb(0xf0, 0xa0, 0x4b))),
+            Span::styled("traffic   ", muted()),
+            Span::styled("━ ", Style::new().fg(Color::Rgb(0x8a, 0x70, 0x52))),
+            Span::styled("open   ", muted()),
+            Span::styled("┄ ", Style::new().fg(Color::Rgb(0x6b, 0x72, 0x80))),
+            Span::styled("closed   ", muted()),
+            Span::styled("click a rack to select it", muted()),
+        ]));
     }
     if let Some(warning) = app.map_error.as_ref().or(map.warning.as_ref()) {
         header.push(Line::styled(
@@ -994,6 +989,44 @@ fn draw_map(frame: &mut Frame, app: &mut App, area: Rect) {
                 .wrap(Wrap { trim: true }),
             canvas,
         );
+        return;
+    }
+
+    if !app.map_details {
+        // The diagram is the office's server room: racks and their cables.
+        // Containers Docker no longer lists are gone: the map remembers them
+        // for a while, the room doesn't keep their racks.
+        let containers = &app.inventories[Resource::Containers as usize];
+        let racks: Vec<super::Rack> = nodes
+            .iter()
+            .filter(|node| {
+                node.running()
+                    || !containers.ready
+                    || containers.items.iter().any(|item| item.id == node.id)
+            })
+            .map(|node| {
+                let listed = containers.items.iter().find(|item| item.id == node.id);
+                super::Rack {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                    project: node.project.clone(),
+                    state: listed.map_or_else(
+                        || if node.running() { "running" } else { "exited" }.to_owned(),
+                        |item| item.state.clone(),
+                    ),
+                    cpu: app
+                        .stats
+                        .latest([node.id.as_str()])
+                        .map(|sample| sample.cpu),
+                }
+            })
+            .collect();
+        let cables: Vec<super::Cable> = links.iter().map(|link| super::cable_of(link)).collect();
+        let selected = app.selected_container().map(str::to_owned);
+        app.max_scroll = 0;
+        app.map_max_x = 0;
+        app.room
+            .draw(frame, canvas, &racks, &cables, selected.as_deref(), None);
         return;
     }
 

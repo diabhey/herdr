@@ -1,8 +1,8 @@
 //! The prune menu and bulk actions. Every choice asks for confirmation.
 
-use super::engine::{json_lines, Engine};
-use super::resources::{Item, Kind, Resource};
 use super::Operation;
+use super::engine::{Engine, json_lines};
+use super::resources::{Item, Kind, Resource};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;

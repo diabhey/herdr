@@ -3,6 +3,7 @@ mod docker;
 mod form;
 mod host;
 mod navigation;
+mod office;
 mod sessions;
 mod theme;
 mod workspace;
@@ -10,7 +11,7 @@ mod workspace;
 use board::host::{Agent, Labels, Machine};
 use board::journal::{Journal, Sessions};
 use board::trace::TraceUpdate;
-use board::{host as herdr, Board, Feed, Outcome};
+use board::{Board, Feed, Outcome, host as herdr};
 use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -19,18 +20,20 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use office::{Ask as OfficeAsk, Office};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 use sessions::parse::Reader;
 use sessions::{Catalog, Session};
 use std::collections::HashMap;
-use std::io::{stdout, IsTerminal, Stdout};
+use std::io::{IsTerminal, Stdout, stdout};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use workspace::{Request, Workspace};
 
@@ -38,7 +41,7 @@ type Tui = Terminal<CrosstermBackend<Stdout>>;
 
 const HELP: &str = "argus — everything running under herdr: coding agents and containers
 
-  argus [board]                  Open the Agents screen: agents, most urgent first, and their sessions
+  argus [office]                 Open the Office screen: the office room beside the agent board
   argus docker                   Open on the Docker screen (lists, details, live network map)
   argus summary [--hours N]      Print who worked and who waited (default 24h)
   argus sessions [--days N]      List Claude, Codex and Cursor sessions (default 3 days)
@@ -48,7 +51,8 @@ Options:
   --journal PATH                 Agent journal (default: $HERDR_PLUGIN_STATE_DIR/journal.jsonl)
 
 Inside herdr: herdr plugin action invoke argus.board  (or argus.docker)
-Agents keys: j/k select, Enter jump, p pause, r resume, d close, n next waiting,
+Office keys: s shop, u growth, t trophies; click a person or desk to jump to that agent.
+Board keys:  j/k select, Enter jump, p pause, r resume, d close, n next waiting,
              f filter, a agent, e expand, / search, S digest, J/K scroll, c closed panes,
              D docker, q close. 1 and 2 switch screens.";
 
@@ -103,12 +107,19 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         match arg.as_str() {
-            "board" => args.mode = Mode::Ui(Screen::Board),
+            "board" | "office" => args.mode = Mode::Ui(Screen::Board),
             "docker" => args.mode = Mode::Ui(Screen::Docker),
             // `argus docker map`: the map is already the Docker screen's first view.
             "map" => {}
             "summary" => summary = true,
             "sessions" => list = true,
+            "office-snapshot" => {
+                let out = raw
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("office-snapshot needs an output file"))?;
+                office::snapshot::write(std::path::Path::new(&out), raw.next().as_deref())?;
+                return Ok(None);
+            }
             "digest" => {
                 digest = Some(
                     raw.next()
@@ -265,6 +276,8 @@ enum Update {
     Machines(Vec<Machine>),
     /// One poll of a saved machine, by profile id.
     Remote(String, Result<(Vec<Agent>, Option<Labels>), String>),
+    /// The office's ◆ credits so far, and since when (unix ms).
+    Credits(Result<(f64, i64), String>),
 }
 
 /// Watches `herdr machine list` and runs one poller per enabled machine, so a
@@ -445,6 +458,14 @@ fn spawn_trace_reader(updates: Sender<Update>) -> Sender<Option<Session>> {
 struct App {
     screen: Screen,
     board: Board,
+    office: Office,
+    /// The last workspace and tab labels, for naming people in the office.
+    labels: Labels,
+    /// Held while this argus runs the office; see `OfficeLock`.
+    office_lock: Option<OfficeLock>,
+    office_dir: PathBuf,
+    /// Pay starts once the first agent list is in.
+    office_seen_agents: bool,
     workspace: Workspace,
     /// A popup has no pane id of its own; it closes once you jump to an agent.
     popup: bool,
@@ -461,7 +482,12 @@ impl App {
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
         self.draw_bar(frame, bar);
         match self.screen {
-            Screen::Board => self.board.draw(frame, body),
+            Screen::Board => {
+                self.office.highlight = self.board.selected_pane().map(str::to_owned);
+                if let Some(side) = self.office.draw(frame, body) {
+                    self.board.draw(frame, side);
+                }
+            }
             Screen::Docker => self.workspace.draw(frame, body),
         }
     }
@@ -480,8 +506,8 @@ impl App {
         put(frame, " argus ", theme::selected());
         put(frame, "  ", Style::new());
         for (screen, label) in [
-            (Screen::Board, " 1 Agents "),
-            (Screen::Docker, " 2 Docker "),
+            (Screen::Board, " 1 Office "),
+            (Screen::Docker, " 2 Server room "),
         ] {
             let style = if screen == self.screen {
                 Style::new()
@@ -512,11 +538,25 @@ impl App {
         }
         match self.screen {
             Screen::Board => {
+                if self.office.wants_keys() {
+                    self.office.key(key);
+                    return Ok(false);
+                }
                 if key.code == KeyCode::Char('2') && !self.board.editing() {
                     self.screen = Screen::Docker;
                     return Ok(false);
                 }
+                if !self.board.busy() && self.office.hotkey(key.code) {
+                    return Ok(false);
+                }
+                let before = self.board.selected_pane().map(str::to_owned);
                 let outcome = self.board.key(key.code);
+                let after = self.board.selected_pane().map(str::to_owned);
+                if after != before
+                    && let Some(pane) = after
+                {
+                    self.office.show_pane(&pane);
+                }
                 self.apply(outcome)
             }
             Screen::Docker => {
@@ -549,6 +589,12 @@ impl App {
             }
         }
         match self.screen {
+            Screen::Board
+                if self.office.contains(mouse.column, mouse.row) || self.office.wants_keys() =>
+            {
+                let ask = self.office.mouse(mouse);
+                self.ask(ask)
+            }
             Screen::Board => {
                 let outcome = match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -566,10 +612,107 @@ impl App {
                 };
                 self.apply(outcome)
             }
+            Screen::Docker
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self.workspace.docker.room_click(mouse.column, mouse.row) =>
+            {
+                Ok(false)
+            }
             Screen::Docker => {
                 let request = self.workspace.mouse(mouse);
                 self.request(term, request)
             }
+        }
+    }
+
+    /// Carry out what a click in the office asked for.
+    fn ask(&mut self, ask: OfficeAsk) -> anyhow::Result<bool> {
+        match ask {
+            OfficeAsk::Stay => Ok(false),
+            OfficeAsk::Jump(pane) => match self.board.local_target(&pane) {
+                Some(target) => self.apply(Outcome::Jump(target)),
+                None => {
+                    self.office.notify("That agent has just left.");
+                    Ok(false)
+                }
+            },
+            OfficeAsk::NewTab => {
+                match herdr::new_tab() {
+                    Ok(()) => self
+                        .office
+                        .notify("A new tab: start an agent there and it takes a desk."),
+                    Err(err) => self.office.notify(format!("Could not open a tab: {err:#}")),
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Once a second: pay working agents, save now and then, and take over
+    /// the office when the argus that ran it has gone.
+    /// The launcher asks a running argus for a screen through a file, since
+    /// it reuses this argus rather than starting another.
+    fn take_screen_request(&mut self) -> bool {
+        let path = self.office_dir.join("argus-screen");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let _ = std::fs::remove_file(&path);
+        let screen = match text.trim() {
+            "office" | "board" => Screen::Board,
+            "docker" => Screen::Docker,
+            _ => return false,
+        };
+        let changed = self.screen != screen;
+        if screen == Screen::Board || !self.workspace.editing() {
+            self.screen = screen;
+        }
+        changed
+    }
+
+    fn office_second(&mut self, saved: &mut Instant) {
+        if self.office_lock.is_none() {
+            if let Ok(Some(lock)) = OfficeLock::take(&self.office_dir) {
+                if let Ok(engine) = office_engine(&self.office_dir) {
+                    let credits = (
+                        self.office.engine.credits_total,
+                        self.office.engine.credits_since,
+                    );
+                    self.office.engine = engine;
+                    (
+                        self.office.engine.credits_total,
+                        self.office.engine.credits_since,
+                    ) = credits;
+                    self.office.owner = true;
+                    self.office_lock = Some(lock);
+                    let agents = self.office.agents.clone();
+                    self.office.set_agents(agents);
+                }
+            } else if let Ok(engine) = office_engine(&self.office_dir) {
+                // Watching: follow what the other argus saved.
+                let credits = (
+                    self.office.engine.credits_total,
+                    self.office.engine.credits_since,
+                );
+                self.office.engine = engine;
+                (
+                    self.office.engine.credits_total,
+                    self.office.engine.credits_since,
+                ) = credits;
+            }
+            return;
+        }
+        if self.office_seen_agents {
+            self.office
+                .engine
+                .tick(&self.office.agents, office::engine::now_ms());
+        }
+        if self.office.engine.dirty() && saved.elapsed() >= OFFICE_SAVE {
+            if let Err(err) = self.office.engine.save() {
+                self.office
+                    .notify(format!("Could not save the office: {err:#}"));
+            }
+            *saved = Instant::now();
         }
     }
 
@@ -667,7 +810,22 @@ impl App {
         while let Ok(update) = updates.try_recv() {
             changed = true;
             match update {
-                Update::Herdr(feed) => self.board.ingest(feed, now()),
+                Update::Herdr(feed) => {
+                    if let Some(labels) = &feed.labels {
+                        self.labels = labels.clone();
+                    }
+                    if let Some(agents) = &feed.agents {
+                        self.office
+                            .set_agents(office::agent::from_host(agents, &self.labels));
+                        self.office_seen_agents = true;
+                    }
+                    self.board.ingest(feed, now())
+                }
+                Update::Credits(Ok((total, since))) => {
+                    self.office.engine.credits_total = total;
+                    self.office.engine.credits_since = Some(since);
+                }
+                Update::Credits(Err(err)) => self.office.notify(format!("Credits: {err}")),
                 Update::Catalog(sessions) => self.board.set_catalog(sessions),
                 Update::Energy(used, budget) => self.board.energy = Some((used, budget)),
                 Update::Trace(update) => self.board.ingest_trace(update),
@@ -809,9 +967,46 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         .as_ref()
         .and_then(|journal| journal.path().parent())
         .map(|dir| dir.join("days.json"));
+    let office_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::state_dir().map(|dir| dir.join("argus")))
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local/state/argus")))
+        .unwrap_or_else(std::env::temp_dir);
+    let office_lock = OfficeLock::take(&office_dir)?;
+    let mut engine = office_engine(&office_dir)?;
+    let mut away = 0.0;
+    if office_lock.is_some() {
+        // Pay for the work done while no argus was open.
+        if let Some(journal) = &journal {
+            let now = office::engine::now_ms();
+            let socket = std::env::var("HERDR_SOCKET_PATH").ok();
+            let text = office::journal::read(journal.path());
+            let seconds = office::journal::working_seconds(
+                &text,
+                socket.as_deref(),
+                engine.state.last_tick / 1000,
+                now / 1000,
+            );
+            away = engine.pay_offline(&seconds, now);
+        }
+    }
+    let mut office = Office::new(engine, office_lock.is_some());
+    if away >= 0.01 {
+        office.notify(format!(
+            "While argus was shut your agents earned {}.",
+            office::catalog::money(away)
+        ));
+    }
+    spawn_credit_counter(sender.clone(), office_dir.clone());
     let mut app = App {
         screen,
         board: Board::new(journal.is_some(), session),
+        office,
+        labels: Labels::default(),
+        office_lock,
+        office_dir,
+        office_seen_agents: false,
         workspace: Workspace::new(),
         popup: std::env::var_os("HERDR_PANE_ID").is_none(),
         tabs: Vec::new(),
@@ -835,13 +1030,32 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
         let mut redraw = true;
         let mut second = now();
+        let mut next_frame = Instant::now();
+        let mut saved = Instant::now();
+        catch_signals();
         loop {
+            if STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            if Instant::now() >= next_frame {
+                next_frame = Instant::now() + OFFICE_FRAME;
+                match app.screen {
+                    Screen::Board => app.office.frame(),
+                    // The server room in the live map animates.
+                    Screen::Docker => {}
+                }
+                redraw = true;
+            }
             redraw |= app.receive(&updates);
             app.sync_trace();
             redraw |= app.workspace.docker.tick(app.screen == Screen::Docker);
             if now() != second {
                 second = now();
                 app.board.tick(second);
+                app.office_second(&mut saved);
+                if app.office_lock.is_some() {
+                    redraw |= app.take_screen_request();
+                }
                 redraw |= app.screen == Screen::Board;
             }
             if redraw {
@@ -863,6 +1077,20 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
                 {
                     app.mouse(&mut term, mouse)?
                 }
+                // Moves and drags only matter while placing furniture.
+                Event::Mouse(mouse)
+                    if app.screen == Screen::Board
+                        && app.office.wants_keys()
+                        && matches!(
+                            mouse.kind,
+                            MouseEventKind::Moved
+                                | MouseEventKind::Drag(MouseButton::Left)
+                                | MouseEventKind::Up(MouseButton::Left)
+                        ) =>
+                {
+                    app.office.mouse(mouse);
+                    false
+                }
                 Event::Resize(..) => false,
                 _ => continue,
             };
@@ -874,5 +1102,83 @@ fn run(screen: Screen, journal: Option<Journal>, session: String) -> anyhow::Res
         Ok(())
     })();
     leave()?;
+    if app.office_lock.is_some() {
+        app.office.engine.save()?;
+    }
     result
+}
+
+/// One office animation frame.
+const OFFICE_FRAME: Duration = Duration::from_millis(90);
+const OFFICE_SAVE: Duration = Duration::from_secs(10);
+const CREDITS_POLL: Duration = Duration::from_secs(60);
+
+fn office_engine(dir: &std::path::Path) -> anyhow::Result<office::engine::Engine> {
+    office::engine::Engine::load(dir.join("office.json"))
+}
+
+/// Counts ◆ credits from the agents' usage logs, once a minute.
+fn spawn_credit_counter(updates: Sender<Update>, dir: PathBuf) {
+    std::thread::spawn(move || {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        loop {
+            let now = office::engine::now_ms() as f64 / 1000.0;
+            let result = office::credits::scan(&home, &dir.join("office-credits.json"), now)
+                .map(|counter| (counter.total, (counter.started_at * 1000.0) as i64))
+                .map_err(|err| format!("{err:#}"));
+            if updates.send(Update::Credits(result)).is_err() {
+                return;
+            }
+            std::thread::sleep(CREDITS_POLL);
+        }
+    });
+}
+
+/// Only one argus runs the office at a time, or agents would be paid twice.
+/// Others show it and take over once that argus closes.
+struct OfficeLock(PathBuf);
+
+impl OfficeLock {
+    fn take(dir: &std::path::Path) -> anyhow::Result<Option<OfficeLock>> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("office.pid");
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(Ok(pid)) = text.lines().next().map(|line| line.trim().parse::<i32>())
+            && pid != std::process::id() as i32
+            // SAFETY: signal 0 only checks that the process exists.
+            && unsafe { libc::kill(pid, 0) } == 0
+        {
+            return Ok(None);
+        }
+        // The pane id lets the launcher bring this argus back instead of
+        // opening another one.
+        let pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
+        std::fs::write(&path, format!("{}\n{pane}\n", std::process::id()))?;
+        Ok(Some(OfficeLock(path)))
+    }
+}
+
+impl Drop for OfficeLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Set when herdr closes the pane (SIGHUP) or argus is asked to stop, so the
+/// office still saves on the way out.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn catch_signals() {
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe {
+            libc::signal(signal, on_signal as *const () as libc::sighandler_t);
+        }
+    }
 }

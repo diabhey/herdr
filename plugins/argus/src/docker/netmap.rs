@@ -1,5 +1,5 @@
 // Ported from diabhey/lazydocker pkg/commands/netmap.go. See LAZYDOCKER-LICENSE.
-use super::engine::{json_lines, Engine};
+use super::engine::{Engine, json_lines};
 use super::resources::{self, Resource};
 use anyhow::Result;
 use serde::Deserialize;
@@ -772,15 +772,15 @@ impl Collector {
             if self.previous.is_some() && !self.flows.contains(flow) {
                 link.fresh += 1;
             }
-            if let Some(&current) = counters.as_ref().and_then(|c| c.get(flow)) {
-                if let Some(&previous) = self.totals.get(flow) {
-                    link.rate = link.rate.saturating_add(delta_rate(current, previous));
-                }
+            if let Some(&current) = counters.as_ref().and_then(|c| c.get(flow))
+                && let Some(&previous) = self.totals.get(flow)
+            {
+                link.rate = link.rate.saturating_add(delta_rate(current, previous));
             }
-            if let Some(remote) = &connection.remote {
-                if link.remotes.len() < 4 {
-                    link.remotes.insert(remote.clone());
-                }
+            if let Some(remote) = &connection.remote
+                && link.remotes.len() < 4
+            {
+                link.remotes.insert(remote.clone());
             }
         }
         for (inode, key) in &unix {

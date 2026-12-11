@@ -162,3 +162,157 @@ fn dragging_the_system_line_resizes_it_and_persists() {
     );
     std::fs::remove_file(path).expect("remove sidebar preferences");
 }
+
+#[test]
+fn the_office_binding_is_a_row_under_the_agents_header_that_opens_it() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projection = snapshot();
+    projection.commands = vec![
+        crate::protocol::ClientShellCommand {
+            command_id: "office-cmd".into(),
+            binding_label: "prefix+shift+o".into(),
+            binding_labels: vec!["prefix+shift+o".into()],
+            action: crate::protocol::ClientShellCommandAction::PluginAction,
+            description: Some("office".into()),
+        },
+        crate::protocol::ClientShellCommand {
+            command_id: "files-cmd".into(),
+            binding_label: "prefix+f".into(),
+            binding_labels: vec!["prefix+f".into()],
+            action: crate::protocol::ClientShellCommandAction::Popup,
+            description: Some("files".into()),
+        },
+    ];
+    state.set_snapshot(Box::new(projection));
+    state.set_pane_surface(surface());
+    assert!(state.receive_office_cash(Some(602)));
+    assert!(!state.receive_office_cash(Some(602)));
+    state.compose(106, 30).expect("sidebar frame");
+
+    let office_rows: Vec<Rect> = state
+        .hits
+        .tools
+        .iter()
+        .filter(|(_, id, _)| id == "office-cmd")
+        .map(|(rect, _, _)| *rect)
+        .collect();
+    assert_eq!(office_rows.len(), 1, "one office row, not also a tool row");
+    let row = office_rows[0];
+    assert!(row.y < state.hits.agent_body.y, "above the agent list");
+    assert!(
+        state.hits.tools.iter().any(|(_, id, _)| id == "files-cmd"),
+        "other tools stay in the tools section"
+    );
+
+    let outcome = click(&mut state, row);
+    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+        panic!("expected the office command: {:?}", outcome.actions);
+    };
+    let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
+        panic!("expected a command invocation");
+    };
+    assert_eq!(params.command_id, "office-cmd");
+}
+
+fn office_state() -> ClientShellState {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projection = snapshot();
+    projection.commands = vec![crate::protocol::ClientShellCommand {
+        command_id: "office-cmd".into(),
+        binding_label: "prefix+shift+o".into(),
+        binding_labels: vec!["prefix+shift+o".into()],
+        action: crate::protocol::ClientShellCommandAction::PluginAction,
+        description: Some("office".into()),
+    }];
+    projection.agents = [
+        ("pane_1", "claude", AgentStatus::Working),
+        ("pane_2", "codex", AgentStatus::Blocked),
+        ("pane_3", "cursor", AgentStatus::Idle),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(n, (pane, agent, status))| crate::protocol::ClientShellAgent {
+            pane_id: pane.into(),
+            workspace_id: "ws_1".into(),
+            tab_id: "tab_1".into(),
+            name: None,
+            display_agent: None,
+            agent: Some(agent.into()),
+            title: None,
+            terminal_title: None,
+            terminal_title_stripped: None,
+            agent_status: status,
+            state_change_seq: n as u64,
+            state_labels: Vec::new(),
+            tokens: Vec::new(),
+            focused: false,
+        },
+    )
+    .collect();
+    state.set_snapshot(Box::new(projection));
+    state.set_pane_surface(surface());
+    state.receive_office_cash(Some(602));
+    state
+}
+
+#[test]
+fn the_office_replaces_the_agent_list_and_swaps_back() {
+    let mut state = office_state();
+    let frame = state.compose(106, 30).expect("sidebar frame");
+    let buffer = frame.to_ratatui_buffer().expect("buffer");
+    let sidebar: Vec<String> = (0..30)
+        .map(|y| {
+            (0..26)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect()
+        })
+        .collect();
+    let text = sidebar.join("\n");
+    assert!(text.contains("office"), "the section is the office");
+    assert!(text.contains("☰ list"));
+    assert!(!state.hits.office_view_toggle.is_empty());
+    let desks = state.hits.agents.clone();
+    assert!(!desks.is_empty(), "every agent has a desk to click");
+
+    // A desk jumps to its agent; it does not swap views.
+    let desk = desks[0].0;
+    click(&mut state, desk);
+    assert!(state.office_view);
+
+    // The switch shows the list, and `▣` brings the office back.
+    let toggle = state.hits.office_view_toggle;
+    click(&mut state, toggle);
+    assert!(!state.office_view);
+    state.compose(106, 30).expect("list frame");
+    assert!(
+        !state.hits.agent_sort_toggle.is_empty(),
+        "the list has its sort toggle"
+    );
+    let toggle = state.hits.office_view_toggle;
+    click(&mut state, toggle);
+    assert!(state.office_view);
+
+    // Open floor under the desks shows the list too.
+    state.compose(106, 30).expect("office frame");
+    let floor = state.hits.office_floor;
+    let empty = Rect::new(floor.x, floor.bottom() - 1, 1, 1);
+    assert!(!state
+        .hits
+        .agents
+        .iter()
+        .any(|(rect, _)| super::super::contains(*rect, (empty.x, empty.y))));
+    click(&mut state, empty);
+    assert!(!state.office_view);
+}
+
+#[test]
+fn without_an_office_binding_the_section_stays_the_agent_list() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    state.compose(106, 30).expect("sidebar frame");
+    assert!(state.hits.office_view_toggle.is_empty());
+    assert!(state.hits.office_floor.is_empty());
+    assert!(!state.hits.agent_sort_toggle.is_empty());
+}
