@@ -17,34 +17,35 @@ const fn c(hex: u32) -> Rgb {
     Rgb::hex(hex)
 }
 
-const WALL: Rgb = c(0x2d2838);
-const WALL_TRIM: Rgb = c(0x1e1a27);
-const CARPET: Rgb = c(0x3a2f4f);
-const CARPET_LINE: Rgb = c(0x33294a);
-const SCREEN: Rgb = c(0x10131a);
-const BEZEL: Rgb = c(0x3b4150);
-const GRID: Rgb = c(0x222836);
+const WALL: Rgb = c(0x3a2038);
+const WALL_TRIM: Rgb = c(0x261428);
+const CARPET: Rgb = c(0x4a2037);
+const CARPET_LINE: Rgb = c(0x421c31);
+const SCREEN: Rgb = c(0x150d17);
+const BEZEL: Rgb = c(0x50384e);
+const GRID: Rgb = c(0x2a1c2c);
 const TABLE: Rgb = c(0x8a5a34);
 const TABLE_EDGE: Rgb = c(0x6b462b);
-const CHAIR: Rgb = c(0x23262f);
-const TEXT: Rgb = c(0xe6e6e6);
-const MUTED: Rgb = c(0x8a8f98);
+const CHAIR: Rgb = c(0x2e2233);
+const TEXT: Rgb = c(0xedd4d8);
+const MUTED: Rgb = c(0xab929f);
 const GREEN: Rgb = c(0x7bd88f);
 const RED: Rgb = c(0xff6b6b);
 const AMBER: Rgb = c(0xffb340);
-const YELLOW: Rgb = c(0xffd166);
+const YELLOW: Rgb = c(0xf08aa5);
 const GOLD: Rgb = c(0xf5d98a);
-const PLATE: Rgb = c(0x15181e);
-const LED_OFF: Rgb = c(0x2a2e36);
+const PLATE: Rgb = c(0x241426);
+const LED_OFF: Rgb = c(0x2e2233);
 
-/// A floor's colour on every chart, ground floor first.
+/// A floor's colour on every chart, ground floor first. Neighbours differ in
+/// lightness as well as hue, so stacked bars stay apart.
 const FLOOR_COLORS: [Rgb; 6] = [
-    c(0x5ac8fa),
-    c(0xf0a04b),
-    c(0x7bd88f),
-    c(0xf06292),
-    c(0xffd54f),
-    c(0xb39ddb),
+    c(0xf08aa5),
+    c(0xedd4d8),
+    c(0xc2325a),
+    c(0xba91a9),
+    c(0xf5cfd2),
+    c(0x8f6f9e),
 ];
 
 pub fn floor_color(floor: usize) -> Rgb {
@@ -137,7 +138,7 @@ pub fn strip(view: &Strip) -> Canvas {
             let x = screen_x + 2 + n as i32 * pitch;
             let today = n + 1 == days.len();
             let color = if !today {
-                c(0x5a8fb8)
+                c(0xba91a9)
             } else if view.live && (view.frame / 4).is_multiple_of(2) {
                 YELLOW.mix(c(0xffffff), 0.35)
             } else {
@@ -542,7 +543,7 @@ mod tests {
         // The peak day's bar reaches the top of the screen; an empty day
         // leaves only the baseline.
         let peak_x = 2 + 2 + (STRIP_DAYS as i32 - 3) * 3;
-        assert_eq!(canvas.get(peak_x, 3), Some(c(0x5a8fb8)));
+        assert_eq!(canvas.get(peak_x, 3), Some(c(0xba91a9)));
         assert_eq!(canvas.get(4, 3), Some(SCREEN));
         assert_eq!(canvas.get(4, 6), Some(GRID));
         // Today's bar is its own colour, and brighter on the pulse.

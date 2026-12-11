@@ -243,27 +243,27 @@ impl Trace {
             let full = self.expanded;
             let (mark, mark_style, body_style, limit) = match event.kind {
                 Kind::Prompt => (
-                    "❯ ",
-                    Style::new().fg(theme::ACCENT).bold(),
+                    "> ",
+                    Style::new().fg(theme::WAITING).bold(),
                     Style::new().bold(),
                     if full { 400 } else { 8 },
                 ),
-                Kind::Reply => ("⏺ ", Style::new(), Style::new(), if full { 400 } else { 6 }),
+                Kind::Reply => ("  ", Style::new(), Style::new(), if full { 400 } else { 6 }),
                 Kind::Thinking => (
-                    "✻ ",
+                    "∴ ",
                     muted,
                     muted.add_modifier(Modifier::ITALIC),
                     if full { 400 } else { 1 },
                 ),
                 Kind::Tool => (
-                    "▸ ",
-                    Style::new().fg(theme::INFO),
+                    "● ",
+                    Style::new().fg(theme::WAITING),
                     Style::new(),
                     if full { 20 } else { 1 },
                 ),
                 Kind::Result => ("  ⎿ ", muted, muted, if full { 20 } else { 1 }),
                 Kind::Error => (
-                    "  ⎿ ",
+                    "  ✗ ",
                     Style::new().fg(theme::DANGER),
                     Style::new().fg(theme::DANGER),
                     if full { 20 } else { 2 },
@@ -274,7 +274,7 @@ impl Trace {
             if event.kind == Kind::Tool {
                 head.push(Span::styled(
                     format!("{} ", event.label),
-                    Style::new().fg(theme::INFO).bold(),
+                    Style::new().fg(theme::ACCENT).bold(),
                 ));
             }
             let text = if event.kind == Kind::Tool && event.text.is_empty() {
@@ -456,16 +456,16 @@ mod tests {
         trace.filter = Filter::All;
         let lines = text(trace.lines(40));
         assert!(
-            lines.iter().any(|l| l.ends_with("❯ fix the bug")),
+            lines.iter().any(|l| l.ends_with("> fix the bug")),
             "{lines:#?}"
         );
-        assert!(lines.iter().any(|l| l.contains("✻ think …")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains("∴ think …")), "{lines:#?}");
         assert!(
-            lines.iter().any(|l| l.contains("▸ Bash cargo test")),
+            lines.iter().any(|l| l.contains("● Bash cargo test")),
             "{lines:#?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("[Explore] ⏺ found it")),
+            lines.iter().any(|l| l.contains("[Explore]   found it")),
             "{lines:#?}"
         );
         trace.expanded = true;

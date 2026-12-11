@@ -26,22 +26,22 @@ const fn c(hex: u32) -> Rgb {
 const DESK: Rgb = c(0xa87444);
 const DESK_FRONT: Rgb = c(0x7d5434);
 const DESK_EDGE: Rgb = c(0x6b462b);
-const PANEL: Rgb = c(0x3d5a80);
-const SCREEN: Rgb = c(0x1c1f26);
+const PANEL: Rgb = c(0x6a2e4c);
+const SCREEN: Rgb = c(0x1f1220);
 const LAPTOP: Rgb = c(0x4a4f5a);
-const CHAIR: Rgb = c(0x3b3f4c);
-const LEGS: Rgb = c(0x2b2f3a);
+const CHAIR: Rgb = c(0x43354a);
+const LEGS: Rgb = c(0x2e2233);
 const KEYS: Rgb = c(0x9aa0aa);
 const WHITE: Rgb = c(0xececec);
-const TEXT: Rgb = c(0xe6e6e6);
-const MUTED: Rgb = c(0x8a8f98);
-const GREEN: Rgb = c(0x7bd88f);
-const YELLOW: Rgb = c(0xffd166);
-const AMBER: Rgb = c(0xffb340);
-const RED: Rgb = c(0xff6b6b);
-const BLUE: Rgb = c(0x8ec5ff);
-const PLATE: Rgb = c(0x15181e);
-const PANTS: Rgb = c(0x2b2f3a);
+const TEXT: Rgb = c(0xedd4d8);
+const MUTED: Rgb = c(0xab929f);
+const GREEN: Rgb = c(0xdeacc0);
+const YELLOW: Rgb = c(0xf08aa5);
+const AMBER: Rgb = c(0xeba9c2);
+const RED: Rgb = c(0xc2325a);
+const BLUE: Rgb = c(0xedd4d8);
+const PLATE: Rgb = c(0x241426);
+const PANTS: Rgb = c(0x2e2233);
 
 const SKIN: &[u32] = &[0xf2c9a0, 0xe0ac7e, 0xc68b59, 0x8d5b3c, 0xf7d7b5];
 const HAIR: &[u32] = &[0x2b1d14, 0x5a3a22, 0xa0643a, 0xd9b25f, 0x1c1c1c, 0x7a7a7a];
@@ -83,19 +83,19 @@ fn agent_shirt(kind: &str) -> Rgb {
 
 fn floor_colors(style: &str) -> (Rgb, Rgb) {
     match style {
-        "carpet" => (c(0x39465a), c(0x3e4c61)),
-        "tiles" => (c(0x5b6068), c(0x6b7079)),
-        "concrete" => (c(0x545759), c(0x4a4d4f)),
-        _ => (c(0x4a4036), c(0x40372e)),
+        "carpet" => (c(0x4a2a45), c(0x52304c)),
+        "tiles" => (c(0x5e4a59), c(0x6a5565)),
+        "concrete" => (c(0x4c3f4b), c(0x443843)),
+        _ => (c(0x4f3037), c(0x452a31)),
     }
 }
 
 fn wall_colors(style: &str) -> (Rgb, Rgb) {
     match style {
-        "sage" => (c(0x4b5e51), c(0x3a4a3f)),
-        "terracotta" => (c(0x7a4b3c), c(0x5e392d)),
-        "charcoal" => (c(0x2b2b2e), c(0x1c1c1e)),
-        _ => (c(0x2f3447), c(0x22252f)),
+        "sage" => (c(0x5e3f57), c(0x4a3145)),
+        "terracotta" => (c(0x7a3550), c(0x5e2940)),
+        "charcoal" => (c(0x3a2740), c(0x281a2e)),
+        _ => (c(0x4a2037), c(0x381828)),
     }
 }
 
@@ -555,9 +555,9 @@ fn paint_desk(canvas: &mut Canvas, pod: Pod, session: Option<&Occupant>, frame: 
                     length
                 };
                 let ink = if n.is_multiple_of(4) {
-                    c(0x7aa2f7)
+                    c(0xeba9c2)
                 } else if n.is_multiple_of(5) {
-                    c(0x9ece6a)
+                    c(0xf5cfd2)
                 } else {
                     MUTED
                 };

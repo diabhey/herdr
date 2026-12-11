@@ -139,9 +139,9 @@ pub fn draw(board: &mut Board, frame: &mut Frame, area: Rect) {
 
 fn color(status: Status) -> Style {
     Style::new().fg(match status {
-        Status::Working => Color::Green,
-        Status::Blocked => Color::Red,
-        Status::Done => Color::Blue,
+        Status::Working => theme::WORKING,
+        Status::Blocked => theme::WAITING,
+        Status::Done => theme::DONE,
         Status::Idle | Status::Unknown => MUTED,
     })
 }
@@ -740,9 +740,9 @@ fn team_lines(board: &Board, lane: &Lane, width: usize) -> Vec<Line<'static>> {
         let (mark, mark_style) = if member.done {
             ("✓", muted)
         } else if member.talking(board.now) {
-            ("∿", Style::new().fg(Color::Green).bold())
+            ("∿", Style::new().fg(theme::WORKING).bold())
         } else {
-            ("∿", Style::new().fg(Color::Green))
+            ("∿", Style::new().fg(theme::WORKING))
         };
         let when = if member.done {
             "done".to_owned()

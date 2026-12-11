@@ -13,21 +13,23 @@ const fn c(hex: u32) -> Rgb {
     Rgb::hex(hex)
 }
 
-const WALL: Rgb = c(0x262a35);
-const WALL_TRIM: Rgb = c(0x1b1e26);
-const TILE: Rgb = c(0x3a3f4b);
-const TILE_LINE: Rgb = c(0x31353f);
-const FRAME: Rgb = c(0x1a1d23);
-const BAY: Rgb = c(0x0e1014);
-const LED_OFF: Rgb = c(0x2a2e36);
+const WALL: Rgb = c(0x2a1830);
+const WALL_TRIM: Rgb = c(0x1e1122);
+const TILE: Rgb = c(0x3f2c42);
+const TILE_LINE: Rgb = c(0x352438);
+const FRAME: Rgb = c(0x1c1420);
+const BAY: Rgb = c(0x100a12);
+const LED_OFF: Rgb = c(0x2e2233);
 const GREEN: Rgb = c(0x4cd964);
 const AMBER: Rgb = c(0xffb340);
+/// A session at the door, as on the floors: the rack lights keep amber.
+const DOOR: Rgb = c(0xeba9c2);
 const RED: Rgb = c(0xff4d4d);
 const BLUE: Rgb = c(0x5ac8fa);
-const TEXT: Rgb = c(0xd8dce4);
-const MUTED: Rgb = c(0x7d8594);
-const YELLOW: Rgb = c(0xffd166);
-const PLATE: Rgb = c(0x15181e);
+const TEXT: Rgb = c(0xedd4d8);
+const MUTED: Rgb = c(0xab929f);
+const YELLOW: Rgb = c(0xf08aa5);
+const PLATE: Rgb = c(0x241426);
 
 /// The strip's height in terminal rows.
 pub const ROWS: u16 = 7;
@@ -55,7 +57,7 @@ impl Host {
         match self.reachable {
             None => ("connecting…".into(), MUTED),
             Some(false) => ("unreachable".into(), RED),
-            Some(true) if self.waiting > 0 => (format!("{} waiting on you", self.waiting), AMBER),
+            Some(true) if self.waiting > 0 => (format!("{} waiting on you", self.waiting), YELLOW),
             Some(true) if self.sessions == 0 => ("no sessions".into(), MUTED),
             Some(true) if self.sessions == 1 => ("1 session".into(), TEXT),
             Some(true) => (format!("{} sessions", self.sessions), TEXT),
@@ -111,7 +113,7 @@ fn door_line(view: &View) -> (String, Rgb) {
             0 => String::new(),
             more => format!(" (+{more})"),
         };
-        return (format!("▤ at the door: {name}{others} · {command}"), AMBER);
+        return (format!("▤ at the door: {name}{others} · {command}"), DOOR);
     }
     if !view.inside.is_empty() {
         return (format!("inside: {}", view.inside.join(", ")), GREEN);
@@ -141,7 +143,7 @@ pub fn paint(view: &View) -> Canvas {
     let (sign_fg, sign_bg) = if view.focused {
         (c(0x1c1c1c), YELLOW)
     } else {
-        (c(0x9ad0ec), PLATE)
+        (c(0xe8bdc9), PLATE)
     };
     canvas.bold(1, 0, sign, sign_fg, Some(sign_bg));
     let right = match view.trouble {

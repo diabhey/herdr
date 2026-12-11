@@ -194,7 +194,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 
 The building fills the screen, drawn in half-block pixels, two to a terminal cell. It descends from [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). Three lines under it say how many sessions there are and who is waiting, show the selected session as one row, and hold prompts and key hints. `l` puts the session list beside the building, and `h` does too when it opens transcripts.
 
-Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. A machine that has sessions also gets a level of its own under the server room, marked `U1`, `U2` and so on, with a desk for each of its sessions. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in yellow, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
+Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. A machine that has sessions also gets a level of its own under the server room, marked `U1`, `U2` and so on, with a desk for each of its sessions. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in rose, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
 
 | You see | It means |
 | --- | --- |
@@ -212,6 +212,17 @@ Shirts follow the harness: Claude orange, Codex green, Cursor blue, Gemini purpl
 You are in the picture too: a small figure, half human and half alien, with a name tag overhead. It walks to whatever you select and takes the lift at the right end of each floor to change floors. The arrow keys are how you walk it, and `Enter` or `i` talks to the session it stands beside.
 
 `z` opens the selected floor to fill the screen. Each desk then has room under it for what the session was asked and what each of its agents is for. An agent that is writing right now is lit. `Esc` goes back to the whole building.
+
+### Colours
+
+The office uses one palette, heartbyte: plum rooms, blush text and rose for whatever needs you. Session states share one family. A working session is pale rose, a finished one blush, and one waiting on you the strongest rose, which is also the colour of the selection. herdr's `heartbyte` theme uses the same colours, so the office and the rest of the window match:
+
+```toml
+[theme]
+name = "heartbyte"
+```
+
+Three things keep their own colours because the colour carries the meaning: the rack lights in the server room, the harness shirts, and money up or down in the board room. The palette is made for a dark terminal background.
 
 ### The session list
 
@@ -343,7 +354,7 @@ Argus plays them from its event hook, so they work while the office is shut. It 
 
 `h` adds transcripts. The screen splits, sessions on the left and the selected one's transcript on the right as it happens. It shows the conversation only until `f` adds tool calls and reasoning. Under the live sessions, "recent sessions" lists the last eight Claude, Codex and Cursor sessions from the past three days that no open pane is running. Press `h` again to list every session on disk, and once more to hide them. With a floor open, the list keeps to that floor's folders.
 
-`❯` is your prompt, `✻` the reasoning, `▸` a tool call, `⎿` its result (red when it failed), and `⏺` a reply. Lines from a session's agents carry the agent's name, such as `[Explore]`.
+`>` is your prompt, `∴` the reasoning, `●` a tool call and `⎿` its result. A result that failed is marked `✗` in rose. A reply has no mark and sits indented under the prompt. Lines from a session's agents carry the agent's name, such as `[Explore]`.
 
 | Key | Does |
 | --- | --- |
