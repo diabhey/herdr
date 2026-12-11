@@ -241,7 +241,7 @@ fn render_agent_summary(
 ) {
     use crate::api::schema::AgentStatus;
     let counts = [
-        (AgentStatus::Blocked, "blocked"),
+        (AgentStatus::Blocked, "waiting"),
         (AgentStatus::Done, "done"),
         (AgentStatus::Working, "working"),
         (AgentStatus::Idle, "idle"),
