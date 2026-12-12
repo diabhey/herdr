@@ -20,7 +20,7 @@ use super::{Provider, Session, local_day, parse_rfc3339};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Days of history kept.
@@ -347,6 +347,10 @@ struct Tail {
     fast: bool,
     #[serde(default)]
     total: Option<(u64, u64, u64)>,
+    /// Read under the current length of history. A ledger that kept fewer
+    /// days dropped this file's older replies; they are counted again once.
+    #[serde(default)]
+    backfilled: bool,
     #[serde(default)]
     days: Days,
 }
@@ -513,16 +517,27 @@ impl Tail {
             .add(&call.tokens);
     }
 
-    fn claude_line(&mut self, line: &str, counted: &mut Counted, prices: &Prices) {
+    /// Returns whether the line was counted. `known_only` leaves out a reply
+    /// without an id, which can't be told from one already counted.
+    fn claude_line(
+        &mut self,
+        line: &str,
+        counted: &mut Counted,
+        prices: &Prices,
+        known_only: bool,
+    ) -> bool {
         if !line.contains("\"usage\"") {
-            return;
+            return false;
         }
         let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return;
+            return false;
         };
         let Some((id, at, call)) = claude_call(&value) else {
-            return;
+            return false;
         };
+        if known_only && id == ":" {
+            return false;
+        }
         let day = local_day(at).0;
         // One reply is logged on several lines, and again in every transcript
         // resumed from this one.
@@ -541,7 +556,31 @@ impl Tail {
             } else {
                 self.record(day, &call, prices);
             }
+            return true;
         }
+        false
+    }
+
+    /// Count again the part of a Claude transcript that was already read.
+    /// A reply that is still in the ledger is known by its id and skipped,
+    /// so only replies from days an earlier, shorter history dropped come
+    /// back. Returns whether any did.
+    fn backfill(&mut self, file: &std::fs::File, counted: &mut Counted, prices: &Prices) -> bool {
+        let mut reader = BufReader::with_capacity(1 << 20, file.take(self.offset));
+        let mut line = Vec::new();
+        let mut found = false;
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        found |= self.claude_line(text, counted, prices, true);
+                    }
+                }
+            }
+        }
+        found
     }
 
     fn cursor_line(&mut self, line: &str, prices: &Prices) {
@@ -665,6 +704,11 @@ impl Tail {
         // distinguish service tiers. Missing files keep their last totals.
         let upgrade = provider == Provider::Codex && !self.tier_aware;
         self.tier_aware = true;
+        let backfill = provider == Provider::Claude
+            && !self.backfilled
+            && self.offset > 0
+            && size >= self.offset;
+        self.backfilled = true;
         if size < self.offset || upgrade {
             // Rewritten from scratch: it is read again from the top. Replies
             // already counted stay counted once.
@@ -676,12 +720,17 @@ impl Tail {
                 self.days.clear();
             }
         }
+        // Said to have read something even when nothing came back, so the
+        // ledger is saved and the pass isn't repeated.
+        let mut read = backfill;
+        if backfill {
+            self.backfill(&file, counted, prices);
+        }
         if size == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return false;
+            return read;
         }
         let mut reader = BufReader::with_capacity(1 << 20, file);
         let mut line = Vec::new();
-        let mut read = false;
         loop {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
@@ -694,7 +743,9 @@ impl Tail {
                         continue;
                     };
                     match provider {
-                        Provider::Claude => self.claude_line(text, counted, prices),
+                        Provider::Claude => {
+                            self.claude_line(text, counted, prices, false);
+                        }
                         Provider::Codex => self.codex_line(text, prices),
                         Provider::Cursor => self.cursor_line(text, prices),
                     }
@@ -787,9 +838,11 @@ impl Ledger {
             .collect();
         for session in ordered {
             let owner = session.path.to_string_lossy().into_owned();
-            let known = self.tails.contains_key(&owner);
+            // A session the ledger hasn't read, or read under a shorter
+            // history, has its agents' transcripts looked for as well.
+            let settled = self.tails.get(&owner).is_some_and(|tail| tail.backfilled);
             let mut files = vec![session.path.clone()];
-            if !known || session.modified >= now - ACTIVE_SECS {
+            if !settled || session.modified >= now - ACTIVE_SECS {
                 files.extend(agent_files(session));
             }
             for file in files {
@@ -1151,6 +1204,68 @@ pub mod tests {
         // A new price list reprices the history without a transcript to read.
         let cheap = Prices::with(&[("claude-opus-5-5".into(), price(0.0, 1.0, 0.0))]);
         assert!((cost(&again.accounts()[0], &cheap).0 - 23.0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_ledger_that_kept_fewer_days_gets_its_older_replies_back_once() {
+        let dir = root("backfill");
+        let main = dir.join("abc.jsonl");
+        let agents = dir.join("abc/subagents");
+        std::fs::create_dir_all(&agents).expect("mkdir");
+        // An old reply and a recent one, and an agent's old reply.
+        let text = [
+            claude_line("old", "2026-09-01T10:00:00Z", "claude-opus-5-5", 1_000_000),
+            claude_line("new", "2026-12-10T10:00:00Z", "claude-opus-5-5", 1_000_000),
+        ]
+        .concat();
+        std::fs::write(&main, &text).expect("write");
+        std::fs::write(
+            agents.join("agent-x.jsonl"),
+            claude_line(
+                "a-old",
+                "2026-09-02T10:00:00Z",
+                "claude-haiku-5-5",
+                2_000_000,
+            ),
+        )
+        .expect("write");
+        let now = parse_rfc3339("2026-12-11T12:00:00Z").expect("time");
+        let prices = Prices::default();
+        // Last written weeks ago, so its agents are no longer looked for.
+        let sessions = [session(Provider::Claude, main.clone(), now - 30 * 86_400)];
+        let path = dir.join("spend.json");
+        let mut ledger = Ledger::load(path.clone());
+        assert!(ledger.update(&sessions, &prices, now));
+        assert!((cost(&ledger.accounts()[0], &prices).0 - 41.0).abs() < 1e-9);
+        ledger.save();
+
+        // What a ledger that kept 62 days would hold: the files read to the
+        // end, September dropped, and no word of having read a full year.
+        let mut saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        for tail in saved["tails"].as_object_mut().expect("tails").values_mut() {
+            let tail = tail.as_object_mut().expect("tail");
+            tail.remove("backfilled");
+            let days = tail["days"].as_object_mut().expect("days");
+            days.retain(|day, _| day.as_str() >= "2026-10-10");
+        }
+        let seen = saved["seen"].as_object_mut().expect("seen");
+        seen.retain(|day, _| day.as_str() >= "2026-10-10");
+        std::fs::write(&path, saved.to_string()).expect("write");
+
+        let mut old = Ledger::load(path.clone());
+        assert!((cost(&old.accounts()[0], &prices).0 - 20.0).abs() < 1e-9);
+        // The first pass brings September back, the agent's too, and counts
+        // the recent reply no second time.
+        assert!(old.update(&sessions, &prices, now));
+        assert!((cost(&old.accounts()[0], &prices).0 - 41.0).abs() < 1e-9);
+        assert!(!old.update(&sessions, &prices, now));
+        // Saved, it is not done again.
+        old.save();
+        let mut again = Ledger::load(path);
+        assert!(!again.update(&sessions, &prices, now));
+        assert!((cost(&again.accounts()[0], &prices).0 - 41.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 

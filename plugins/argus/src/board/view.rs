@@ -1280,6 +1280,14 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(Selected::Floor(floor)) if board.zoom == Some(*floor) => Some("⏎ whole building"),
         Some(Selected::Floor(_)) => Some("⏎ open floor"),
         Some(Selected::ServerRoom) => Some("⏎ server room"),
+        // A remote desk hands this pane to the other machine's terminal. Inside
+        // herdr the first ctrl+b is herdr's own, so leaving takes two.
+        _ if board
+            .selected_lane()
+            .is_some_and(|lane| lane.session.starts_with(MACHINE)) =>
+        {
+            Some("⏎ attach (ctrl+b ctrl+b q returns)")
+        }
         _ if board.selected_agent().is_some() => Some("⏎ inspect"),
         _ => None,
     };

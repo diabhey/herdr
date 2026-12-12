@@ -415,7 +415,7 @@ argus digest 6a0879ae       # a session's digest, by id or its first characters
 
 Press `R` at the top level to check Docker on enabled SSH machines. The header shows running and total container counts from that check. The controls below still act on the local Docker context.
 
-To work on a remote session, select its underground desk and press `Enter`. Argus checks the session identity and runs a direct terminal attachment via SSH. Press `Ctrl+B` then `q` to return. This needs noninteractive SSH authentication and `herdr` on the remote path. It leaves the main Herdr client on its current machine.
+To work on a remote session, select its underground desk and press `Enter`. Argus checks the session identity and runs a direct terminal attachment via SSH. To return, press `Ctrl+B` twice, then `q`. The first `Ctrl+B` belongs to your own herdr, and the second reaches the remote terminal. A single `Ctrl+B` then `q` detaches your own herdr window instead, and running `herdr` brings it back with the remote terminal still open in the office pane. This needs noninteractive SSH authentication and `herdr` on the remote path. It leaves the main Herdr client on its current machine.
 
 The screen is the Docker workspace, and its Live map is the server room at full size: a rack for every container in the map's scope, grouped by Compose project. A running container's lights blink green, faster the more CPU it uses, with a blue flicker for activity. A paused one glows amber, a restarting one flashes amber, and a stopped one shows a single red light. Under each rack are the container's name, its CPU or state, and the port it serves when something is connected to it. A handful of containers in a big pane get the room drawn twice as large. Click a rack to select that container. The wheel scrolls a room taller than the pane, and `v` swaps the room for the text list of endpoints.
 
@@ -510,7 +510,7 @@ output = 15.00
 
 A price for a model that is on the list replaces the listed one. The building file has no key for the long-prompt rates, so the listed ones stay. So do the listed fast rates when you leave `fast_input` and `fast_output` out.
 
-Argus keeps 365 days of usage by session in `spend.json`. A new price applies to the stored counts. On upgrade, Argus checks existing Codex transcripts for service tiers again. Older Claude totals stay in the ledger. A ledger from before 0.8 kept 62 days, and Argus doesn't read Claude transcripts it has already read again, so a Claude session's 365-day figure starts at most 62 days before the upgrade. Only newly read replies contribute search counts.
+Argus keeps 365 days of usage by session in `spend.json`. A new price applies to the stored counts. On upgrade, Argus checks existing Codex transcripts for service tiers again. Older Claude totals stay in the ledger. A ledger from before 0.8 kept 62 days. On its first pass, 0.8 reads the Claude transcripts still on disk again and adds the older replies back, each once. Only newly read replies contribute search counts.
 
 `argus spend` prints the same numbers in a shell:
 

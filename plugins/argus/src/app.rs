@@ -1104,10 +1104,13 @@ fn write_sidebar_figure(state_dir: &Path, today: f64, week: f64) -> std::io::Res
             }
         }
     }
+    // `cash` is for herdr clients from before the sidebar read `spent_today`:
+    // they show it as the office figure. Drop it once none are in use.
     let figure = serde_json::json!({
         "version": 2,
         "spent_today": today,
         "spent_week": week,
+        "cash": today,
     });
     let tmp = state_dir.join(format!("office.json.tmp{}", std::process::id()));
     std::fs::write(&tmp, figure.to_string())?;
@@ -1445,7 +1448,8 @@ mod tests {
         // The game's save is kept under another name.
         assert_eq!(read("office-game-save.json"), save);
         let figure: serde_json::Value = serde_json::from_str(&read("office.json")).expect("json");
-        assert!(figure.get("cash").is_none());
+        // An older herdr client reads the same figure under the old name.
+        assert_eq!(figure["cash"], 12.4);
         assert_eq!(figure["spent_today"], 12.4);
         assert_eq!(figure["spent_week"], 84.1);
         // Writing again replaces the figure and leaves the save alone.
