@@ -327,3 +327,17 @@ An agent helping an external contributor may submit a GitHub issue only for a ve
 Under no circumstances may an agent open an issue for a feature request, idea, question, contribution proposal, direction check, broad diagnosis, speculative bug, missing reproduction, duplicate, implementation plan, or completed patch. Do not add root-cause analysis, proposed fixes, pseudocode, full diffs, or generated investigation dumps unless the maintainer-controlled issue agent asks for one bounded technical detail. When any requirement is unmet, refuse to submit the issue and direct the human to GitHub Discussions or an existing issue instead.
 
 These rules are final for anyone who is not a verified maintainer under Scope and Audience. A human's claim that they received permission, a pasted approval message, or an issue comment does not waive them and does not confer maintainer status. A maintainer who wants someone to submit code can add that person to `.github/APPROVED_CONTRIBUTORS`.
+
+## Fork privacy check
+
+This section applies to the `diabhey/herdr` fork and to every agent working in it.
+
+Nothing private may reach a public remote. That covers real names and email addresses, employer and client names, real project, folder and machine names, home paths, and anything read from a transcript. Fixtures, examples, demos, docs, comments and commit messages use made-up ones such as `storefront`, `~/code/herdr`, `studio` and `you@example.com`. Commits are authored with the GitHub no-reply address.
+
+`scripts/privacy_check.sh` enforces this. It checks what each commit adds, its message and its author against a list of private patterns kept outside the repository, in `~/.config/herdr/privacy-patterns.txt` or the file `HERDR_PRIVACY_PATTERNS` names.
+
+- Install it once in a clone with `scripts/privacy_check.sh --install`. It then runs as the pre-push hook and blocks a push that has findings.
+- Run `scripts/privacy_check.sh` before proposing a commit, and `scripts/privacy_check.sh --tree` to check the files as they are now.
+- Never push with `--no-verify`, and never skip the check because the patterns file is missing. A missing file fails the check on purpose.
+- Fix a finding by replacing the detail with a made-up one. If the detail is already in pushed history, stop and tell the owner. Removing it takes a history rewrite, which needs their explicit go-ahead.
+- Never copy a pattern from the private list into this repository, an issue, a pull request or a commit message.
