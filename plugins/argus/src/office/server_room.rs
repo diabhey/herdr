@@ -200,8 +200,8 @@ impl ServerRoom {
                 *x,
                 *row,
                 super::paint::truncate(name, (width - x - 1).max(1) as usize),
-                MUTED,
-                None,
+                TEXT,
+                Some(c(0x241426)),
             );
         }
         if sorted.is_empty() {

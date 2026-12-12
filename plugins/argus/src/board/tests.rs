@@ -226,7 +226,7 @@ fn a_floor_opens_to_fill_the_office_and_esc_steps_back_out() {
     );
     // The session waiting on you is selected, so its floor is the one in view.
     assert_eq!(selected_pane(&board), "shop");
-    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_level(), Level::Floor(1));
     board.key(KeyCode::Char('z'));
     assert_eq!(board.zoom(), Some(1));
     assert_eq!(board.entries(), [Entry::Floor(1), Entry::Lane(0)]);
@@ -238,7 +238,7 @@ fn a_floor_opens_to_fill_the_office_and_esc_steps_back_out() {
     // open floor closes, and Enter walks in.
     assert_eq!(board.key(KeyCode::Char('[')), Outcome::Stay);
     assert_eq!(board.zoom(), None);
-    assert_eq!(board.selected_floor(), 2);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
     assert_eq!(board.key(KeyCode::Enter), Outcome::Docker);
     board.key(KeyCode::Char(']'));
     assert!(board.floor_is_selected(0));
@@ -299,7 +299,7 @@ fn a_new_building_drops_a_floor_that_is_gone() {
     board.select_floor(1);
     board.set_building(one_floor(), None);
     assert_eq!(board.zoom(), None);
-    assert_eq!(board.selected_floor(), 0);
+    assert_eq!(board.selected_level(), Level::Floor(0));
     assert_eq!(board.lanes[0].floor, Some(0));
 }
 
@@ -407,8 +407,7 @@ fn a_knock_from_a_pane_that_is_not_a_session_here_can_still_be_answered() {
         "{screen}"
     );
     board.key(KeyCode::Tab);
-    // The basement is one past the top floor.
-    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
     assert_eq!(
         board.key(KeyCode::Char('y')),
         Outcome::Door(Answer::LetIn {
@@ -499,8 +498,14 @@ fn the_office_seats_each_session_with_its_agents_evidence_and_door() {
     let home = seated.iter().find(|s| s.pane_id == "home").expect("home");
     let shop = seated.iter().find(|s| s.pane_id == "shop").expect("shop");
     // The workspace names the desk, and a named tab says what runs there.
-    assert_eq!((home.name.as_str(), home.floor), ("herdr · builder", 0));
-    assert_eq!((shop.name.as_str(), shop.floor), ("storefront", 1));
+    assert_eq!(
+        (home.name.as_str(), home.level),
+        ("herdr · builder", Level::Floor(0))
+    );
+    assert_eq!(
+        (shop.name.as_str(), shop.level),
+        ("storefront", Level::Floor(1))
+    );
     assert_eq!((home.team.len(), home.finished), (1, 1));
     assert_eq!(shop.door, Door::Inside);
     assert_eq!(shop.note(), "✓ done · pytest ✓");
@@ -732,7 +737,7 @@ fn saved_machines_with_sessions_get_a_section_and_route_actions_there() {
     assert_eq!(seats.len(), 2);
     let below = seats
         .iter()
-        .find(|seat| seat.floor == 2)
+        .find(|seat| seat.level == Level::Machine(0))
         .expect("the remote session");
     assert_eq!(below.pane_id, board.lanes[remote_lane].id);
     assert_eq!(board.underground_levels(), [("laptop".to_owned(), true)]);
@@ -1353,24 +1358,69 @@ fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
     board.select_pane("w1:p1");
     // Down from the ground floor is the server room. Enter goes in.
     board.key(KeyCode::Down);
-    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
     assert_eq!(board.selected_pane(), None);
     // You stay there while the office refreshes around you.
     board.tick(1001);
     board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1002);
-    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
     assert_eq!(board.key(KeyCode::Enter), Outcome::Docker);
     // Down again is the machine's level, at its first desk.
     board.key(KeyCode::Down);
-    assert_eq!(board.selected_floor(), 2);
+    assert_eq!(board.selected_level(), Level::Machine(0));
     assert_eq!(
         board.key(KeyCode::Enter),
         Outcome::Jump(remote.target.clone())
     );
     board.key(KeyCode::Down);
-    assert_eq!(board.selected_floor(), 2, "nothing is deeper");
+    assert_eq!(
+        board.selected_level(),
+        Level::Machine(0),
+        "nothing is deeper"
+    );
     board.key(KeyCode::Up);
-    assert_eq!(board.selected_floor(), 1);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
     board.key(KeyCode::Up);
     assert!(board.floor_is_selected(0));
+}
+
+#[test]
+fn a_free_walker_stays_on_the_remote_after_refresh_and_cannot_launch_locally() {
+    let mut board = board();
+    board.set_machines(
+        vec![Machine {
+            id: "m1".into(),
+            label: "render".into(),
+            enabled: true,
+            ..Machine::default()
+        }],
+        1000,
+    );
+    let mut remote = agent("w1:p1", Status::Working);
+    remote.target.machine = Some("m1".into());
+    board.ingest_remote("m1", Ok((vec![remote], None)), 1000);
+    board.stand_on(Level::Machine(0), None);
+    board.tick(1001);
+    assert_eq!(board.selected_level(), Level::Machine(0));
+    assert_eq!(board.selected_pane(), None);
+    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Stay);
+    board.stand_on(Level::Machine(0), Some(0));
+    board.tick(1002);
+    assert!(board.selected_pane().is_some());
+    board.set_machines(vec![], 1003);
+    assert_eq!(board.selected_level(), Level::Floor(0));
+}
+
+#[test]
+fn unknown_building_keys_warn_without_blocking_launch() {
+    let mut board = board();
+    let config = crate::building::parse(
+        "future = 1\n[[harnesses]]\nid = 'codex'",
+        std::path::Path::new("/demo"),
+    )
+    .unwrap();
+    board.set_building(config, None);
+    assert!(board.building_trouble.is_none());
+    assert!(render(&mut board, 120, 10).contains("ignored building keys"));
+    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Launch(0));
 }

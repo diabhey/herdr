@@ -154,6 +154,8 @@ pub struct Sounds {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Building {
+    /// Newer top-level settings that this version skipped.
+    pub warning: Option<String>,
     pub name: String,
     /// Bottom to top: the first is the ground floor.
     pub floors: Vec<Floor>,
@@ -267,8 +269,10 @@ impl Building {
 // ---------- the file ----------
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawBuilding {
+    // Keep nested account, launch and door settings strict.
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
     name: Option<String>,
     #[serde(default)]
     floors: Vec<RawFloor>,
@@ -637,7 +641,19 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
     {
         bail!("avatar: a name tag is 1 to {BRAND_MAX} characters");
     }
+    let warning = (!raw.extra.is_empty()).then(|| {
+        let keys = raw
+            .extra
+            .keys()
+            .map(|key| key.escape_debug().to_string())
+            .collect::<Vec<_>>();
+        format!(
+            "Ignored building keys {}. Check spelling or update Argus.",
+            keys.join(", ")
+        )
+    });
     Ok(Building {
+        warning,
         name: raw.name.unwrap_or_else(|| "Office".into()),
         prices,
         brands,
@@ -778,6 +794,10 @@ pub fn forget_pointer(config_dir: &Path) -> Result<()> {
 /// The building as text, for `argus building` and after `argus load`.
 pub fn describe(building: &Building) -> String {
     let mut out = String::new();
+    if let Some(warning) = &building.warning {
+        out.push_str(warning);
+        out.push('\n');
+    }
     let source = building
         .source
         .as_ref()
@@ -1092,6 +1112,29 @@ id = "codex"
     }
 
     #[test]
+    fn newer_top_level_settings_warn_without_changing_known_rules() {
+        let config = building(
+            r#"
+avatar = "visitor"
+future = "private value"
+[art]
+style = "large"
+[server_room]
+access = "deny"
+[[harnesses]]
+id = "codex"
+account = "you@example.com"
+"#,
+        );
+        assert_eq!(config.avatar, "visitor");
+        assert_eq!(config.server_room.access, Access::Deny);
+        assert!(describe(&config).contains("Ignored building keys art, future"));
+        assert!(!describe(&config).contains("private value"));
+        assert!(parse("avatar = 42", Path::new("/demo")).is_err());
+        assert!(parse("[server_room]\nacess = 'deny'", Path::new("/demo")).is_err());
+    }
+
+    #[test]
     fn load_points_the_office_at_a_file_and_the_watch_sees_it_change() {
         let dir = std::env::temp_dir().join(format!("argus-building-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,11 +1145,16 @@ id = "codex"
         assert!(watch.poll().is_none());
 
         let file = dir.join("mine.toml");
-        std::fs::write(&file, "name = \"Mine\"\n[[harnesses]]\nid = \"codex\"\n").expect("write");
+        std::fs::write(
+            &file,
+            "future = true\nname = \"Mine\"\n[[harnesses]]\nid = \"codex\"\n",
+        )
+        .expect("write");
         let loaded = point_at(&dir, &file).expect("loads");
         assert_eq!(loaded.name, "Mine");
         let (building, trouble) = watch.poll().expect("the pointer is new");
         assert_eq!(building.name, "Mine");
+        assert!(building.warning.is_some());
         assert_eq!(trouble, None);
         assert!(watch.poll().is_none());
 

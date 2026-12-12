@@ -38,8 +38,7 @@ pub struct Occupant {
     pub status: Status,
     /// Seconds the status has held, when the office knows.
     pub held: Option<i64>,
-    /// Index into the building's floors.
-    pub floor: usize,
+    pub level: super::Level,
     /// The last thing it was asked.
     pub ask: Option<String>,
     /// The agents it has started that are still at work, oldest first.
@@ -86,7 +85,7 @@ pub fn occupant(pane: &str, status: Status) -> Occupant {
         kind: "claude".into(),
         status,
         held: Some(60),
-        floor: 0,
+        level: super::Level::Floor(0),
         ask: None,
         team: Vec::new(),
         finished: 0,

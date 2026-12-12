@@ -1,9 +1,8 @@
 //! `argus office-snapshot FILE [VIEW]`: draws a demo office, offline, into
 //! JSON cells (symbol, fg, bg), so the screen can be checked without a
-//! terminal. Views: `building` (the default), `floor`, `launcher`,
-//! `transcript`, `server` and `boardroom`.
+//! terminal. All fixtures are local and use synthetic session data.
 
-use crate::board::host::{Agent, AgentTarget, Labels};
+use crate::board::host::{Agent, AgentTarget, Labels, Machine};
 use crate::board::model::Status;
 use crate::board::{Board, Feed, Started};
 use crate::boardroom::income::Income;
@@ -18,6 +17,7 @@ use crate::sessions::evidence::Evidence;
 use crate::sessions::spend::{Account, Meta, Prices, Tokens};
 use crate::sessions::team::{Member, Team};
 use crate::sessions::{Provider, Session};
+use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -27,8 +27,10 @@ use std::path::{Path, PathBuf};
 const NOW: i64 = 1_797_000_000;
 const SOCKET: &str = "/demo/herdr.sock";
 
-const BUILDING: &str = r#"
+const BUILDING: &str = r##"
 name = "HQ"
+avatar = "Rae"
+brands = ["example.com", { name = "acme.io", color = "#ff5c8a" }]
 
 [[floors]]
 id = "personal"
@@ -60,7 +62,7 @@ account = "you@example.com"
 [[harnesses]]
 id = "cursor"
 account = "you@work.example"
-"#;
+"##;
 
 fn color(color: Color) -> String {
     match color {
@@ -393,6 +395,37 @@ fn write_boardroom(out: &Path) -> anyhow::Result<()> {
     dump(out, terminal.backend().buffer())
 }
 
+fn add_machines(board: &mut Board) {
+    board.set_machines(
+        ["render", "archive"]
+            .map(|name| Machine {
+                id: name.into(),
+                label: name.into(),
+                enabled: true,
+                ..Machine::default()
+            })
+            .to_vec(),
+        NOW,
+    );
+    let agent = Agent {
+        target: AgentTarget {
+            pane_id: "w1:p1".into(),
+            terminal_id: "remote".into(),
+            agent: Some("codex".into()),
+            agent_session: None,
+            machine: Some("render".into()),
+        },
+        workspace_id: "assets".into(),
+        tab_id: None,
+        agent: Some("codex".into()),
+        status: Status::Working,
+        title: None,
+        cwd: Some("/demo/work/assets".into()),
+    };
+    board.ingest_remote("render", Ok((vec![agent], None)), NOW);
+    board.ingest_remote("archive", Err("offline".into()), NOW);
+}
+
 pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
     if view == Some("server") {
         return write_server_room(out);
@@ -402,46 +435,117 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
     }
     let building = building()?;
     let mut board = board(&building);
+    board.home = true;
     let mut office = Office {
         frame: 7,
+        clock: Some((10, 0, 0)),
         ..Office::default()
     };
     let racks = racks();
     let mut launcher = None;
     match view {
+        Some("desk") => {
+            board.select_pane("w2:p1");
+        }
+        Some("brands") => board.select_floor(0),
+        Some("list") => {
+            board.key(KeyCode::Char('l'));
+        }
+        Some("basement" | "underground" | "cabinets" | "short") => {
+            add_machines(&mut board);
+            board.select_floor(0);
+            if matches!(view, Some("basement" | "underground")) {
+                board.key(KeyCode::Down);
+            }
+            if view == Some("underground") {
+                board.key(KeyCode::Down);
+            }
+        }
+        Some("lift" | "stairs" | "walking") => {
+            board.select_pane("w1:p1");
+        }
         Some("floor") => board.set_zoom(Some(1)),
         Some("transcript") => {
-            board.key(crossterm::event::KeyCode::Char('h'));
+            use crate::sessions::{Event, Kind};
+            board.key(KeyCode::Char('h'));
+            let event = |kind, text: &str| Event {
+                at: Some(NOW - 60),
+                actor: None,
+                kind,
+                label: String::new(),
+                text: text.into(),
+                call: String::new(),
+            };
+            board.ingest_trace(crate::board::trace::TraceUpdate {
+                path: transcript(&SESSIONS[3]), reset: true, meta: Default::default(),
+                events: vec![
+                    event(Kind::Prompt, "Fix the returns flow for split shipments."),
+                    event(Kind::Reply, "The order has two tracking numbers. Should each parcel get its own return label?"),
+                ],
+                error: None,
+            });
         }
         Some("launcher") => {
             let folders = ["storefront", "api", "gradebook", "docs"]
                 .map(|name| format!("/demo/work/{name}"))
                 .to_vec();
-            launcher = Launcher::new(&building, 1, folders, None).ok();
+            launcher =
+                Some(Launcher::new(&building, 1, folders, None).map_err(anyhow::Error::msg)?);
         }
         Some("building") | None => {}
         Some(other) => {
             anyhow::bail!(
-                "unknown view {other:?}: building, floor, launcher, transcript, server or boardroom"
+                "unknown view {other:?}: building, desk, walking, stairs, lift, brands, basement, cabinets, underground, short, list, floor, launcher, transcript, server or boardroom"
             )
         }
     }
-    let mut terminal = Terminal::new(TestBackend::new(170, 48))?;
-    terminal.draw(|frame| {
-        let room = crate::ServerRoom {
-            racks: &racks,
-            trouble: None,
-            context: "desktop-linux",
-        };
+    board.tick(NOW);
+    let (width, height) = if view == Some("short") {
+        (96, 28)
+    } else {
+        (170, 48)
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+    let room = crate::ServerRoom {
+        racks: &racks,
+        trouble: None,
+        context: "desktop-linux",
+    };
+    let render = |frame: &mut ratatui::Frame, office: &mut Office, board: &mut Board| {
         crate::draw_office(
             frame,
             frame.area(),
-            &mut office,
-            &mut board,
+            office,
+            board,
             &room,
             "made: nothing recorded yet",
             NOW,
         );
+    };
+    if matches!(view, Some("lift" | "stairs" | "walking")) {
+        terminal.draw(|frame| render(frame, &mut office, &mut board))?;
+        if view == Some("stairs") {
+            office.take_stairs();
+        }
+        board.key(KeyCode::Up);
+        terminal.draw(|frame| render(frame, &mut office, &mut board))?;
+        for _ in 0..80 {
+            office.tick();
+            if view == Some("walking") && office.frame == 13 {
+                break;
+            }
+            if office.nav.in_transit() {
+                break;
+            }
+        }
+        if view != Some("walking") {
+            anyhow::ensure!(office.nav.in_transit(), "visitor did not reach the landing");
+            office.tick();
+            office.tick();
+        }
+    }
+    terminal.draw(|frame| {
+        render(frame, &mut office, &mut board);
         if let Some(launcher) = &mut launcher {
             launcher.draw(frame, frame.area());
         }
@@ -470,21 +574,16 @@ fn write_server_room(out: &Path) -> anyhow::Result<()> {
     ];
     let mut room = ServerRoom::default();
     room.fix_frame(7);
-    let mut terminal = Terminal::new(TestBackend::new(140, 40))?;
+    // Render the live map at its native width, without placeholder controls.
+    let mut terminal = Terminal::new(TestBackend::new(ServerRoom::wanted_width(racks.len()), 40))?;
     terminal.draw(|frame| {
-        let width = ServerRoom::wanted_width(racks.len());
-        let area = frame.area();
         room.draw(
             frame,
-            ratatui::layout::Rect::new(0, 1, width, area.height - 1),
+            frame.area(),
             &racks,
             &cables,
             Some("id-grafana"),
             None,
-        );
-        frame.render_widget(
-            ratatui::widgets::Block::bordered().title(" docker controls "),
-            ratatui::layout::Rect::new(width + 1, 1, area.width - width - 1, area.height - 1),
         );
     })?;
     dump(out, terminal.backend().buffer())
@@ -513,11 +612,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shift_arrows_follow_proximity_and_leave_list_input_alone() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let building = building().unwrap();
+        let mut board = board(&building);
+        let mut office = Office::default();
+        let racks = racks();
+        let room = crate::ServerRoom {
+            racks: &racks,
+            trouble: None,
+            context: "demo",
+        };
+        let mut terminal = Terminal::new(TestBackend::new(170, 48)).unwrap();
+        let mut draw = |office: &mut Office, board: &mut Board| {
+            terminal
+                .draw(|frame| {
+                    crate::draw_office(frame, frame.area(), office, board, &room, "", NOW)
+                })
+                .unwrap();
+        };
+        draw(&mut office, &mut board);
+        let key = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
+        for _ in 0..2 {
+            assert!(crate::move_visitor(&mut office, &mut board, key));
+            draw(&mut office, &mut board);
+        }
+        board.tick(NOW + 1);
+        assert!(board.floor_is_selected(1));
+        assert_eq!(board.selected_pane(), None);
+        assert!(crate::move_visitor(&mut office, &mut board, key));
+        board.tick(NOW + 2);
+        assert_eq!(board.selected_pane(), Some("w5:p1"));
+        board.key(KeyCode::Char('l'));
+        assert!(!crate::move_visitor(&mut office, &mut board, key));
+        board.key(KeyCode::Char('l'));
+        board.key(KeyCode::Char('L'));
+        assert!(!crate::move_visitor(&mut office, &mut board, key));
+    }
+
+    #[test]
     fn every_view_draws_and_says_what_the_office_is_for() {
         let dir = std::env::temp_dir().join(format!("argus-snapshot-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         for view in [
             "building",
+            "desk",
+            "walking",
+            "stairs",
+            "lift",
+            "brands",
+            "basement",
+            "cabinets",
+            "underground",
+            "short",
+            "list",
             "floor",
             "launcher",
             "transcript",
@@ -534,9 +682,15 @@ mod tests {
                 .collect();
             let must = match view {
                 "building" => " B  Server room ",
+                "desk" | "walking" | "stairs" | "lift" | "basement" => " Rae ",
+                "brands" => "example.com   acme.io",
+                "underground" => " U1  render ",
+                "cabinets" => "unreachable",
+                "short" => "1 underground hidden",
+                "list" => "storefront",
                 "floor" => " 1  Work ",
                 "launcher" => "New session · 1 Work",
-                "transcript" => "/demo/work/storefront",
+                "transcript" => "split shipments",
                 "boardroom" => "Spent per day · HQ",
                 _ => "SERVER ROOM",
             };

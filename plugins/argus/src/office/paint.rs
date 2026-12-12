@@ -267,6 +267,13 @@ pub fn paint(view: &View) -> Canvas {
     paint_floor(&mut canvas, floor_style, plan);
     paint_wall(&mut canvas, wall_style, view);
     paint_lift(&mut canvas, plan, view.lift_busy, view.frame);
+    if let Some((x, feet)) = plan.stairs() {
+        for step in 0..5 {
+            canvas.vline(x - 2 + step, feet - step, step + 1, c(0x756882));
+            canvas.set(x - 2 + step, feet - step, c(0xe5bdcd));
+            canvas.set(x - 2 + step, feet - step - 3, c(0xc891aa));
+        }
+    }
 
     let seats = seats(&plan, view.sessions.len(), view.can_start);
     for (index, session) in view.sessions.iter().take(seats.shown).enumerate() {

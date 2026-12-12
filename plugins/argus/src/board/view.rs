@@ -64,6 +64,18 @@ pub fn draw_strip(board: &mut Board, frame: &mut Frame, area: Rect) {
             draw_lane(board, frame, selection, &lane, true, false);
         }
         Some(Entry::Knock(index)) => draw_knock(board, frame, selection, *index, true),
+        _ if matches!(board.selected, Some(Selected::Machine(_))) => {
+            if let Some(Selected::Machine(id)) = &board.selected {
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        " ▸ {} · walk to a desk to inspect a session",
+                        board.machine_label(id)
+                    ))
+                    .style(Style::new().fg(ACCENT)),
+                    selection,
+                );
+            }
+        }
         _ if board.selected == Some(Selected::ServerRoom) => {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
@@ -224,6 +236,10 @@ fn draw_header(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(_) => (
             "building file ignored · L loads another ".to_owned(),
             Style::new().fg(theme::DANGER),
+        ),
+        None if board.building.warning.is_some() => (
+            "ignored building keys ".to_owned(),
+            Style::new().fg(theme::WARN),
         ),
         None => (format!("{} ", board.building.name), Style::new().fg(MUTED)),
     };
@@ -1237,12 +1253,19 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
         board.hits.push((rect, hit));
         x += width + 3;
     }
-    let hints = "[ ] floor · tab waiting · y/x door · L load · c closed · D server room · ? less ";
-    let width = hints.chars().count() as u16;
-    if area.right().saturating_sub(x) > width {
+    let available = area.right().saturating_sub(x);
+    let hints = [
+        "Shift+arrows walk · < > stairs · [ ] lift · tab waiting · y/x door · L load · c closed · D server room · ? less ",
+        "Shift+arrows walk · < > stairs · [ ] lift ",
+        "Shift+arrows walk ",
+    ];
+    if let Some(hint) = hints
+        .into_iter()
+        .find(|hint| hint.len() <= available as usize)
+    {
         frame.render_widget(
-            Paragraph::new(hints).style(text),
-            Rect::new(area.right() - width, area.y, width, 1),
+            Paragraph::new(hint).style(text).right_aligned(),
+            Rect::new(x, area.y, available, 1),
         );
     }
 }
@@ -1283,7 +1306,7 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
             ),
         ])
         .chain(remove)
-        .chain([("? keys", Hit::Key('?'))]);
+        .chain([("? keys", Hit::Key('?')), ("h history", Hit::Key('h'))]);
     for (label, hit) in essentials {
         let width = label.chars().count() as u16;
         let rect = Rect::new(x, area.y, width, 1).intersection(area);
@@ -1301,13 +1324,13 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         board.hits.push((rect, hit));
         x += width + 3;
     }
-    let close = "q close ";
+    let close = if board.home { "q back " } else { "q close " };
     let width = close.chars().count() as u16;
     if area.right().saturating_sub(x) > width {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("q", key),
-                Span::styled(" close ", text),
+                Span::styled(&close[1..], text),
             ])),
             Rect::new(area.right() - width, area.y, width, 1),
         );

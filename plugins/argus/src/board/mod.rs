@@ -15,6 +15,7 @@ pub use view::STRIP_ROWS;
 use crate::boardroom::report::Summary;
 use crate::building::Building;
 use crate::gate::{self, Standing};
+use crate::office::Level;
 use crate::office::session::{Door, Occupant, Status as DeskStatus};
 use crate::sessions::team::Team;
 use crate::sessions::{self, Provider, Session};
@@ -392,6 +393,7 @@ pub enum Selected {
     Floor(usize),
     /// The server room itself: where you stand after riding down to it.
     ServerRoom,
+    Machine(String),
     Lane(String),
     /// A request at the door from a pane that isn't a session here, by its key.
     Knock(String),
@@ -441,7 +443,9 @@ pub struct Board {
     labels: Labels,
     observed: HashMap<String, Observed>,
     lanes: Vec<Lane>,
+    machine_levels: BTreeMap<String, usize>,
     pub building: Building,
+    pub home: bool,
     /// What is wrong with the building file. While set, nothing can start.
     pub building_trouble: Option<String>,
     /// The floor opened to fill the office.
@@ -490,7 +494,9 @@ impl Board {
             labels: Labels::default(),
             observed: HashMap::new(),
             lanes: Vec::new(),
+            machine_levels: BTreeMap::new(),
             building,
+            home: false,
             building_trouble: None,
             zoom: None,
             selected: None,
@@ -755,6 +761,18 @@ impl Board {
                 lane.floor = Some(self.building.floor_of(lane.cwd.as_deref()));
             }
         }
+        let occupied: HashSet<_> = lanes
+            .iter()
+            .filter(|lane| lane.live.is_some())
+            .filter_map(|lane| lane.session.strip_prefix(MACHINE))
+            .collect();
+        self.machine_levels = self
+            .remotes
+            .keys()
+            .filter(|id| occupied.contains(id.as_str()))
+            .enumerate()
+            .map(|(index, id)| (id.clone(), index))
+            .collect();
         self.lanes = lanes;
         let mut order: Vec<usize> = (0..self.lanes.len()).collect();
         order.sort_by(|a, b| {
@@ -772,6 +790,7 @@ impl Board {
         // The server room is a place to stand, not a row of the list.
         let still_there = self.selected.as_ref().is_some_and(|selected| {
             *selected == Selected::ServerRoom
+                || matches!(selected, Selected::Machine(id) if self.machine_levels.contains_key(id))
                 || entries.iter().any(|entry| self.entry_is(entry, selected))
         });
         if !still_there || !self.pinned {
@@ -1008,63 +1027,53 @@ impl Board {
         }
     }
 
-    /// Saved machines that have sessions, in order. Each is a level under
-    /// the server room: its id and its name.
-    pub fn undergrounds(&self) -> Vec<(String, String)> {
-        self.remotes
-            .iter()
-            .filter(|(id, _)| {
-                let session = machine_session(id);
-                self.lanes
-                    .iter()
-                    .any(|lane| lane.live.is_some() && lane.session == session)
-            })
-            .map(|(id, remote)| (id.clone(), remote.label.clone()))
-            .collect()
-    }
-
-    /// The levels under the server room as the office draws them: each
-    /// machine's name and whether it answered the last time.
     pub fn underground_levels(&self) -> Vec<(String, bool)> {
-        self.undergrounds()
-            .into_iter()
-            .map(|(id, label)| {
-                let reachable = self
-                    .remotes
-                    .get(&id)
-                    .is_some_and(|remote| remote.error.is_none());
-                (label, reachable)
-            })
+        self.machine_levels
+            .keys()
+            .filter_map(|id| self.remotes.get(id))
+            .map(|remote| (remote.label.clone(), remote.error.is_none()))
             .collect()
     }
 
-    /// The level a remote session is on: past the floors and the server room.
-    fn level_of(&self, lane: &Lane) -> Option<usize> {
+    fn level_of(&self, lane: &Lane) -> Option<Level> {
+        if let Some(floor) = lane.floor {
+            return Some(Level::Floor(floor));
+        }
         let id = lane.session.strip_prefix(MACHINE)?;
-        let index = self
-            .undergrounds()
-            .iter()
-            .position(|(machine, _)| machine == id)?;
-        Some(self.building.floors.len() + 1 + index)
+        self.machine_levels.get(id).copied().map(Level::Machine)
     }
 
-    /// The floor the selection is on. The basement, one past the top floor's
-    /// index, for a knock at the door from elsewhere.
-    pub fn selected_floor(&self) -> usize {
-        let floor = match &self.selected {
-            Some(Selected::Floor(floor)) => Some(*floor),
-            Some(Selected::Knock(_) | Selected::ServerRoom) => Some(self.building.floors.len()),
+    pub fn selected_level(&self) -> Level {
+        match &self.selected {
+            Some(Selected::Floor(floor)) => Some(Level::Floor(*floor)),
+            Some(Selected::Knock(_) | Selected::ServerRoom) => Some(Level::ServerRoom),
+            Some(Selected::Machine(id)) => self.machine_levels.get(id).copied().map(Level::Machine),
             Some(Selected::Past(_)) => self
                 .selected_past()
-                .map(|session| self.building.floor_of(session.cwd.as_deref())),
-            Some(Selected::Lane(_)) => self
-                .selected_lane()
-                .and_then(|lane| lane.floor.or_else(|| self.level_of(lane))),
+                .map(|session| Level::Floor(self.building.floor_of(session.cwd.as_deref()))),
+            Some(Selected::Lane(_)) => self.selected_lane().and_then(|lane| self.level_of(lane)),
             None => None,
-        };
-        floor
-            .or(self.zoom)
-            .unwrap_or_else(|| self.building.default_floor())
+        }
+        .unwrap_or_else(|| Level::Floor(self.zoom.unwrap_or_else(|| self.building.default_floor())))
+    }
+
+    /// Keep a free walker on the same machine even when the polling order changes.
+    pub fn stand_on(&mut self, level: Level, desk: Option<usize>) {
+        if let Some(index) = desk
+            && let Some(pane) = self.desks_on(level).get(index)
+        {
+            self.select_pane(pane);
+            return;
+        }
+        match level {
+            Level::Floor(index) => self.select_floor(index),
+            Level::ServerRoom => self.select(Selected::ServerRoom),
+            Level::Machine(index) => {
+                if let Some(id) = self.machine_levels.keys().nth(index) {
+                    self.select(Selected::Machine(id.clone()));
+                }
+            }
+        }
     }
 
     pub fn zoom(&self) -> Option<usize> {
@@ -1214,7 +1223,7 @@ impl Board {
         self.lanes
             .iter()
             .filter_map(|lane| {
-                let floor = lane.floor.or_else(|| self.level_of(lane))?;
+                let level = self.level_of(lane)?;
                 let status = match lane.live? {
                     Status::Working => DeskStatus::Working,
                     Status::Blocked => DeskStatus::Blocked,
@@ -1229,7 +1238,7 @@ impl Board {
                     kind: lane.kind.clone().unwrap_or_else(|| lane.name.clone()),
                     status,
                     held: lane.since_known.then(|| lane.current_for(self.now)),
-                    floor,
+                    level,
                     ask: session.and_then(|session| session.last_prompt.clone()),
                     team: team.map_or_else(Vec::new, |team| team.at_work().cloned().collect()),
                     finished: team.map_or(0, Team::finished),
@@ -1389,13 +1398,11 @@ impl Board {
     }
 
     /// The floor's sessions in desk order, as the office seats them.
-    fn desks_on(&self, floor: usize) -> Vec<String> {
+    fn desks_on(&self, floor: Level) -> Vec<String> {
         let mut panes: Vec<String> = self
             .lanes
             .iter()
-            .filter(|lane| {
-                lane.live.is_some() && lane.floor.or_else(|| self.level_of(lane)) == Some(floor)
-            })
+            .filter(|lane| lane.live.is_some() && self.level_of(lane) == Some(floor))
             .map(|lane| Self::desk_key(lane).to_owned())
             .collect();
         panes.sort();
@@ -1406,9 +1413,9 @@ impl Board {
     /// Walk along the floor: to the next desk (`+1`) or the one before
     /// (`-1`). Past the last desk is the lift, where the floor is selected.
     fn walk(&mut self, step: isize) {
-        let floor = self.selected_floor();
+        let floor = self.selected_level();
         // Nothing to walk to in the server room.
-        if floor == self.building.floors.len() {
+        if floor == Level::ServerRoom {
             return;
         }
         let desks = self.desks_on(floor);
@@ -1425,40 +1432,23 @@ impl Board {
             Some(index) => {
                 self.select_pane(&desks[index]);
             }
-            // A machine's level has no lift landing of its own to select.
-            None if floor < self.building.floors.len() => self.select(Selected::Floor(floor)),
-            None => {}
+            None => self.stand_on(floor, None),
         }
     }
 
-    /// Take the lift up (`+1`) or down (`-1`). Under the ground floor is the
-    /// server room, and under that a level for each machine with sessions.
     fn floor_step(&mut self, step: isize) {
-        let floors = self.building.floors.len() as isize;
-        let under = self.undergrounds().len() as isize;
-        // Floors count up from 0, the server room is -1, machines go down.
-        let current = match self.selected_floor() as isize {
-            floor if floor < floors => floor,
-            floor => floors - 1 - floor,
-        };
-        let next = (current + step).clamp(-1 - under, floors - 1);
-        if next >= 0 {
-            let next = next as usize;
-            if self.zoom.is_some() {
-                self.zoom = Some(next);
-                self.tick(self.now);
-            }
-            self.select(Selected::Floor(next));
-        } else if next == -1 {
-            self.set_zoom(None);
-            self.select(Selected::ServerRoom);
-        } else {
-            self.set_zoom(None);
-            let level = (floors - 1 - next) as usize;
-            if let Some(first) = self.desks_on(level).first().cloned() {
-                self.select_pane(&first);
-            }
+        let next = self.selected_level().adjacent(
+            step > 0,
+            self.building.floors.len(),
+            self.machine_levels.len(),
+        );
+        if self.zoom.is_some() {
+            self.set_zoom(match next {
+                Level::Floor(index) => Some(index),
+                _ => None,
+            });
         }
+        self.stand_on(next, matches!(next, Level::Machine(_)).then_some(0));
     }
 
     /// Cycle through sessions that are waiting on a human, in list order.
@@ -1646,18 +1636,17 @@ impl Board {
             KeyCode::Left | KeyCode::Char('[') => self.floor_step(-1),
             KeyCode::Tab | KeyCode::Char('w') => self.next_waiting(),
             KeyCode::Char('z') => {
-                let floor = self.selected_floor();
-                let zoom =
-                    (self.zoom.is_none() && floor < self.building.floors.len()).then_some(floor);
+                let zoom = match self.selected_level() {
+                    Level::Floor(index) if self.zoom.is_none() => Some(index),
+                    _ => None,
+                };
                 self.set_zoom(zoom);
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('i') => return self.open(),
             KeyCode::Char('n') => {
-                let floor = self.selected_floor();
-                let floor = if floor < self.building.floors.len() {
-                    floor
-                } else {
-                    self.building.default_floor()
+                let Level::Floor(floor) = self.selected_level() else {
+                    self.notice = Some("Choose a local floor to start a session.".into());
+                    return Outcome::Stay;
                 };
                 return Outcome::Launch(floor);
             }

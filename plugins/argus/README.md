@@ -1,28 +1,30 @@
 # argus
 
-A herdr plugin with three screens. Office is the one place to watch every coding session you have running. It draws your work as a building with a floor for each account you work under, a desk for each session, and the agents a session has started standing beside its desk. Server room is the building's Docker side, a Rust rewrite of my LazyDocker fork, and sessions ask before they go in. Board room is where the money is: what every session spent, by floor, project and model.
+Open Argus in herdr to see which coding session needs you next. Each session has a desk. Its agents stand beside it. A floor groups folders that share an account or subscription.
 
-```
- argus   1 Office   2 Server room   3 Board room
- ┌ $  Board room ─ $12.40 today ──┐   3 sessions   ◌ 1 waiting on you   3 agents at work   $12.40 today    HQ
- │  ▂▅▁▃█▂▁▄▆▂▃▇  made: none yet  │
- ├ 1  Work ───────────────────────┤     1 · Work ───────────────────── 2 sessions · $8.10 today
- │  storefront     gradebook      │   ▸ ◌ storefront   fix the returns flow               waiting 41s
- │  ◌ waiting      ∿ 2 agents     │     ∿ gradebook   wire the design tokens   2 agents · $6.20 · working 3m
- ├ G  Personal ───────────────────┤     G · Personal ───────────────── 2 sessions · $4.30 today
- │  herdr          site           │     ∿ herdr  redesign the office           1 agent · $4.10 · working 12m
- │  ∿ 1 agent      ✓ pnpm test ✓  │     ✓ site  add the pricing page       pnpm test ✓ · $0.20 · done 3m
- ├ B  Server room ── 6/8 up ──────┤
- │  door closed: sessions ask     │
- └────────────────────────────────┘
-                                       ⏎ inspect   n new session   tab next waiting   ? keys
+For example, the storefront session below has a question. Press `Enter` to answer it in its terminal. Use the office key to come back, then press `Tab` to see why the API session wants to run Docker.
+
+```text
+ argus    1 Office    2 Server room    3 Board room
+ ┌ $  Board room ─────────────────── $12.40 today ┐
+ │    ▂▅▁▃█▂▁▄▆▂▃▇                                │
+ ├ 1  Work ───────────────────────────────────────┤
+ │    storefront     gradebook       api          │
+ │    ◌ waiting      ∿ 2 agents      ▤ at door    │
+ ├ G  Personal ───────────────────────────────────┤
+ │    notes          site                         │
+ │    ∿ working      ✓ pnpm test                  │
+ ├ B  Server room ──────────────────────── 6/8 up ┤
+ │    ▤ api · docker compose up -d postgres       │
+ └────────────────────────────────────────────────┘
+ 5 sessions   ◌ 1 waiting on you   ▤ 1 at the door
+ ▸ storefront   fix the returns flow
+ ⏎ inspect   n new session   tab next waiting   l list
 ```
 
-The building is pixel art in the real thing, and it fills the screen. The sketch shows the office with the session list opened beside it (`l`), and only says what goes where.
+Press `l` for the session card, checks, agents and door requests, including requests from other panes. Press `h` for transcripts and past sessions. The board room shows usage at API list prices and any income you recorded.
 
 ## House rules
-
-The office used to be an idle game. It isn't one any more. These are the rules it runs by now.
 
 1. **You manage sessions.** A session is one harness in one folder under one account, working on one task. It may start as many agents as it wants. They show beside its desk, and you steer the session, not them.
 2. **The folder decides the floor.** A floor is a set of folders and the subscriptions you use there. A floor can only start a harness it has a subscription for, so a work folder never opens under your personal account.
@@ -86,7 +88,7 @@ description = "argus board room"
 
 The office binding is also the way back. Press `i` in the office to go into a session's terminal, read it, answer it, steer it. Press the office key and you are back in the office.
 
-The key always ends in the office, however often you press it. The office remembers the terminal the key was pressed in, and `Esc` in the office, with nothing else open, takes you back to that terminal. The office keeps running. `q` is what closes it.
+The key always ends in the office, however often you press it. The office remembers the terminal the key was pressed in, and `Esc` in the office, with nothing else open, takes you back to that terminal. In the pinned office, `q` also goes back. Use `Ctrl+C` to close it. The quick peek popup closes with `q` or when you inspect a session.
 
 ### Make the office home
 
@@ -169,6 +171,8 @@ The file holds account names and private paths. Keep it out of this repository. 
 
 Without a file the building is one ground floor that takes every folder, with every harness argus finds on your `PATH`. Claude Code gets one harness per account folder, `~/.claude` and each `~/.claude-<name>`.
 
+Argus warns about unfamiliar top-level keys, skips those settings and loads the rest. Older copies need one upgrade to gain this behavior. Unknown keys in a floor, harness or server-room rule still stop launches.
+
 If the file doesn't parse, the office says so and keeps running on the building it had. It starts nothing until the file reads again. The built-in floors could put a session under the wrong account, and that is worse than not starting one.
 
 | Key | In | What it does |
@@ -209,7 +213,9 @@ Every floor is a strip, the ground floor lowest. The floors share the height the
 
 Shirts follow the harness: Claude orange, Codex green, Cursor blue, Gemini purple, Copilot violet, opencode amber. Desks keep their order by pane, so nobody moves when their status changes. Click a desk to select its session and click it again to inspect it.
 
-You are in the picture too: a small figure, half human and half alien, with a name tag overhead. It walks to whatever you select and takes the lift at the right end of each floor to change floors. The arrow keys are how you walk it, and `Enter` or `i` talks to the session it stands beside.
+Use the arrows to go straight to a desk or take the lift. To walk at your own pace, hide the list and hold `Shift` with the arrows. Walk along the aisle in front of the desks. On a floor with several rows, the passage at the right connects them. The highlight follows the desk you approach. Press `Enter` to inspect it.
+
+The stairs sit beside the lift when space permits. Press `<` to go down or `>` to go up. In a short pane, go down past the server room to bring one remote level into view. Return to a local floor before starting a new session.
 
 `z` opens the selected floor to fill the screen. Each desk then has room under it for what the session was asked and what each of its agents is for. An agent that is writing right now is lit. `Esc` goes back to the whole building.
 
@@ -232,10 +238,12 @@ Each row is the name under the desk, then, dimmed, the last thing you asked the 
 
 Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, the checks it ran, what it spent today and over the last two months, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
 
-Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Those sessions are on no floor of this building.
+Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks.
 
 | Key | Does |
 | --- | --- |
+| `Shift` + arrows | Walk freely with the list hidden. Approach a desk to select its session |
+| `<` / `>` | Take the stairs down or up with the list hidden |
 | `←` `→` | Walk along the floor, desk to desk. Past the last desk is the lift |
 | `↑` `↓` / `[` `]` | Take the lift to the floor above or below. Under the ground floor it stops at the server room, where `Enter` goes in, and then at each remote machine's level |
 | `j` `k` / wheel | Select the next floor or session in list order. With the list open the arrows do this too |
@@ -256,7 +264,8 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | `D` / `2` | Server room screen |
 | `b` / `3` | Board room screen |
 | `Esc` | Leave an open floor or a search, then go back to the terminal the office was opened from |
-| `q` | Close the office |
+| `q` | Go back in the pinned office. Close a popup or standalone office |
+| `Ctrl+C` | Close the office. Sessions keep running |
 
 Pause works with harnesses that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
 
@@ -465,7 +474,7 @@ The top line picks the scope, the whole building or one floor, and shows what ea
 | `t` `w` `m` | Today, 7 days or 30 days directly |
 | `1` / `Esc` | Back to the office |
 | `2` | Server room screen |
-| `q` | Close |
+| `q` | Return to the pinned office or close a popup or standalone window |
 
 ### Where the dollars come from
 
@@ -569,5 +578,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked print_board -- --ignored --nocapture       # the session list with sample data
 cargo test --locked print_live_board -- --ignored --nocapture  # the same with this machine's sessions
-cargo run --release -- office-snapshot office.json [building|floor|launcher|transcript|server|boardroom]  # a demo screen as JSON cells
+python3 tools/test_hooks.py
+cargo run --locked -- office-snapshot /tmp/office.json underground
+uv run tools/cells2png.py /tmp/office.json /tmp/office.png
 ```
+
+The snapshot command uses demo sessions and a fixed clock. It never needs a running server. Choose a view from `building`, `desk`, `walking`, `stairs`, `lift`, `brands`, `basement`, `cabinets`, `underground`, `short`, `list`, `floor`, `launcher`, `transcript`, `server` or `boardroom`. The `server` view shows the Docker map. The PNG tool uses Pillow. Pass `--font PATH` for a different monospace font.

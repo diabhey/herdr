@@ -53,7 +53,7 @@ type Tui = Terminal<CrosstermBackend<Stdout>>;
 
 const HELP: &str = "argus, the office: every session on every floor, the server room and the board room
 
-  argus [office]                 Open the office: the building beside the session list
+  argus [office]                 Open the building. Press l for the session list
   argus docker                   Open on the Server room screen (Docker)
   argus boardroom                Open on the Board room screen (dollars spent and made)
   argus spend [--days 1|7|30]    Print what sessions spent by floor, project, session and model
@@ -76,7 +76,8 @@ Options:
 Inside herdr: herdr plugin action invoke argus.office  (or argus.board, argus.docker)
 Office keys: j/k select, [ ] floor, z open a floor, i or Enter inspect, n new session,
              tab next waiting, y/x answer the server-room door, d end, h transcripts,
-             L load a building file, ? every key, q close. 1, 2 and 3 switch screens:
+             Shift+arrows walk freely, < and > take the stairs, L load a building file,
+             ? every key, q back, Ctrl+C quit. 1, 2 and 3 switch screens:
              the office, the server room, the board room (b opens it too).";
 
 /// Seconds between polls of the herdr server and the journal.
@@ -134,12 +135,14 @@ enum Mode {
 }
 
 struct Args {
+    popup: bool,
     mode: Mode,
     journal: Option<PathBuf>,
 }
 
 fn parse_args() -> anyhow::Result<Option<Args>> {
     let mut args = Args {
+        popup: false,
         mode: Mode::Ui(Screen::Office),
         journal: None,
     };
@@ -152,7 +155,10 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         match arg.as_str() {
-            "board" | "office" => args.mode = Mode::Ui(Screen::Office),
+            "board" | "office" => {
+                args.popup = arg == "board";
+                args.mode = Mode::Ui(Screen::Office);
+            }
             "docker" => args.mode = Mode::Ui(Screen::Docker),
             "boardroom" => args.mode = Mode::Ui(Screen::Boardroom),
             "spend" => spend = true,
@@ -297,7 +303,7 @@ fn main() -> anyhow::Result<()> {
     let socket = herdr::server_socket();
     let sessions = socket.clone().map_or(Sessions::All, Sessions::Only);
     let journal = path.map(|path| Journal::new(path, sessions));
-    run(screen, journal, socket.unwrap_or_default())
+    run(screen, journal, socket.unwrap_or_default(), args.popup)
 }
 
 fn home() -> anyhow::Result<PathBuf> {
@@ -340,6 +346,9 @@ fn print_spend(period: Period) -> anyhow::Result<()> {
     let state_dir = paths::state_dir();
     let config_dir = paths::config_dir();
     let (building, trouble) = building::load(&config_dir);
+    if let Some(warning) = &building.warning {
+        eprintln!("{warning}");
+    }
     let sessions = Catalog::new(home()?).scan(0);
     let mut ledger = Ledger::load(state_dir.join("spend.json"));
     if ledger.update(&sessions, &Prices::default(), now()) && !office_running(&state_dir) {
@@ -520,6 +529,9 @@ fn start_command(words: &[String]) -> anyhow::Result<()> {
     }
     let (config_dir, state_dir) = (paths::config_dir(), paths::state_dir());
     let (building, trouble) = building::load(&config_dir);
+    if let Some(warning) = &building.warning {
+        eprintln!("{warning}");
+    }
     if let Some(trouble) = trouble {
         anyhow::bail!("{trouble}\nNothing starts until the building file reads.");
     }
@@ -1142,7 +1154,7 @@ fn draw_building(
         building: &board.building,
         sessions: &sessions,
         selected: board.selected_pane(),
-        floor: board.selected_floor(),
+        level: board.selected_level(),
         zoom: board.zoom(),
         racks: room.racks,
         hosts: &hosts,
@@ -1155,7 +1167,8 @@ fn draw_building(
         can_start: board.building_trouble.is_none(),
         now,
     };
-    office.draw(frame, area, &scene);
+    let view = office.compute_view(area, &scene);
+    office.draw(frame, &scene, &view);
 }
 
 /// The office screen: the building on the left, the session list on the
@@ -1207,6 +1220,36 @@ pub fn draw_office(
     board.draw(frame, right);
 }
 
+fn move_visitor(office: &mut Office, board: &mut Board, key: KeyEvent) -> bool {
+    if board.busy() || board.shows_list() {
+        return false;
+    }
+    if matches!(key.code, KeyCode::Char('<' | '>')) {
+        office.take_stairs();
+        board.key(if key.code == KeyCode::Char('>') {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        });
+        return true;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) {
+        return false;
+    }
+    let (dx, dy) = match key.code {
+        KeyCode::Left => (-1, 0),
+        KeyCode::Right => (1, 0),
+        KeyCode::Down => (0, 1),
+        KeyCode::Up => (0, -1),
+        _ => return false,
+    };
+    if let Some((level, desk)) = office.nudge(dx, dy) {
+        board.notice = None;
+        board.stand_on(level, desk);
+    }
+    true
+}
+
 struct App {
     screen: Screen,
     board: Board,
@@ -1221,7 +1264,7 @@ struct App {
     socket: String,
     /// Held while this argus is the pinned one; see `Pin`.
     pin: Option<Pin>,
-    /// A popup has no pane id of its own; it closes once you inspect a session.
+    /// The board entrypoint closes once you inspect a session.
     popup: bool,
     tabs: Vec<(Rect, Screen)>,
     /// Asks the reader thread for a transcript, and what it was last asked.
@@ -1362,7 +1405,15 @@ impl App {
             x += width;
             rect
         };
-        put(frame, " argus ", theme::selected());
+        put(
+            frame,
+            if self.popup {
+                " argus · quick peek "
+            } else {
+                " argus "
+            },
+            theme::selected(),
+        );
         put(frame, "  ", Style::new());
         for (screen, label) in [
             (Screen::Office, " 1 Office "),
@@ -1427,14 +1478,22 @@ impl App {
                         _ => {}
                     }
                 }
-                // Esc with nothing left to close goes back to the terminal the
-                // office was opened from, and leaves the office running.
-                if key.code == KeyCode::Esc
-                    && !self.popup
-                    && self.board.at_rest()
-                    && let Some((pane, tab)) = return_target(&self.state_dir)
-                    && herdr::focus_pane(&pane, &tab).is_ok()
+                if self.board.home
+                    && !self.board.busy()
+                    && (key.code == KeyCode::Char('q')
+                        || (key.code == KeyCode::Esc && self.board.at_rest()))
                 {
+                    if !self.board.at_rest() {
+                        self.board.key(KeyCode::Esc);
+                    } else if return_target(&self.state_dir)
+                        .is_none_or(|(pane, tab)| herdr::focus_pane(&pane, &tab).is_err())
+                    {
+                        self.board.notice =
+                            Some("No previous terminal. Ctrl+C closes the office.".into());
+                    }
+                    return Ok(false);
+                }
+                if move_visitor(&mut self.office, &mut self.board, key) {
                     return Ok(false);
                 }
                 // Without a transcript to scroll, the page keys scroll the office.
@@ -1477,6 +1536,7 @@ impl App {
                     boardroom::Step::Stay => {}
                     boardroom::Step::Office => self.screen = Screen::Office,
                     boardroom::Step::Docker => self.screen = Screen::Docker,
+                    boardroom::Step::Quit if self.board.home => self.show(Screen::Office),
                     boardroom::Step::Quit => return Ok(true),
                 }
                 Ok(false)
@@ -1649,7 +1709,7 @@ impl App {
             *watched = self.board.watched();
         }
         self.clear_orphans(now);
-        if self.pin.is_none() {
+        if !self.popup && self.pin.is_none() {
             // The pinned argus closed: this one takes over.
             self.pin = Pin::take(&self.state_dir).ok().flatten();
         }
@@ -1680,12 +1740,14 @@ impl App {
             }
             None => {
                 self.install_door(&building);
-                self.board.notice = Some(format!(
-                    "Loaded {}: {} floor{}.",
-                    building.name,
-                    building.floors.len(),
-                    if building.floors.len() == 1 { "" } else { "s" }
-                ));
+                self.board.notice = Some(building.warning.clone().unwrap_or_else(|| {
+                    format!(
+                        "Loaded {}: {} floor{}.",
+                        building.name,
+                        building.floors.len(),
+                        if building.floors.len() == 1 { "" } else { "s" }
+                    )
+                }));
                 // Floors and prices may have moved: put every account on its
                 // floor again and price it with the new list.
                 self.prices = Prices::with(&building.prices);
@@ -1780,6 +1842,10 @@ impl App {
     fn request(&mut self, term: &mut Tui, request: Request) -> anyhow::Result<bool> {
         match request {
             Request::Stay => Ok(false),
+            Request::Quit if self.board.home => {
+                self.show(Screen::Office);
+                Ok(false)
+            }
             Request::Quit => Ok(true),
             Request::Shell(mut shell) => {
                 let result = suspend(term, || shell.status())?;
@@ -2112,17 +2178,23 @@ fn suspend<T>(term: &mut Tui, run: impl FnOnce() -> T) -> anyhow::Result<T> {
     Ok(result)
 }
 
-fn run(screen: Screen, journal: Option<Journal>, socket: String) -> anyhow::Result<()> {
+fn run(
+    screen: Screen,
+    journal: Option<Journal>,
+    socket: String,
+    popup: bool,
+) -> anyhow::Result<()> {
     let (sender, updates) = mpsc::channel();
     let state_dir = paths::state_dir();
     let config_dir = paths::config_dir();
     std::fs::create_dir_all(&state_dir)?;
-    let pin = Pin::take(&state_dir)?;
+    let pin = if popup { None } else { Pin::take(&state_dir)? };
     let (watch, building, trouble) = building::Watch::new(config_dir.clone());
     let started = load_started(&state_dir);
     let mut board = Board::new(journal.is_some(), socket.clone(), building.clone());
+    board.home = !popup && std::env::var_os("HERDR_PANE_ID").is_some();
     board.building_trouble = trouble.clone();
-    board.notice = trouble;
+    board.notice = trouble.or_else(|| building.warning.clone());
     board.set_started(started.clone());
     let watched = Arc::new(Mutex::new(Vec::new()));
     let keeps_ledger = Arc::new(AtomicBool::new(pin.is_some()));
@@ -2140,7 +2212,7 @@ fn run(screen: Screen, journal: Option<Journal>, socket: String) -> anyhow::Resu
         state_dir,
         socket,
         pin,
-        popup: std::env::var_os("HERDR_PANE_ID").is_none(),
+        popup,
         tabs: Vec::new(),
         trace_requests: spawn_trace_reader(sender.clone()),
         trace_path: None,
@@ -2184,8 +2256,14 @@ fn run(screen: Screen, journal: Option<Journal>, socket: String) -> anyhow::Resu
             if STOP.load(Ordering::Relaxed) || app.quit {
                 break;
             }
-            if Instant::now() >= next_frame {
-                next_frame = Instant::now() + OFFICE_FRAME;
+            let instant = Instant::now();
+            // Keep the 90 ms clock independent of input and redraws. After
+            // sleep, discard old ticks instead of replaying the entire night.
+            if instant.saturating_duration_since(next_frame) > Duration::from_secs(2) {
+                next_frame = instant;
+            }
+            while instant >= next_frame {
+                next_frame += OFFICE_FRAME;
                 match app.screen {
                     Screen::Office => {
                         app.office.tick();

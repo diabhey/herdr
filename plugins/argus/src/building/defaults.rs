@@ -136,6 +136,7 @@ pub fn ground_floor(harnesses: usize) -> Floor {
 pub fn building(home: &Path) -> Building {
     let harnesses = harnesses(home, &on_path);
     Building {
+        warning: None,
         name: "Office".into(),
         floors: vec![ground_floor(harnesses.len())],
         harnesses,

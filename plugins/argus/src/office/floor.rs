@@ -63,11 +63,20 @@ impl Plan {
             .then(|| (self.width - LIFT_W / 2 - 2, self.wall + 12))
     }
 
-    /// Where a visitor stands at a desk: just left of it, feet level with
-    /// whoever sits there.
+    pub fn column(&self, x: i32) -> usize {
+        ((x - MARGIN).max(0) / self.pitch()).min(self.per_row as i32 - 1) as usize
+    }
+
+    /// The stairs occupy spare space between the last pod and the lift.
+    pub fn stairs(&self) -> Option<(i32, i32)> {
+        let (x, y) = self.lift()?;
+        (self.pod(self.per_row - 1).x + POD_W <= x - 11).then_some((x - 9, y))
+    }
+
+    /// The foreground aisle, clear of the laptop and the desk labels.
     pub fn beside(&self, index: usize) -> (i32, i32) {
         let pod = self.pod(index.min(self.capacity().saturating_sub(1)));
-        (pod.x, pod.seat().1)
+        (pod.x + 23, pod.seat().1 + 1)
     }
 
     /// One row of pods under a low wall: the least a floor can be drawn in.
@@ -127,7 +136,7 @@ impl Plan {
 
     /// Pods spread across the width, so a wide floor doesn't crowd its left.
     fn pitch(&self) -> i32 {
-        ((self.width - 2 * MARGIN - LIFT_W) / self.per_row as i32).max(self.pod_w)
+        ((self.width - 2 * MARGIN - LIFT_W - 8) / self.per_row as i32).max(self.pod_w)
     }
 
     pub fn pod(&self, index: usize) -> Pod {

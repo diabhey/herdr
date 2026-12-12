@@ -93,7 +93,7 @@ pub struct View<'a> {
 }
 
 /// Where you stand in the server room: just inside the door.
-pub const VISITOR: (i32, i32) = (RACKS_X - 1, ROWS as i32 * 2 - 2);
+pub const VISITOR: (i32, i32) = (RACKS_X - 1, ROWS as i32 * 2 - 3);
 
 /// `7/9 up · cpu 12%`.
 pub fn summary(racks: &[Rack]) -> String {

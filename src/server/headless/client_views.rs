@@ -50,6 +50,13 @@ pub(super) fn forward_proxied_api_response(
     result
 }
 
+fn plugin_focus_succeeded(result: Option<&api::schema::ResponseResult>) -> bool {
+    matches!(
+        result,
+        Some(api::schema::ResponseResult::PluginPaneFocused { .. })
+    )
+}
+
 impl HeadlessServer {
     pub(super) fn default_shell_target(&self) -> Option<crate::ui::TabSurfaceTarget> {
         let workspace_index = self.app.state.active?;
@@ -294,6 +301,7 @@ impl HeadlessServer {
                 | Method::PaneClose(_)
                 | Method::PaneEditScrollback(_)
                 | Method::PaneFocus(_)
+                | Method::PluginPaneFocus(_)
                 | Method::PaneFocusDirection(_)
                 | Method::PaneResize(_)
                 | Method::PaneSplit(_)
@@ -858,11 +866,14 @@ impl HeadlessServer {
             &msg.request.method,
             api::schema::Method::PaneMove(params) if params.focus
         );
-        let response_proxy = (agent_focus_target.is_some() || inspect_pane_move).then(|| {
-            let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
-            let original = std::mem::replace(&mut msg.respond_to, proxy_tx);
-            (original, proxy_rx)
-        });
+        // A valid pane ID can still be rejected if the pane is not a plugin.
+        let plugin_focus = matches!(&msg.request.method, api::schema::Method::PluginPaneFocus(_));
+        let response_proxy = (agent_focus_target.is_some() || inspect_pane_move || plugin_focus)
+            .then(|| {
+                let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+                let original = std::mem::replace(&mut msg.respond_to, proxy_tx);
+                (original, proxy_rx)
+            });
         let reconcile = Self::shell_locations_may_need_reconcile(&msg.request.method);
         let changed = self.handle_api_request_with_shutdown_check_inner(msg, false, false);
         let proxied_result = forward_proxied_api_response(response_proxy);
@@ -890,6 +901,7 @@ impl HeadlessServer {
             .or(explicit_public_focus_target)
             .is_some_and(|target| self.default_shell_target() == Some(target));
         let public_focus_succeeded = explicit_focus_succeeded
+            || plugin_focus_succeeded(proxied_result.as_ref())
             || (create_focus_requested && target_changed)
             || pane_move_focus_succeeded;
         if public_focus_succeeded {
@@ -957,5 +969,52 @@ impl HeadlessServer {
                     || self.resize_shell_tab_if_controller(client_id, false)
             };
         changed | navigation_changed | geometry_changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::schema::{Method, PluginPaneFocusParams, Request};
+
+    #[test]
+    fn public_plugin_focus_requires_a_successful_plugin_response() {
+        let (_, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            api::EventHub::default(),
+        );
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("office")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let method = Method::PluginPaneFocus(PluginPaneFocusParams {
+            pane_id: app.public_pane_id(0, pane).unwrap(),
+        });
+        assert!(HeadlessServer::public_request_may_change_geometry(&method));
+        for registered in [false, true] {
+            if registered {
+                app.state.plugin_panes.insert(
+                    pane,
+                    crate::app::state::PluginPaneRecord {
+                        plugin_id: "example.pane".into(),
+                        entrypoint: "office".into(),
+                    },
+                );
+            }
+            let response = app.handle_api_request(Request {
+                id: "focus".into(),
+                method: method.clone(),
+            });
+            let (original, client) = std::sync::mpsc::channel();
+            let (sender, proxy) = std::sync::mpsc::channel();
+            sender.send(response.clone()).unwrap();
+            let result = forward_proxied_api_response(Some((original, proxy)));
+            assert_eq!(plugin_focus_succeeded(result.as_ref()), registered);
+            assert_eq!(client.recv().unwrap(), response);
+        }
     }
 }
