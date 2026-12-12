@@ -741,8 +741,8 @@ mod tests {
         assert_eq!(
             seats(&plan, 9, true),
             Seats {
-                shown: 3,
-                more: 6,
+                shown: 2,
+                more: 7,
                 empty: None
             }
         );

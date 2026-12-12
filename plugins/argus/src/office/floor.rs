@@ -14,6 +14,8 @@ pub const DESK_W: i32 = 10;
 const MARGIN: i32 = 2;
 /// The lift at the right end of every floor: the way between floors.
 pub const LIFT_W: i32 = 9;
+/// Room kept for the stairs, between the last desk and the lift.
+pub const STAIRS_W: i32 = 11;
 /// A strip in the building view has a low wall; a floor with height to spare
 /// has a full one.
 pub const STRIP_WALL: i32 = 4;
@@ -53,7 +55,9 @@ pub struct Pod {
 
 impl Plan {
     fn per_row(width: i32, pod_w: i32) -> usize {
-        ((width - MARGIN - LIFT_W) / pod_w).max(1) as usize
+        // The lift and the stairs have their own strip at the far end, so no
+        // width puts a desk where the stairs go.
+        ((width - MARGIN - LIFT_W - STAIRS_W) / pod_w).max(1) as usize
     }
 
     /// Where someone stands in the lift: their feet. None on a floor too
@@ -67,10 +71,11 @@ impl Plan {
         ((x - MARGIN).max(0) / self.pitch()).min(self.per_row as i32 - 1) as usize
     }
 
-    /// The stairs occupy spare space between the last pod and the lift.
+    /// Where someone stands on the stairs, between the last desk and the
+    /// lift. None only on a floor too narrow for one desk, stairs and a lift.
     pub fn stairs(&self) -> Option<(i32, i32)> {
         let (x, y) = self.lift()?;
-        (self.pod(self.per_row - 1).x + POD_W <= x - 11).then_some((x - 9, y))
+        (self.pod(self.per_row - 1).x + self.pod_w <= x - STAIRS_W).then_some((x - 9, y))
     }
 
     /// The foreground aisle, clear of the laptop and the desk labels.
@@ -108,7 +113,8 @@ impl Plan {
     /// A floor opened to fill the screen: as many rows as `pods` need, at
     /// least `min_depth` deep, each pod with lines of detail under its desk.
     pub fn full(width: i32, pods: usize, min_depth: i32) -> Plan {
-        let pod_w = if width >= MARGIN + WIDE_POD_W {
+        // Wide pods only where the lift and the stairs still fit beside one.
+        let pod_w = if width >= MARGIN + WIDE_POD_W + LIFT_W + STAIRS_W {
             WIDE_POD_W
         } else {
             POD_W
@@ -136,7 +142,7 @@ impl Plan {
 
     /// Pods spread across the width, so a wide floor doesn't crowd its left.
     fn pitch(&self) -> i32 {
-        ((self.width - 2 * MARGIN - LIFT_W - 8) / self.per_row as i32).max(self.pod_w)
+        ((self.width - 2 * MARGIN - LIFT_W - STAIRS_W) / self.per_row as i32).max(self.pod_w)
     }
 
     pub fn pod(&self, index: usize) -> Pod {
@@ -204,7 +210,7 @@ mod tests {
     #[test]
     fn a_strip_is_one_row_and_a_floor_grows_with_its_sessions() {
         let strip = Plan::strip(120);
-        assert_eq!((strip.per_row, strip.rows, strip.depth), (4, 1, 22));
+        assert_eq!((strip.per_row, strip.rows, strip.depth), (3, 1, 22));
         // With height to spare a floor gets its full wall, then a second row.
         let roomy = Plan::fit(120, 40);
         assert_eq!((roomy.wall, roomy.rows, roomy.depth), (FULL_WALL, 1, 40));
@@ -225,6 +231,32 @@ mod tests {
         // A big room stays as deep as the screen; a narrow one keeps small pods.
         assert_eq!(Plan::full(120, 1, 180).depth, 180);
         assert_eq!(Plan::full(40, 1, 0).pod_w, POD_W);
+    }
+
+    #[test]
+    fn every_floor_wide_enough_has_stairs_clear_of_its_desks_and_lift() {
+        // The stairs used to appear only where a width left room by chance.
+        for width in MARGIN + POD_W + LIFT_W + STAIRS_W..=420 {
+            for plan in [Plan::fit(width, 46), Plan::full(width, 9, 0)] {
+                let (lift, _) = plan.lift().expect("a lift");
+                let (stairs, _) = plan
+                    .stairs()
+                    .unwrap_or_else(|| panic!("no stairs at width {width}"));
+                let last = plan.pod(plan.per_row - 1);
+                // Drawn from two left of where you stand to two right of it.
+                assert!(
+                    last.x + last.w <= stairs - 2,
+                    "width {width}: desk under the stairs"
+                );
+                assert!(
+                    stairs + 2 < lift - LIFT_W / 2,
+                    "width {width}: stairs in the lift"
+                );
+            }
+        }
+        // Too narrow for a desk, stairs and a lift: no stairs, and no panic.
+        assert_eq!(Plan::strip(MARGIN + POD_W + LIFT_W).stairs(), None);
+        assert_eq!(Plan::strip(10).stairs(), None);
     }
 
     #[test]

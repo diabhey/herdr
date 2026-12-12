@@ -426,6 +426,19 @@ fn add_machines(board: &mut Board) {
     board.ingest_remote("archive", Err("offline".into()), NOW);
 }
 
+/// The size to draw at: `ARGUS_SNAPSHOT_SIZE=173x57` when set, so a layout
+/// can be looked at in the width a real pane has.
+fn size(default: (u16, u16)) -> (u16, u16) {
+    std::env::var("ARGUS_SNAPSHOT_SIZE")
+        .ok()
+        .and_then(|text| {
+            let (width, height) = text.split_once('x')?;
+            Some((width.parse().ok()?, height.parse().ok()?))
+        })
+        .filter(|(width, height)| *width >= 40 && *height >= 12)
+        .unwrap_or(default)
+}
+
 pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
     if view == Some("server") {
         return write_server_room(out);
@@ -500,11 +513,11 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
         }
     }
     board.tick(NOW);
-    let (width, height) = if view == Some("short") {
+    let (width, height) = size(if view == Some("short") {
         (96, 28)
     } else {
         (170, 48)
-    };
+    });
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
     let room = crate::ServerRoom {
         racks: &racks,
