@@ -124,6 +124,7 @@ pub struct Gate {
     pub wait_seconds: u64,
     /// The programs behind the door.
     pub tools: Vec<String>,
+    pub sandbox: Vec<String>,
 }
 
 impl Default for Gate {
@@ -133,7 +134,20 @@ impl Default for Gate {
             read_only: Access::Allow,
             grant_minutes: 0,
             wait_seconds: 90,
-            tools: vec!["docker".into(), "docker-compose".into()],
+            tools: [
+                "docker",
+                "docker-compose",
+                "podman",
+                "nerdctl",
+                "kubectl",
+                "terraform",
+                "aws",
+                "az",
+                "gcloud",
+            ]
+            .map(String::from)
+            .to_vec(),
+            sandbox: Vec::new(),
         }
     }
 }
@@ -156,6 +170,8 @@ pub struct Sounds {
 pub struct Building {
     /// Newer top-level settings that this version skipped.
     pub warning: Option<String>,
+    pub budget_30d: Option<f64>,
+    pub checks: Vec<String>,
     pub name: String,
     /// Bottom to top: the first is the ground floor.
     pub floors: Vec<Floor>,
@@ -211,6 +227,7 @@ impl Building {
             .map_or_else(|| self.default_floor(), |(index, _)| index)
     }
 
+    #[cfg(test)]
     pub fn harness(&self, id: &str) -> Option<&Harness> {
         self.harnesses.iter().find(|harness| harness.id == id)
     }
@@ -270,6 +287,9 @@ impl Building {
 
 #[derive(Deserialize)]
 struct RawBuilding {
+    #[serde(default)]
+    checks: Vec<String>,
+    budget_30d: Option<f64>,
     // Keep nested account, launch and door settings strict.
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
@@ -340,6 +360,9 @@ struct RawPrice {
     /// Absent: 1.25 × `input`, and twice `input` for the hour-long cache.
     cache_write: Option<f64>,
     cache_write_1h: Option<f64>,
+    fast_input: Option<f64>,
+    fast_output: Option<f64>,
+    search_usd: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -394,6 +417,7 @@ struct RawGate {
     grant_minutes: Option<u64>,
     wait_seconds: Option<u64>,
     tools: Option<Vec<String>>,
+    sandbox: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -584,9 +608,24 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
         floors.push(defaults::ground_floor(harnesses.len()));
     }
     let gate = Gate::default();
+    let sandbox = match raw.server_room.sandbox {
+        Some(args)
+            if args.first().is_some_and(|p| Path::new(p).is_absolute())
+                && !args.iter().any(|arg| arg.contains('\0')) =>
+        {
+            args
+        }
+        Some(_) => {
+            bail!("server_room.sandbox needs an absolute executable path followed by its arguments")
+        }
+        None => Vec::new(),
+    };
     let tools = raw.server_room.tools.unwrap_or(gate.tools);
     for tool in &tools {
-        let plain = !tool.is_empty()
+        let plain = tool
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
             && tool
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
@@ -602,6 +641,9 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
             raw.cache_read,
             raw.cache_write,
             raw.cache_write_1h,
+            raw.fast_input,
+            raw.fast_output,
+            raw.search_usd,
         ];
         if raw.model.trim().is_empty() {
             bail!("a price has no model");
@@ -616,9 +658,14 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
                 raw.model
             );
         }
+        if raw.fast_input.is_some() != raw.fast_output.is_some() {
+            bail!("set fast_input and fast_output together");
+        }
         prices.push((
             raw.model.trim().to_owned(),
             Price {
+                fast: raw.fast_input.zip(raw.fast_output),
+                search_usd: raw.search_usd,
                 cache_write_5m: raw.cache_write,
                 cache_write_1h: raw.cache_write_1h,
                 ..spend::price(
@@ -652,7 +699,19 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
             keys.join(", ")
         )
     });
+    if raw.budget_30d.is_some_and(|v| !v.is_finite() || v <= 0.) {
+        bail!("budget_30d must be a positive USD amount");
+    }
+    if raw
+        .checks
+        .iter()
+        .any(|name| name.trim().is_empty() || name.contains(char::is_control))
+    {
+        bail!("checks must be nonempty commands");
+    }
     Ok(Building {
+        checks: raw.checks,
+        budget_30d: raw.budget_30d,
         warning,
         name: raw.name.unwrap_or_else(|| "Office".into()),
         prices,
@@ -671,6 +730,7 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
                 .unwrap_or(gate.wait_seconds)
                 .clamp(0, 3600),
             tools,
+            sandbox,
         },
         sounds: Sounds {
             done: sound(raw.sounds.done),
@@ -837,6 +897,14 @@ pub fn describe(building: &Building) -> String {
         gate.access.word(),
         gate.read_only.word()
     ));
+    if let Some(program) = gate.sandbox.first() {
+        out.push_str(&format!("  Sandbox {program}\n"));
+    } else {
+        out.push_str("  PATH checks only. No sandbox configured.\n");
+    }
+    if let Some(limit) = building.budget_30d {
+        out.push_str(&format!("  30-day budget {}\n", spend::money(limit)));
+    }
     if !building.personas.is_empty() {
         let names: Vec<&str> = building
             .personas
@@ -1076,6 +1144,16 @@ id = "codex"
             Some("you@work.example")
         );
         assert_eq!(building.server_room, Gate::default());
+        for value in ["[]", "['runner']", "['']"] {
+            assert!(
+                parse(
+                    &format!("[server_room]\nsandbox = {value}"),
+                    Path::new("/demo")
+                )
+                .is_err()
+            );
+        }
+        assert!(parse("[server_room]\ntools = ['..']", Path::new("/demo")).is_err());
         assert_eq!(building.personas.len(), 5, "the built-in personas");
         assert!(!building.has_sounds());
     }

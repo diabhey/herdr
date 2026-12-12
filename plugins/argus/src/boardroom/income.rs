@@ -82,6 +82,41 @@ pub fn parse(text: &str) -> Result<Vec<Entry>> {
 /// The file's name in the plugin config folder.
 pub const FILE: &str = "income.toml";
 
+/// Append one validated record without replacing the user's comments or other entries.
+pub fn record(config_dir: &Path, day: &str, floor: Option<&str>, amount: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let value: f64 = amount
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Enter a USD amount"))?;
+    if !value.is_finite()
+        || value == 0.
+        || amount
+            .split_once('.')
+            .is_some_and(|(_, part)| part.len() > 2)
+        || !amount
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+    {
+        bail!("Enter a nonzero amount with at most two decimal places");
+    }
+    let mut entry = format!("\n[[income]]\ndate = \"{day}\"\namount = {value:.2}\n");
+    if let Some(id) = floor {
+        entry.push_str(&format!("floor = {}\n", serde_json::to_string(id)?));
+    }
+    std::fs::create_dir_all(config_dir)?;
+    let path = config_dir.join(FILE);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&path)?;
+    let previous = std::fs::read_to_string(path)?;
+    parse(&(previous + &entry))?;
+    file.write_all(entry.as_bytes())?;
+    Ok(())
+}
+
 pub fn load(config_dir: &Path) -> Income {
     let path = config_dir.join(FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -170,7 +205,12 @@ amount = 40
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         assert_eq!(load(&dir), Income::default());
+        record(&dir, "2026-12-05", Some("work"), "52.50").expect("save");
+        record(&dir, "2026-12-05", None, "-2.50").expect("refund");
+        assert_eq!(load(&dir).made(None, "2026-12-01"), Some(50.));
+        assert!(record(&dir, "2026-12-05", None, "0.001").is_err());
         std::fs::write(dir.join(FILE), "[[income]]\ndate = 5\n").expect("write");
+        assert!(record(&dir, "2026-12-05", None, "30").is_err());
         let broken = load(&dir);
         assert!(broken.entries.is_empty());
         assert!(

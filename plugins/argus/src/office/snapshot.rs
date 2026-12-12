@@ -381,8 +381,6 @@ fn write_boardroom(out: &Path) -> anyhow::Result<()> {
         prices: &prices,
         income: &income,
         unread: &[(1, NOW)],
-        live: true,
-        reading: false,
         now: NOW,
     };
     let mut room = Room::default();
@@ -391,7 +389,14 @@ fn write_boardroom(out: &Path) -> anyhow::Result<()> {
         room.tick();
     }
     let mut terminal = Terminal::new(TestBackend::new(170, 48))?;
-    terminal.draw(|frame| room.draw(frame, frame.area(), &books))?;
+    room.prepare(&books);
+    let view = crate::boardroom::View {
+        name: &building.name,
+        home: true,
+        live: true,
+        reading: false,
+    };
+    terminal.draw(|frame| room.draw(frame, frame.area(), &view))?;
     dump(out, terminal.backend().buffer())
 }
 
@@ -519,13 +524,13 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
         (170, 48)
     });
     let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-    let room = crate::ServerRoom {
+    let room = crate::app::ServerRoom {
         racks: &racks,
         trouble: None,
         context: "desktop-linux",
     };
     let render = |frame: &mut ratatui::Frame, office: &mut Office, board: &mut Board| {
-        crate::draw_office(
+        crate::app::draw_office(
             frame,
             frame.area(),
             office,
@@ -631,7 +636,7 @@ mod tests {
         let mut board = board(&building);
         let mut office = Office::default();
         let racks = racks();
-        let room = crate::ServerRoom {
+        let room = crate::app::ServerRoom {
             racks: &racks,
             trouble: None,
             context: "demo",
@@ -640,27 +645,27 @@ mod tests {
         let mut draw = |office: &mut Office, board: &mut Board| {
             terminal
                 .draw(|frame| {
-                    crate::draw_office(frame, frame.area(), office, board, &room, "", NOW)
+                    crate::app::draw_office(frame, frame.area(), office, board, &room, "", NOW)
                 })
                 .unwrap();
         };
         draw(&mut office, &mut board);
         let key = KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT);
         for _ in 0..2 {
-            assert!(crate::move_visitor(&mut office, &mut board, key));
+            assert!(crate::app::move_visitor(&mut office, &mut board, key));
             draw(&mut office, &mut board);
         }
         board.tick(NOW + 1);
         assert!(board.floor_is_selected(1));
         assert_eq!(board.selected_pane(), None);
-        assert!(crate::move_visitor(&mut office, &mut board, key));
+        assert!(crate::app::move_visitor(&mut office, &mut board, key));
         board.tick(NOW + 2);
         assert_eq!(board.selected_pane(), Some("w5:p1"));
         board.key(KeyCode::Char('l'));
-        assert!(!crate::move_visitor(&mut office, &mut board, key));
+        assert!(!crate::app::move_visitor(&mut office, &mut board, key));
         board.key(KeyCode::Char('l'));
         board.key(KeyCode::Char('L'));
-        assert!(!crate::move_visitor(&mut office, &mut board, key));
+        assert!(!crate::app::move_visitor(&mut office, &mut board, key));
     }
 
     #[test]

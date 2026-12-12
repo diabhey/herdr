@@ -130,10 +130,77 @@ fn compose(args: &[String]) -> Class {
     }
 }
 
+pub const INFRA: &[&str] = &["kubectl", "terraform", "aws", "az", "gcloud"];
+
+/// The options kubectl's credential plugins put before the `aws` command.
+const AWS_VALUE_FLAGS: [&str; 3] = ["--region", "--profile", "--output"];
+
+/// `aws` arguments with those leading options dropped; any other leading
+/// option leaves them as they are, so the command asks first.
+fn aws_command(args: &[String]) -> &[String] {
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        let name = word.split('=').next().unwrap_or(word);
+        if !AWS_VALUE_FLAGS.contains(&name) {
+            break;
+        }
+        index += if word.contains('=') { 1 } else { 2 };
+    }
+    args.get(index..).unwrap_or(&[])
+}
+
+// Only exact command paths qualify. Unknown leading flags and plugins ask first.
+fn infrastructure(tool: &str, args: &[String]) -> Class {
+    let args = if tool == "aws" {
+        aws_command(args)
+    } else {
+        args
+    };
+    let get = |i: usize| args.get(i).map_or("", String::as_str);
+    // `terraform providers` lists; its `lock` and `mirror` write files.
+    if tool == "terraform" && get(0) == "providers" && matches!(get(1), "lock" | "mirror") {
+        return Class::Change;
+    }
+    let read = matches!(get(0), "version" | "--version" | "--help")
+        || matches!(
+            (tool, get(0), get(1), get(2)),
+            (
+                "kubectl",
+                "get" | "describe" | "logs" | "top" | "api-resources" | "api-versions",
+                _,
+                _
+            ) | ("terraform", "show" | "output" | "providers", _, _)
+                | ("terraform", "state", "list" | "show", _)
+                | ("aws", "sts", "get-caller-identity", _)
+                // What kubectl runs for a cluster's credentials, so
+                // `kubectl get` works without a visit to the door.
+                | ("aws", "eks", "get-token", _)
+                | ("az", "account", "get-access-token", _)
+                | ("gcloud", "config", "config-helper", _)
+                | ("aws", "ec2", "describe-instances", _)
+                | ("aws", "s3", "ls", _)
+                | ("az", "account" | "group" | "vm", "show" | "list", _)
+                | ("gcloud", "compute", "instances", "list" | "describe")
+                | ("gcloud", "projects", "list" | "describe", _)
+        );
+    if read
+        && !args
+            .iter()
+            .any(|w| w.starts_with("--raw") || w.starts_with("--flags-file"))
+    {
+        Class::Read
+    } else {
+        Class::Change
+    }
+}
+
 /// What `tool args…` would do. `tool` is the program's name: `docker`,
 /// `docker-compose`, `podman`. Any other program is a change unless it only
 /// asks for help or its version.
 pub fn classify(tool: &str, args: &[String]) -> Class {
+    if INFRA.contains(&tool) {
+        return infrastructure(tool, args);
+    }
     if tool == "docker-compose" {
         return compose(args);
     }
@@ -212,6 +279,19 @@ mod tests {
             "docker compose up --help",
             "podman ps",
             "kubectl version",
+            "kubectl get pods",
+            "terraform state list",
+            "terraform providers",
+            "terraform providers schema -json",
+            "aws ec2 describe-instances",
+            // What kubectl runs to sign in to a cluster.
+            "aws eks get-token --cluster-name demo",
+            "aws --region eu-west-1 eks get-token --cluster-name demo --output json",
+            "aws --profile=dev --region eu-west-1 sts get-caller-identity",
+            "az account get-access-token --resource demo",
+            "gcloud config config-helper --format=json",
+            "az vm list",
+            "gcloud compute instances list",
         ] {
             assert_eq!(class(line), Class::Read, "{line}");
         }
@@ -245,7 +325,19 @@ mod tests {
             "docker compose run api --help",
             "docker somethingnew",
             "podman run alpine",
-            "kubectl get pods",
+            "terraform apply",
+            "terraform providers lock -platform=linux_amd64",
+            "terraform providers mirror out",
+            "aws iam create-user",
+            "aws --region eu-west-1 iam create-user",
+            "aws --endpoint-url http://localhost eks get-token",
+            "aws --region",
+            "aws eks update-kubeconfig --name demo",
+            "gcloud auth print-access-token",
+            "az vm delete",
+            "gcloud projects delete demo",
+            "kubectl get --raw=/api",
+            "kubectl --context get delete pod api",
             "kubectl delete pod api",
         ] {
             assert_eq!(class(line), Class::Change, "{line}");

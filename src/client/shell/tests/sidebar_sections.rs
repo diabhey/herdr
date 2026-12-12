@@ -185,8 +185,8 @@ fn the_office_binding_is_a_row_under_the_agents_header_that_opens_it() {
     ];
     state.set_snapshot(Box::new(projection));
     state.set_pane_surface(surface());
-    assert!(state.receive_office_cash(Some(602)));
-    assert!(!state.receive_office_cash(Some(602)));
+    assert!(state.receive_office_spend(Some(602)));
+    assert!(!state.receive_office_spend(Some(602)));
     state.compose(106, 30).expect("sidebar frame");
 
     let office_rows: Vec<Rect> = state
@@ -252,8 +252,26 @@ fn office_state() -> ClientShellState {
     .collect();
     state.set_snapshot(Box::new(projection));
     state.set_pane_surface(surface());
-    state.receive_office_cash(Some(602));
+    state.receive_office_spend(Some(602));
     state
+}
+
+#[test]
+fn the_office_shortcut_invokes_the_plugin_from_the_visible_pane_each_time() {
+    let mut state = office_state();
+    for _ in 0..2 {
+        let outcome = state.handle_input_bytes(b"\x02O");
+        let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+            panic!("expected an office invocation, got {:?}", outcome.actions);
+        };
+        let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
+            panic!("expected command.invoke");
+        };
+        assert_eq!(params.command_id, "office-cmd");
+        assert_eq!(params.pane_id.as_deref(), Some("pane_1"));
+        assert_eq!(params.tab_id.as_deref(), Some("tab_1"));
+        assert!(outcome.requests.is_empty());
+    }
 }
 
 #[test]

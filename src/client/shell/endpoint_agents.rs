@@ -77,8 +77,8 @@ pub(super) fn render_expanded(
         return;
     }
     // The office row comes from the focused machine's key bindings.
-    if let (Some(snapshot), office_cash) = office {
-        super::agent_sidebar::render_office_row(buffer, area, snapshot, office_cash, config, hits);
+    if let (Some(snapshot), office_spend) = office {
+        super::agent_sidebar::render_office_row(buffer, area, snapshot, office_spend, config, hits);
     }
     let rows = agent_rows(endpoints, active_endpoint_id, config);
     if office_view == Some(true) {

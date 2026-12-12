@@ -526,7 +526,7 @@ fn the_office_seats_each_session_with_its_agents_evidence_and_door() {
     for needle in [
         "folder   /code/herdr",
         "harness  claude · started as Builder",
-        "spent    $4.25 today · $20.00 in two months  at API list prices",
+        "spent    $4.25 today · $20.00 in 365 days  at API list prices",
     ] {
         assert!(screen.contains(needle), "missing {needle:?}\n{screen}");
     }

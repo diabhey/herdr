@@ -6,7 +6,11 @@ use std::process::{Command, Stdio};
 
 /// Players to try, with the arguments that make each one quiet and brief.
 #[cfg(target_os = "macos")]
-const PLAYERS: [(&str, &[&str]); 1] = [("afplay", &[])];
+const PLAYERS: [(&str, &[&str]); 3] = [
+    ("afplay", &[]),
+    ("mpv", &["--no-video", "--really-quiet"]),
+    ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+];
 #[cfg(not(target_os = "macos"))]
 const PLAYERS: [(&str, &[&str]); 6] = [
     ("mpv", &["--no-video", "--really-quiet"]),

@@ -104,19 +104,23 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
         eprintln!("{tool}: not found");
         return 127;
     };
-    // Outside herdr there is no session to ask about: the door is open.
+    // A shell with no pane cannot file an approval request.
     let Some(pane) = std::env::var("HERDR_PANE_ID")
         .ok()
         .filter(|pane| !pane.is_empty())
     else {
-        return become_tool(&real, &args);
+        eprintln!("argus: cannot check {tool} permissions without a Herdr pane.");
+        return REFUSED;
     };
     let socket = std::env::var("HERDR_SOCKET_PATH").unwrap_or_default();
     let cwd = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
-    // A building file that doesn't parse leaves the built-in rule: ask.
-    let (building, _) = building::load(&config_dir);
+    let (building, trouble) = building::load(&config_dir);
+    if let Some(error) = trouble {
+        eprintln!("argus: unable to check server-room permissions. {error}");
+        return REFUSED;
+    }
     let floor = building.floor_of(Some(&cwd));
     let persona = std::env::var("ARGUS_PERSONA").ok();
     let rule = building.door_rule(floor, persona.as_deref());
@@ -168,12 +172,9 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
                 at: now(),
             };
             if let Err(error) = door.ask(request) {
-                // The door can't take the request, so it can't hold the call.
-                eprintln!(
-                    "argus: could not reach the server-room door ({error}); running {tool} unasked."
-                );
-                door.log(&entry("open"));
-                return become_tool(&real, &args);
+                return refuse(&format!(
+                    "cannot save the server-room request for {tool}. {error}"
+                ));
             }
             door.log(&entry("asked"));
             if earlier.is_none_or(|at| now() - at >= ANNOUNCE_EVERY) {
@@ -190,6 +191,20 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
             loop {
                 match door.standing(&socket, &pane, now()) {
                     Standing::Granted(_) => {
+                        // A building reload can revoke access while a request waits.
+                        let (latest, error) = building::load(&config_dir);
+                        let current_rule =
+                            latest.door_rule(latest.floor_of(Some(&cwd)), persona.as_deref());
+                        let grant = door.standing(&socket, &pane, now());
+                        if error.is_some()
+                            || !latest.server_room.tools.contains(&tool)
+                            || verdict(current_rule, latest.server_room.read_only, class, &grant)
+                                != Verdict::Open
+                        {
+                            return refuse(
+                                "server-room permission changed while waiting. Try again.",
+                            );
+                        }
                         eprintln!("argus: the office let this session in.");
                         door.log(&entry("granted"));
                         return become_tool(&real, &args);

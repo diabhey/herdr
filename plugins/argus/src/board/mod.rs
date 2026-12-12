@@ -7,6 +7,7 @@
 pub mod host;
 pub mod journal;
 pub mod model;
+mod navigation;
 pub mod summary;
 pub mod trace;
 mod view;
@@ -634,7 +635,9 @@ impl Board {
     /// What a transcript spent today and over the days kept. None when the
     /// transcripts aren't read yet, or it is one whose harness records no usage.
     pub fn spent_by(&self, session: &Session) -> Option<(f64, f64)> {
-        if session.provider == Provider::Cursor {
+        if session.provider == Provider::Cursor
+            && !self.books.as_ref()?.sessions.contains_key(&session.path)
+        {
             return None;
         }
         let books = self.books.as_ref()?;
@@ -652,7 +655,9 @@ impl Board {
     pub fn unread(&self) -> Vec<(usize, i64)> {
         self.catalog
             .iter()
-            .filter(|session| session.provider == Provider::Cursor)
+            .filter(|session| {
+                session.provider == Provider::Cursor && self.spent_by(session).is_none()
+            })
             .map(|session| {
                 (
                     self.building.floor_of(session.cwd.as_deref()),
@@ -1017,65 +1022,6 @@ impl Board {
         lane.live.is_some().then(|| Self::desk_key(lane))
     }
 
-    /// What the office calls a session's desk: the pane's id here, and the
-    /// lane's own id on another machine, where pane ids repeat.
-    fn desk_key(lane: &Lane) -> &str {
-        if lane.session.starts_with(MACHINE) {
-            &lane.id
-        } else {
-            &lane.pane_id
-        }
-    }
-
-    pub fn underground_levels(&self) -> Vec<(String, bool)> {
-        self.machine_levels
-            .keys()
-            .filter_map(|id| self.remotes.get(id))
-            .map(|remote| (remote.label.clone(), remote.error.is_none()))
-            .collect()
-    }
-
-    fn level_of(&self, lane: &Lane) -> Option<Level> {
-        if let Some(floor) = lane.floor {
-            return Some(Level::Floor(floor));
-        }
-        let id = lane.session.strip_prefix(MACHINE)?;
-        self.machine_levels.get(id).copied().map(Level::Machine)
-    }
-
-    pub fn selected_level(&self) -> Level {
-        match &self.selected {
-            Some(Selected::Floor(floor)) => Some(Level::Floor(*floor)),
-            Some(Selected::Knock(_) | Selected::ServerRoom) => Some(Level::ServerRoom),
-            Some(Selected::Machine(id)) => self.machine_levels.get(id).copied().map(Level::Machine),
-            Some(Selected::Past(_)) => self
-                .selected_past()
-                .map(|session| Level::Floor(self.building.floor_of(session.cwd.as_deref()))),
-            Some(Selected::Lane(_)) => self.selected_lane().and_then(|lane| self.level_of(lane)),
-            None => None,
-        }
-        .unwrap_or_else(|| Level::Floor(self.zoom.unwrap_or_else(|| self.building.default_floor())))
-    }
-
-    /// Keep a free walker on the same machine even when the polling order changes.
-    pub fn stand_on(&mut self, level: Level, desk: Option<usize>) {
-        if let Some(index) = desk
-            && let Some(pane) = self.desks_on(level).get(index)
-        {
-            self.select_pane(pane);
-            return;
-        }
-        match level {
-            Level::Floor(index) => self.select_floor(index),
-            Level::ServerRoom => self.select(Selected::ServerRoom),
-            Level::Machine(index) => {
-                if let Some(id) = self.machine_levels.keys().nth(index) {
-                    self.select(Selected::Machine(id.clone()));
-                }
-            }
-        }
-    }
-
     pub fn zoom(&self) -> Option<usize> {
         self.zoom
     }
@@ -1138,16 +1084,6 @@ impl Board {
         if floor < self.building.floors.len() {
             self.select(Selected::Floor(floor));
         }
-    }
-
-    /// The target to focus for a live local pane, if the board knows it.
-    pub fn local_target(&self, pane_id: &str) -> Option<host::AgentTarget> {
-        self.feed
-            .agents
-            .as_ref()?
-            .iter()
-            .find(|agent| agent.target.pane_id == pane_id)
-            .map(|agent| agent.target.clone())
     }
 
     /// Nothing is open that Esc would close first: no question, search, text
@@ -1395,60 +1331,6 @@ impl Board {
         self.pinned = true;
         let wanted = self.wanted_session();
         self.trace.open(wanted);
-    }
-
-    /// The floor's sessions in desk order, as the office seats them.
-    fn desks_on(&self, floor: Level) -> Vec<String> {
-        let mut panes: Vec<String> = self
-            .lanes
-            .iter()
-            .filter(|lane| lane.live.is_some() && self.level_of(lane) == Some(floor))
-            .map(|lane| Self::desk_key(lane).to_owned())
-            .collect();
-        panes.sort();
-        panes.dedup();
-        panes
-    }
-
-    /// Walk along the floor: to the next desk (`+1`) or the one before
-    /// (`-1`). Past the last desk is the lift, where the floor is selected.
-    fn walk(&mut self, step: isize) {
-        let floor = self.selected_level();
-        // Nothing to walk to in the server room.
-        if floor == Level::ServerRoom {
-            return;
-        }
-        let desks = self.desks_on(floor);
-        let at = self
-            .selected_pane()
-            .and_then(|pane| desks.iter().position(|desk| desk == pane));
-        let next = match (at, step > 0) {
-            (Some(index), true) => (index + 1 < desks.len()).then_some(index + 1),
-            (Some(index), false) => Some(index.saturating_sub(1)),
-            (None, true) => None,
-            (None, false) => desks.len().checked_sub(1),
-        };
-        match next {
-            Some(index) => {
-                self.select_pane(&desks[index]);
-            }
-            None => self.stand_on(floor, None),
-        }
-    }
-
-    fn floor_step(&mut self, step: isize) {
-        let next = self.selected_level().adjacent(
-            step > 0,
-            self.building.floors.len(),
-            self.machine_levels.len(),
-        );
-        if self.zoom.is_some() {
-            self.set_zoom(match next {
-                Level::Floor(index) => Some(index),
-                _ => None,
-            });
-        }
-        self.stand_on(next, matches!(next, Level::Machine(_)).then_some(0));
     }
 
     /// Cycle through sessions that are waiting on a human, in list order.

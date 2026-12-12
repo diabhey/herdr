@@ -167,6 +167,28 @@ pub fn key(socket: &str, pane: &str) -> String {
 
 /// The command as the log and the office show it: one line, 300 characters at most.
 pub fn command_line(tool: &str, args: &[String]) -> String {
+    // Deployment arguments can include inline credentials.
+    if classify::INFRA.contains(&tool) {
+        let words = match tool {
+            "aws" | "az" => 2,
+            "gcloud" => 3,
+            _ => 1,
+        };
+        let action = args
+            .iter()
+            .take(words)
+            .take_while(|word| {
+                word.len() <= 32
+                    && !word.starts_with('-')
+                    && word
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c == b'-' || c.is_ascii_digit())
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("{tool} {action} (arguments hidden)");
+    }
     let mut line = tool.to_owned();
     for arg in args {
         line.push(' ');
@@ -233,17 +255,8 @@ argus={argus}
 if [ -x "$argus" ]; then
     exec "$argus" gate-run --gate {gate} --config {config} {tool_word} "$@"
 fi
-# argus is gone, so step aside: run the real {tool}.
-self=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-old_ifs=$IFS
-IFS=:
-for dir in $PATH; do
-    IFS=$old_ifs
-    [ "$dir" = "$self" ] && continue
-    [ -x "$dir"/{tool_word} ] && exec "$dir"/{tool_word} "$@"
-done
-echo "{tool}: not found" >&2
-exit 127
+echo "argus: cannot check {tool} permissions. Restore the Argus binary." >&2
+exit 126
 "#,
             argus = quote(&argus.to_string_lossy()),
             gate = quote(&self.dir.to_string_lossy()),

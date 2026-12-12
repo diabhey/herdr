@@ -300,7 +300,7 @@ pub(super) fn render_expanded(
         config,
         collapsed.contains(sections::SidebarSection::Agents),
         state.office_view,
-        (active_snapshot, state.system_widgets.office_cash()),
+        (active_snapshot, state.system_widgets.office_spend()),
         state.agent_scroll,
         hits,
     );

@@ -3044,7 +3044,7 @@ fn the_office_row_shows_with_a_saved_machine_too() {
         description: Some("office".into()),
     }];
     state.set_snapshot(Box::new(local));
-    state.receive_office_cash(Some(602));
+    state.receive_office_spend(Some(602));
     let frame = state
         .compose(106, 30)
         .expect("sidebar with a saved machine");
@@ -3061,5 +3061,5 @@ fn the_office_row_shows_with_a_saved_machine_too() {
         .map(|x| buffer[(x, row.y)].symbol().to_string())
         .collect();
     assert!(text.contains("▣ open"), "{text:?}");
-    assert!(text.contains("$6.02"), "{text:?}");
+    assert!(text.contains("$6.02 spent"), "{text:?}");
 }

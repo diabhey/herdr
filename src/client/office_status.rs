@@ -1,8 +1,5 @@
-//! Reads the dollar figure for the sidebar's office row. The argus plugin writes
-//! `office.json` in its state directory; `cash` there is what its sessions spent
-//! today at API list prices.
-//!
-//! The file is read on this thread every couple of seconds, never while rendering.
+//! Read today's Argus spend on a background thread. Old game saves contain
+//! a balance called `cash`, which has no relation to session usage.
 
 use std::path::Path;
 use std::time::Duration;
@@ -23,7 +20,7 @@ pub(super) fn watch(
             if cents != previous {
                 previous = cents;
                 if event_tx
-                    .blocking_send(ClientLoopEvent::OfficeCash(cents))
+                    .blocking_send(ClientLoopEvent::OfficeSpend(cents))
                     .is_err()
                 {
                     break;
@@ -34,7 +31,6 @@ pub(super) fn watch(
     });
 }
 
-/// The office's cash in cents, or None without a readable save.
 fn read_cents(path: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     cents_of(&text)
@@ -42,8 +38,8 @@ fn read_cents(path: &Path) -> Option<u64> {
 
 fn cents_of(text: &str) -> Option<u64> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let cash = value.get("cash")?.as_f64()?;
-    Some((cash.max(0.0) * 100.0).floor() as u64)
+    let spent = value.get("spent_today")?.as_f64()?;
+    Some((spent.max(0.0) * 100.0).round() as u64)
 }
 
 #[cfg(test)]
@@ -51,10 +47,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_cash_in_cents() {
-        assert_eq!(cents_of(r#"{"version":1,"cash":6.029}"#), Some(602));
-        assert_eq!(cents_of(r#"{"cash":-1}"#), Some(0));
-        assert_eq!(cents_of(r#"{"version":1}"#), None);
+    fn reads_todays_spend_rounded_like_argus() {
+        assert_eq!(cents_of(r#"{"spent_today":6.029,"cash":90}"#), Some(603));
+        assert_eq!(cents_of(r#"{"spent_today":0.29}"#), Some(29));
+        assert_eq!(cents_of(r#"{"spent_today":-1}"#), Some(0));
+        assert_eq!(cents_of(r#"{"version":1,"cash":6.02}"#), None);
+        assert_eq!(cents_of(r#"{"spent_today":"bad","cash":10}"#), None);
         assert_eq!(cents_of("not json"), None);
     }
 }

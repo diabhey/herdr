@@ -28,8 +28,8 @@ pub(super) enum ClientLoopEvent {
     HostPower(crate::platform::HostPowerEvent),
     SystemReadings(shell::SystemReadings),
     AgentUsage(shell::AgentUsage),
-    /// The argus office's cash in cents; None without a save.
-    OfficeCash(Option<u64>),
+    /// Today's Argus spend in cents, if available.
+    OfficeSpend(Option<u64>),
     ActivateEndpoint {
         endpoint_id: endpoint::ClientEndpointId,
         target: Option<shell::ClientEndpointFocusTarget>,

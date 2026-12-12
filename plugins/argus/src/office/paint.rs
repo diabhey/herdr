@@ -189,7 +189,19 @@ fn paint_lift(canvas: &mut Canvas, plan: Plan, busy: bool, frame: u64) {
     let (left, top) = (x - 3, feet - 9);
     canvas.rect(left, top, 7, 10, c(0x4a5060));
     canvas.rect(left + 1, top + 1, 5, 9, c(0x8d95a3));
-    canvas.vline(left + 3, top + 1, 9, c(0x4a5060));
+    // Doors slide apart while the lift is in use.
+    let gap = if busy {
+        [0, 1, 1, 0][frame as usize % 4]
+    } else {
+        0
+    };
+    canvas.rect(
+        left + 3 - gap,
+        top + 1,
+        1 + 2 * gap,
+        9,
+        if busy { c(0x242536) } else { c(0x4a5060) },
+    );
     let light = if busy && (frame / 2).is_multiple_of(2) {
         YELLOW
     } else if busy {
@@ -205,7 +217,14 @@ fn paint_lift(canvas: &mut Canvas, plan: Plan, busy: bool, frame: u64) {
 pub fn paint_walker(canvas: &mut Canvas, walker: Walker, frame: u64) {
     let (x, y) = (walker.x, walker.y);
     if !walker.riding {
-        let blink = (frame / 6).is_multiple_of(5);
+        let blink = frame % 36 < 2;
+        let swing = if walker.moving {
+            if (frame / 2).is_multiple_of(2) { 1 } else { -1 }
+        } else {
+            0
+        };
+        canvas.set(x - 2, y - 2 + swing, c(0xf2c9a0));
+        canvas.set(x + 3, y - 2 - swing, ALIEN);
         canvas.set(x + 2, y - 6, if blink { WHITE } else { ALIEN });
         canvas.set(x + 2, y - 5, ALIEN_DARK);
         canvas.hline(x - 1, y - 4, 2, c(0x5a3a22));

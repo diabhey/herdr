@@ -1,0 +1,1483 @@
+use super::*;
+use crate::pollers::*;
+/// One office animation frame.
+const OFFICE_FRAME: Duration = Duration::from_millis(90);
+/// A grant or a record outlives its pane by at most this, in case the hook
+/// that clears them missed the pane closing.
+const ORPHAN_SECONDS: i64 = 120;
+
+/// What the office shows of the server room.
+pub struct ServerRoom<'a> {
+    pub racks: &'a [docker::Rack],
+    pub trouble: Option<&'a str>,
+    pub context: &'a str,
+}
+
+/// The saved remote machines on one line: a light, the name, what it is doing.
+fn machines_line(hosts: &[office::basement::Host]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        " remote machines  ",
+        Style::new().fg(theme::SUBDUED),
+    )];
+    for host in hosts {
+        let (note, _) = host.note();
+        let light = match host.reachable {
+            Some(true) if host.waiting > 0 => theme::WARN,
+            Some(true) => theme::ACCENT,
+            Some(false) => theme::DANGER,
+            None => theme::SUBDUED,
+        };
+        spans.push(Span::styled("● ", Style::new().fg(light)));
+        spans.push(Span::styled(
+            host.name.clone(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {note}   "),
+            Style::new().fg(if host.reachable == Some(false) {
+                theme::DANGER
+            } else {
+                theme::SUBDUED
+            }),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// The building picture, from what the board knows.
+fn draw_building(
+    frame: &mut Frame,
+    area: Rect,
+    office: &mut Office,
+    board: &Board,
+    room: &ServerRoom,
+    made: &str,
+    now: i64,
+) {
+    let sessions = board.occupants();
+    let strays: Vec<(String, String)> = board
+        .strays()
+        .into_iter()
+        .map(|(_, request)| {
+            let folder = Path::new(&request.cwd).file_name().map_or_else(
+                || request.pane.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            (folder, request.command.clone())
+        })
+        .collect();
+    let under = board.underground_levels();
+    let hosts = board.hosts();
+    let scene = Scene {
+        building: &board.building,
+        sessions: &sessions,
+        selected: board.selected_pane(),
+        level: board.selected_level(),
+        zoom: board.zoom(),
+        racks: room.racks,
+        hosts: &hosts,
+        under: &under,
+        docker_trouble: room.trouble,
+        docker_context: room.context,
+        strays: &strays,
+        books: board.books(),
+        made,
+        can_start: board.building_trouble.is_none(),
+        now,
+    };
+    let view = office.compute_view(area, &scene);
+    office.draw(frame, &scene, &view);
+}
+
+/// The office screen: the building on the left, the session list on the
+/// right. With transcripts showing, the list takes the wider side.
+pub fn draw_office(
+    frame: &mut Frame,
+    area: Rect,
+    office: &mut Office,
+    board: &mut Board,
+    room: &ServerRoom,
+    made: &str,
+    now: i64,
+) {
+    let width = area.width;
+    // The building is the list: it fills the office over three lines for the
+    // counts, the selection and the keys. `l` brings the list back.
+    if !board.shows_list()
+        && width >= office::floor::MIN_WIDTH as u16
+        && area.height > board::STRIP_ROWS + 8
+    {
+        let [picture, strip] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(board::STRIP_ROWS)])
+                .areas(area);
+        draw_building(frame, picture, office, board, room, made, now);
+        board.draw_strip(frame, strip);
+        return;
+    }
+    let side = if board.shows_transcripts() {
+        (width * 3 / 5).max(60)
+    } else {
+        (width * 2 / 5).clamp(46, 96)
+    };
+    // A pane too narrow for the picture is all list.
+    let picture = width.saturating_sub(side + 1);
+    let picture = if picture < office::floor::MIN_WIDTH as u16 {
+        0
+    } else {
+        picture
+    };
+    let [left, _, right] = Layout::horizontal([
+        Constraint::Length(picture),
+        Constraint::Length(u16::from(picture > 0)),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    if picture > 0 {
+        draw_building(frame, left, office, board, room, made, now);
+    }
+    board.draw(frame, right);
+}
+
+pub(super) fn move_visitor(office: &mut Office, board: &mut Board, key: KeyEvent) -> bool {
+    if board.busy() || board.shows_list() {
+        return false;
+    }
+    if matches!(key.code, KeyCode::Char('<' | '>')) {
+        office.take_stairs();
+        board.key(if key.code == KeyCode::Char('>') {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        });
+        return true;
+    }
+    if !key.modifiers.contains(KeyModifiers::SHIFT) {
+        return false;
+    }
+    let (dx, dy) = match key.code {
+        KeyCode::Left => (-1, 0),
+        KeyCode::Right => (1, 0),
+        KeyCode::Down => (0, 1),
+        KeyCode::Up => (0, -1),
+        _ => return false,
+    };
+    if let Some((level, desk)) = office.nudge(dx, dy) {
+        board.notice = None;
+        board.stand_on(level, desk);
+    }
+    true
+}
+
+struct App {
+    machines: Vec<Machine>,
+    containers: HashMap<String, String>,
+    screen: Screen,
+    board: Board,
+    office: Office,
+    workspace: Workspace,
+    launcher: Option<Launcher>,
+    door: Door,
+    watch: building::Watch,
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+    /// The herdr server this office watches.
+    socket: String,
+    /// Held while this argus is the pinned one; see `Pin`.
+    pin: Option<Pin>,
+    /// The board entrypoint closes once you inspect a session.
+    popup: bool,
+    tabs: Vec<(Rect, Screen)>,
+    /// Asks the reader thread for a transcript, and what it was last asked.
+    trace_requests: Sender<Option<Session>>,
+    trace_path: Option<PathBuf>,
+    updates: Sender<Update>,
+    /// The transcripts the team poller looks beside.
+    watched: Arc<Mutex<Vec<Session>>>,
+    /// Sessions the office started, by door key.
+    started: HashMap<String, Started>,
+    /// The pane of a session just started: selected once it shows up.
+    arriving: Option<String>,
+    /// Each container's name and state at the last look, to say when one stops.
+    racks_seen: HashMap<String, (String, String)>,
+    racks: Vec<docker::Rack>,
+    /// The board room, and the books it and the office read.
+    room: boardroom::Room,
+    /// Every session's tokens, each on its floor. Empty until `read`.
+    placed: Vec<Placed>,
+    /// The transcripts have been read once.
+    read: bool,
+    prices: Prices,
+    income: Income,
+    /// Sessions whose harness records no usage: floor and last write.
+    unread: Vec<(usize, i64)>,
+    /// What the office's board room says about money made.
+    made: String,
+    /// The local day the books were last added up on.
+    books_day: String,
+    /// Whether this argus writes the spend ledger: the pinned one does.
+    keeps_ledger: Arc<AtomicBool>,
+    /// Today's spend as herdr's sidebar was last told it, in cents.
+    sidebar_cents: Option<(u64, u64)>,
+    /// The last failure to write that figure, so it is only said once.
+    sidebar_trouble: Option<String>,
+    quit: bool,
+}
+
+impl App {
+    /// Switch screens. The board room's bars grow in each time it is opened.
+    fn show(&mut self, screen: Screen) {
+        if screen == Screen::Boardroom && self.screen != screen {
+            self.room.open();
+        }
+        self.screen = screen;
+    }
+
+    /// Add the books up again: the accounts, the prices, the building or the
+    /// day changed.
+    fn refresh_books(&mut self) {
+        let now = now();
+        self.room.invalidate();
+        self.books_day = sessions::local_day(now).0;
+        let books = self
+            .read
+            .then(|| report::summary(&self.placed, &self.board.building, &self.prices, now));
+        // The pinned office is the one that tells herdr's sidebar.
+        if let Some(books) = &books
+            && self.pin.is_some()
+        {
+            let cents = |amount: f64| (amount * 100.0).round() as u64;
+            let totals = (cents(books.today), cents(books.week));
+            if self.sidebar_cents != Some(totals) {
+                match write_sidebar_figure(&self.state_dir, books.today, books.week) {
+                    Ok(()) => {
+                        self.sidebar_cents = Some(totals);
+                        self.sidebar_trouble = None;
+                    }
+                    Err(error) => {
+                        // Said once: this runs again every few seconds.
+                        let trouble = format!("Could not save sidebar spend. {error}");
+                        if self.sidebar_trouble.as_ref() != Some(&trouble) {
+                            self.board.notice = Some(trouble.clone());
+                            self.sidebar_trouble = Some(trouble);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(limit) = self.board.building.budget_30d
+            && let Some(summary) = &books
+            && summary.month >= limit
+            && self.board.books().is_none_or(|old| old.month < limit)
+        {
+            self.board.notice = Some(format!(
+                "30-day budget reached. {} spent of {}.",
+                money(summary.month),
+                money(limit)
+            ));
+        }
+        self.board.set_books(books);
+        self.unread = self.board.unread();
+        self.made = match (&self.income.trouble, &self.income.entries) {
+            (Some(trouble), _) => trouble.clone(),
+            (None, entries) if entries.is_empty() => "made: nothing recorded yet".into(),
+            (None, _) => {
+                let since = &report::Calendar::new(now, 30).names[29];
+                let made = self.income.made(None, since).unwrap_or(0.0);
+                format!("made {} in 30 days", money(made))
+            }
+        };
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let [bar, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
+        self.draw_bar(frame, bar);
+        match self.screen {
+            Screen::Office => {
+                let room = ServerRoom {
+                    racks: &self.racks,
+                    trouble: self.workspace.docker.trouble(),
+                    context: self.workspace.docker.context(),
+                };
+                draw_office(
+                    frame,
+                    body,
+                    &mut self.office,
+                    &mut self.board,
+                    &room,
+                    &self.made,
+                    now(),
+                );
+                if let Some(launcher) = &mut self.launcher {
+                    launcher.draw(frame, body);
+                }
+            }
+            Screen::Docker => {
+                // Remote machines head the server room; Docker has the rest.
+                let hosts = self.board.hosts();
+                let [machines, docker] = Layout::vertical([
+                    Constraint::Length(if hosts.is_empty() { 0 } else { 2 }),
+                    Constraint::Min(0),
+                ])
+                .areas(body);
+                if !hosts.is_empty() {
+                    let mut line = String::from(" R check remote Docker  ");
+                    for machine in &self.machines {
+                        if let Some(counts) = self.containers.get(&machine.id) {
+                            line.push_str(&format!("{} {counts}  ", machine.label));
+                        }
+                    }
+                    frame.render_widget(
+                        Paragraph::new(vec![machines_line(&hosts), Line::raw(line)]),
+                        machines,
+                    );
+                }
+                self.workspace.draw(frame, docker);
+            }
+            Screen::Boardroom => {
+                let view = boardroom::View {
+                    name: &self.board.building.name,
+                    home: self.board.home,
+                    live: self.board.anyone_working(),
+                    reading: !self.read,
+                };
+                self.room.draw(frame, body, &view);
+            }
+        }
+    }
+
+    /// Brand, one tab per screen (click or press its number), docker context.
+    fn draw_bar(&mut self, frame: &mut Frame, area: Rect) {
+        self.tabs.clear();
+        let mut x = area.x;
+        let mut put = |frame: &mut Frame, text: &str, style: Style| {
+            let width = Line::raw(text).width() as u16;
+            let rect = Rect::new(x, area.y, width, 1).intersection(area);
+            frame.render_widget(Paragraph::new(text.to_string()).style(style), rect);
+            x += width;
+            rect
+        };
+        put(
+            frame,
+            if self.popup {
+                " argus · quick peek "
+            } else {
+                " argus "
+            },
+            theme::selected(),
+        );
+        put(frame, "  ", Style::new());
+        for (screen, label) in [
+            (Screen::Office, " 1 Office "),
+            (Screen::Docker, " 2 Server room "),
+            (Screen::Boardroom, " 3 Board room "),
+        ] {
+            let style = if screen == self.screen {
+                Style::new()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::new().fg(theme::SUBDUED)
+            };
+            let rect = put(frame, label, style);
+            self.tabs.push((rect, screen));
+            put(frame, " ", Style::new());
+        }
+        let context = format!("docker: {}  ", self.workspace.docker.context());
+        if area.width > x - area.x + context.len() as u16 + 2 {
+            frame.render_widget(
+                Paragraph::new(context)
+                    .style(Style::new().fg(theme::SUBDUED))
+                    .right_aligned(),
+                area,
+            );
+        }
+    }
+
+    /// Returns true when the app should exit.
+    fn key(&mut self, term: &mut Tui, key: KeyEvent) -> anyhow::Result<bool> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(true);
+        }
+        match self.screen {
+            Screen::Office => {
+                if let Some(launcher) = &mut self.launcher {
+                    match launcher.key(key) {
+                        Step::Stay => {}
+                        Step::Cancel => self.launcher = None,
+                        Step::Start(request) => {
+                            self.launcher = None;
+                            self.start(request);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if !self.board.editing() {
+                    match key.code {
+                        KeyCode::Char('2') => {
+                            self.show(Screen::Docker);
+                            return Ok(false);
+                        }
+                        // `b` is free while nothing is waiting for an answer.
+                        KeyCode::Char('3') => {
+                            self.show(Screen::Boardroom);
+                            return Ok(false);
+                        }
+                        KeyCode::Char('b') if !self.board.busy() => {
+                            self.show(Screen::Boardroom);
+                            return Ok(false);
+                        }
+                        _ => {}
+                    }
+                }
+                if self.board.home
+                    && !self.board.busy()
+                    && (key.code == KeyCode::Char('q')
+                        || (key.code == KeyCode::Esc && self.board.at_rest()))
+                {
+                    if !self.board.at_rest() {
+                        self.board.key(KeyCode::Esc);
+                    } else if return_target(&self.state_dir)
+                        .is_none_or(|(pane, tab)| herdr::focus_pane(&pane, &tab).is_err())
+                    {
+                        self.board.notice =
+                            Some("No previous terminal. Ctrl+C closes the office.".into());
+                    }
+                    return Ok(false);
+                }
+                if move_visitor(&mut self.office, &mut self.board, key) {
+                    return Ok(false);
+                }
+                // Without a transcript to scroll, the page keys scroll the office.
+                if !self.board.busy() && !self.board.shows_transcripts() {
+                    match key.code {
+                        KeyCode::PageDown => {
+                            self.office.page(1);
+                            return Ok(false);
+                        }
+                        KeyCode::PageUp => {
+                            self.office.page(-1);
+                            return Ok(false);
+                        }
+                        _ => {}
+                    }
+                }
+                let outcome = self.board.key(key.code);
+                self.apply(term, outcome)
+            }
+            Screen::Docker => {
+                if key.code == KeyCode::Char('R')
+                    && self.workspace.at_top()
+                    && !self.workspace.editing()
+                {
+                    for machine in &self.machines {
+                        if self
+                            .containers
+                            .get(&machine.id)
+                            .is_some_and(|s| s == "checking")
+                        {
+                            continue;
+                        }
+                        self.containers
+                            .insert(machine.id.clone(), "checking".into());
+                        let updates = self.updates.clone();
+                        let machine = machine.clone();
+                        std::thread::spawn(move || {
+                            let counts = machine
+                                .docker_counts()
+                                .unwrap_or_else(|_| "unavailable".into());
+                            let _ = updates.send(Update::Containers(machine, counts));
+                        });
+                    }
+                    return Ok(false);
+                }
+                let back = match key.code {
+                    KeyCode::Char('1') => !self.workspace.editing(),
+                    KeyCode::Esc => self.workspace.at_top(),
+                    _ => false,
+                };
+                if back {
+                    self.screen = Screen::Office;
+                    return Ok(false);
+                }
+                if key.code == KeyCode::Char('3') && !self.workspace.editing() {
+                    self.show(Screen::Boardroom);
+                    return Ok(false);
+                }
+                let request = self.workspace.handle(key);
+                self.request(term, request)
+            }
+            Screen::Boardroom => {
+                let floors = self.board.building.floors.len();
+                match self.room.key(key.code, floors) {
+                    boardroom::Step::Stay => {}
+                    boardroom::Step::Record => {
+                        let floor = self
+                            .room
+                            .scope
+                            .and_then(|index| self.board.building.floors.get(index))
+                            .map(|floor| floor.id.as_str());
+                        let amount = self.room.amount.as_deref().unwrap_or_default();
+                        match boardroom::income::record(
+                            &self.config_dir,
+                            &sessions::local_day(now()).0,
+                            floor,
+                            amount,
+                        ) {
+                            Ok(()) => {
+                                self.room.amount = None;
+                                self.room.feedback = Some(" Income saved".into());
+                                self.income = boardroom::income::load(&self.config_dir);
+                                self.refresh_books();
+                            }
+                            Err(error) => self.room.feedback = Some(error.to_string()),
+                        }
+                    }
+                    boardroom::Step::Office => self.screen = Screen::Office,
+                    boardroom::Step::Docker => self.screen = Screen::Docker,
+                    boardroom::Step::Quit if self.board.home => self.show(Screen::Office),
+                    boardroom::Step::Quit => return Ok(true),
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if self.screen != Screen::Office {
+            return;
+        }
+        match &mut self.launcher {
+            Some(launcher) => launcher.paste(text),
+            None => self.board.paste(text),
+        }
+    }
+
+    fn mouse(&mut self, term: &mut Tui, mouse: MouseEvent) -> anyhow::Result<bool> {
+        let (column, row) = (mouse.column, mouse.row);
+        let down = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+        let wheel = match mouse.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => 0,
+        };
+        if down && self.launcher.is_none() {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|(rect, _)| rect.contains(Position::new(column, row)));
+            if let Some(&(_, screen)) = tab {
+                if screen == Screen::Office || !self.workspace.editing() {
+                    self.show(screen);
+                }
+                return Ok(false);
+            }
+        }
+        match self.screen {
+            Screen::Office => {
+                if let Some(launcher) = &mut self.launcher {
+                    if down {
+                        launcher.click(column, row);
+                    } else if wheel != 0 {
+                        launcher.wheel(wheel);
+                    }
+                    return Ok(false);
+                }
+                if self.office.contains(column, row) {
+                    if wheel != 0 {
+                        self.office.wheel(wheel as i32);
+                        return Ok(false);
+                    }
+                    return match self.office.hit(column, row) {
+                        Some(hit) if down => self.click_office(term, hit),
+                        _ => Ok(false),
+                    };
+                }
+                let outcome = if down {
+                    self.board.click(column, row)
+                } else {
+                    self.board.wheel(column, row, wheel);
+                    Outcome::Stay
+                };
+                self.apply(term, outcome)
+            }
+            Screen::Docker if down && self.workspace.docker.room_click(column, row) => Ok(false),
+            Screen::Docker => {
+                let request = self.workspace.mouse(mouse);
+                self.request(term, request)
+            }
+            Screen::Boardroom => {
+                if down {
+                    self.room.click(column, row);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// A click in the building: a desk selects its session and a second click
+    /// inspects it; a floor selects and a second click opens it.
+    fn click_office(&mut self, term: &mut Tui, hit: Hit) -> anyhow::Result<bool> {
+        match hit {
+            // A second click is Enter: inspect it, here or on its machine.
+            Hit::Session(pane) if self.board.selected_pane() == Some(pane.as_str()) => {
+                let outcome = self.board.key(KeyCode::Enter);
+                return self.apply(term, outcome);
+            }
+            Hit::Session(pane) => {
+                self.board.select_pane(&pane);
+            }
+            Hit::NewSession(floor) => self.open_launcher(floor),
+            Hit::Floor(floor) if self.board.floor_is_selected(floor) => {
+                let zoom = (self.board.zoom() != Some(floor)).then_some(floor);
+                self.board.set_zoom(zoom);
+            }
+            Hit::Floor(floor) => self.board.select_floor(floor),
+            Hit::Basement => self.screen = Screen::Docker,
+            Hit::Boardroom => self.show(Screen::Boardroom),
+        }
+        Ok(false)
+    }
+
+    fn open_launcher(&mut self, floor: usize) {
+        // On a building file that doesn't read, nothing starts: the built-in
+        // floors could put a session under the wrong account.
+        if let Some(trouble) = &self.board.building_trouble {
+            self.board.notice = Some(format!(
+                "Nothing can start until the building file reads. {trouble}"
+            ));
+            return;
+        }
+        let (live, recent) = self.board.folders_in_use();
+        let folders = office::launch::folders(&self.board.building, floor, &live, &recent);
+        let prefer = self.board.selected_kind();
+        match Launcher::new(&self.board.building, floor, folders, prefer.as_deref()) {
+            Ok(launcher) => self.launcher = Some(launcher),
+            Err(why) => self.board.notice = Some(why),
+        }
+    }
+
+    /// Start the session the dialog asked for, off the UI thread.
+    fn start(&mut self, request: office::launch::Request) {
+        self.board.notice = Some(format!(
+            "Starting a session in {}…",
+            sessions::tilde(&request.folder.to_string_lossy())
+        ));
+        let building = self.board.building.clone();
+        let shims = self.door.bin();
+        if self.board.building_trouble.is_some() {
+            self.launcher = None;
+            return;
+        }
+        if let Err(error) = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|argus| {
+                self.door
+                    .install(&building.server_room.tools, &argus, &self.config_dir)
+            })
+        {
+            self.board.notice = Some(format!("Cannot set up the server room. {error:#}"));
+            return;
+        }
+        let state_dir = self.state_dir.clone();
+        let updates = self.updates.clone();
+        std::thread::spawn(move || {
+            let result =
+                begin(&request, &building, &shims, &state_dir).map_err(|err| format!("{err:#}"));
+            let _ = updates.send(Update::Started(result));
+        });
+    }
+
+    /// The launcher asks a running argus for a screen through a file, since
+    /// it reuses this argus rather than starting another.
+    fn take_screen_request(&mut self) -> bool {
+        let path = self.state_dir.join("argus-screen");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let _ = std::fs::remove_file(&path);
+        let screen = match text.trim() {
+            "office" | "board" => Screen::Office,
+            "docker" => Screen::Docker,
+            "boardroom" => Screen::Boardroom,
+            _ => return false,
+        };
+        let changed = self.screen != screen;
+        if screen == Screen::Office || !self.workspace.editing() {
+            self.show(screen);
+        }
+        changed
+    }
+
+    /// Once a second: the door, the building file, and what the pollers need.
+    fn second(&mut self, now: i64) {
+        self.board.tick(now);
+        self.board.set_door(self.door.snapshot(now));
+        if now % 2 == 0
+            && let Some((building, trouble)) = self.watch.poll()
+        {
+            self.rebuild(building, trouble);
+        }
+        if let Ok(mut watched) = self.watched.lock() {
+            *watched = self.board.watched();
+        }
+        self.clear_orphans(now);
+        let was_pinned = self.pin.is_some();
+        if !self.popup && !was_pinned {
+            // The pinned argus closed: this one takes over.
+            self.pin = Pin::take(&self.state_dir).ok().flatten();
+        }
+        self.keeps_ledger
+            .store(self.pin.is_some(), Ordering::Relaxed);
+        // Money made is a file you edit: look at it now and then. A new day
+        // moves every total.
+        let mut stale =
+            sessions::local_day(now).0 != self.books_day || (!was_pinned && self.pin.is_some());
+        if now % 5 == 0 {
+            let income = boardroom::income::load(&self.config_dir);
+            stale |= income != self.income;
+            self.income = income;
+        }
+        if stale {
+            self.refresh_books();
+        }
+        self.watch_racks();
+    }
+
+    /// The building file changed. A file that doesn't read keeps the building
+    /// that was in force, and says so.
+    fn rebuild(&mut self, building: Building, trouble: Option<String>) {
+        self.launcher = None;
+        self.room.amount = None;
+        self.room.feedback = None;
+        self.room.scope = None;
+        self.room.invalidate();
+        match trouble {
+            Some(trouble) => {
+                self.board.notice = Some(trouble.clone());
+                self.board.building_trouble = Some(trouble);
+            }
+            None => {
+                self.install_door(&building);
+                self.board.notice = Some(building.warning.clone().unwrap_or_else(|| {
+                    format!(
+                        "Loaded {}: {} floor{}.",
+                        building.name,
+                        building.floors.len(),
+                        if building.floors.len() == 1 { "" } else { "s" }
+                    )
+                }));
+                // Floors and prices may have moved: put every account on its
+                // floor again and price it with the new list.
+                self.prices = Prices::with(&building.prices);
+                let accounts = std::mem::take(&mut self.placed)
+                    .into_iter()
+                    .map(|placed| placed.account)
+                    .collect();
+                self.placed = report::place(accounts, &building);
+                self.board.set_building(building, None);
+                self.refresh_books();
+            }
+        }
+    }
+
+    fn install_door(&mut self, building: &Building) {
+        let installed = std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|argus| {
+                self.door
+                    .install(&building.server_room.tools, &argus, &self.config_dir)
+            });
+        if let Err(error) = installed {
+            self.board.notice = Some(format!("The server-room door is not set up: {error:#}"));
+        }
+    }
+
+    /// A grant, a refusal or a record whose pane is gone is cleared, so a
+    /// later session that gets the same pane id starts with a clean slate.
+    /// The hook does this when a pane closes; this covers a hook that missed.
+    fn clear_orphans(&mut self, now: i64) {
+        let Some(live) = self.board.live_panes() else {
+            return;
+        };
+        let door = self.door.snapshot(now);
+        let stale = |socket: &str, pane: &str, at: i64| {
+            socket == self.socket && !live.contains(pane) && now - at > ORPHAN_SECONDS
+        };
+        for grant in &door.grants {
+            if stale(&grant.socket, &grant.pane, grant.at) {
+                self.door.forget(&grant.socket, &grant.pane);
+            }
+        }
+        for refusal in &door.denied {
+            if stale(&refusal.socket, &refusal.pane, refusal.at) {
+                self.door.forget(&refusal.socket, &refusal.pane);
+            }
+        }
+        let before = self.started.len();
+        let socket = &self.socket;
+        self.started.retain(|key, started| {
+            now - started.at <= ORPHAN_SECONDS
+                || live.iter().any(|pane| &gate::key(socket, pane) == key)
+        });
+        if self.started.len() != before {
+            save_started(&self.state_dir, &self.started);
+            self.board.set_started(self.started.clone());
+        }
+    }
+
+    /// The server room is watched from every screen: a container that stops
+    /// running is said in the office.
+    fn watch_racks(&mut self) {
+        self.racks = self.workspace.docker.racks();
+        if self.workspace.docker.trouble().is_some() {
+            return;
+        }
+        let mut stopped = Vec::new();
+        let seen: HashMap<String, (String, String)> = self
+            .racks
+            .iter()
+            .map(|rack| (rack.id.clone(), (rack.name.clone(), rack.state.clone())))
+            .collect();
+        for (id, (name, state)) in &seen {
+            if let Some((_, before)) = self.racks_seen.get(id)
+                && before == "running"
+                && state != "running"
+            {
+                stopped.push(format!("{name} is {state}"));
+            }
+        }
+        for (id, (name, before)) in &self.racks_seen {
+            if before == "running" && !seen.contains_key(id) {
+                stopped.push(format!("{name} is gone"));
+            }
+        }
+        self.racks_seen = seen;
+        if !stopped.is_empty() && self.screen == Screen::Office {
+            self.board.notice = Some(format!("Server room: {}.", stopped.join(", ")));
+        }
+    }
+
+    fn request(&mut self, term: &mut Tui, request: Request) -> anyhow::Result<bool> {
+        match request {
+            Request::Stay => Ok(false),
+            Request::Quit if self.board.home => {
+                self.show(Screen::Office);
+                Ok(false)
+            }
+            Request::Quit => Ok(true),
+            Request::Shell(mut shell) => {
+                let result = suspend(term, || shell.status())?;
+                self.workspace.docker.set_shell_result(result);
+                Ok(false)
+            }
+        }
+    }
+
+    fn apply(&mut self, term: &mut Tui, outcome: Outcome) -> anyhow::Result<bool> {
+        let board = &mut self.board;
+        match outcome {
+            Outcome::Stay => {}
+            Outcome::Quit => return Ok(true),
+            Outcome::Jump(target) => {
+                if let Some(id) = &target.machine {
+                    let Some(machine) = self.machines.iter().find(|machine| machine.id == *id)
+                    else {
+                        board.notice = Some("Machine no longer available.".into());
+                        return Ok(false);
+                    };
+                    let result = suspend(term, || machine.attach(&target))?;
+                    board.notice = Some(match result {
+                        Ok(()) => format!("Detached from {}.", machine.label),
+                        Err(error) => format!("Could not attach to {}. {error:#}", machine.label),
+                    });
+                } else {
+                    match herdr::focus(&target) {
+                        Ok(()) if self.popup => return Ok(true),
+                        Ok(()) => {}
+                        Err(error) => {
+                            board.notice =
+                                Some(format!("Could not focus {}. {error:#}", target.pane_id))
+                        }
+                    }
+                }
+            }
+            Outcome::Pause(target) => {
+                let pane_id = &target.pane_id;
+                board.notice = Some(match herdr::pause(&target) {
+                    Ok(()) => format!("Sent Ctrl+Z to {pane_id}. Press r to resume."),
+                    Err(err) => format!("Could not pause {pane_id}: {err:#}"),
+                });
+            }
+            Outcome::Resume(target) => {
+                let pane_id = &target.pane_id;
+                board.notice = Some(match herdr::resume(&target) {
+                    Ok(()) => format!("Resumed {pane_id}."),
+                    Err(err) => format!("Could not resume {pane_id}: {err:#}"),
+                });
+            }
+            Outcome::Delete(target, session) => match herdr::delete(&target) {
+                Ok(()) => match session {
+                    Some(session) => {
+                        board.notice = Some(format!(
+                            "Ended the session in pane {}. Moving its transcript to the Trash…",
+                            target.pane_id
+                        ));
+                        let sessions = vec![*session];
+                        board.forget(&sessions);
+                        let updates = self.updates.clone();
+                        std::thread::spawn(move || {
+                            // Give the harness a moment to finish its last write.
+                            std::thread::sleep(Duration::from_millis(500));
+                            let _ = updates.send(Update::Notice(trash_sessions(&sessions)));
+                        });
+                    }
+                    None => board.notice = Some(format!("Closed pane {}.", target.pane_id)),
+                },
+                Err(err) => {
+                    board.notice =
+                        Some(format!("Could not close pane {}: {err:#}", target.pane_id));
+                }
+            },
+            Outcome::Digest { name, text } => board.notice = Some(save_digest(&name, &text)),
+            Outcome::Trash(sessions) => {
+                board.notice = Some(format!(
+                    "Moving {} to the Trash…",
+                    sessions::plural(sessions.len())
+                ));
+                board.forget(&sessions);
+                let updates = self.updates.clone();
+                std::thread::spawn(move || {
+                    let _ = updates.send(Update::Notice(trash_sessions(&sessions)));
+                });
+            }
+            Outcome::Docker => self.screen = Screen::Docker,
+            Outcome::Launch(floor) => self.open_launcher(floor),
+            Outcome::Door(answer) => {
+                let now = now();
+                let minutes = board.building.server_room.grant_minutes;
+                let (socket, pane) = match &answer {
+                    Answer::LetIn { socket, pane }
+                    | Answer::Refuse { socket, pane }
+                    | Answer::StartOver { socket, pane } => (socket, pane),
+                };
+                let who = board.name_of(socket, pane);
+                let (result, said) = match &answer {
+                    Answer::LetIn { .. } => (
+                        self.door.grant(socket, pane, minutes, now),
+                        if minutes == 0 {
+                            format!("Let {who} into the server room until it ends.")
+                        } else {
+                            format!("Let {who} into the server room for {minutes} minutes.")
+                        },
+                    ),
+                    Answer::Refuse { .. } => (
+                        self.door.deny(socket, pane, now),
+                        format!("Refused {who}. x again lets it ask once more."),
+                    ),
+                    Answer::StartOver { .. } => {
+                        self.door.forget(socket, pane);
+                        (Ok(()), format!("{who} asks again next time."))
+                    }
+                };
+                board.notice = Some(match result {
+                    Ok(()) => said,
+                    Err(error) => format!("The door did not take that: {error}"),
+                });
+                board.set_door(self.door.snapshot(now));
+            }
+            Outcome::Load(path) => {
+                match building::point_at(&self.config_dir, &paths::expand(&path)) {
+                    // The watch sees the new pointer and loads it.
+                    Ok(_) => {}
+                    Err(error) => board.notice = Some(format!("Not loaded. {error:#}")),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Drain background results. Returns whether anything changed.
+    fn receive(&mut self, updates: &Receiver<Update>) -> bool {
+        let mut changed = false;
+        while let Ok(update) = updates.try_recv() {
+            changed = true;
+            match update {
+                Update::Herdr(feed) => {
+                    self.board.ingest(feed, now());
+                    // A session just started takes the selection once herdr sees it.
+                    if let Some(pane) = &self.arriving
+                        && self.board.select_pane(pane)
+                    {
+                        self.arriving = None;
+                    }
+                }
+                Update::Catalog(sessions) => {
+                    self.board.set_catalog(sessions);
+                    let unread = self.board.unread();
+                    if self.unread != unread {
+                        self.room.invalidate();
+                        self.unread = unread;
+                    }
+                }
+                Update::Spend(accounts) => {
+                    self.placed = report::place(accounts, &self.board.building);
+                    self.read = true;
+                    self.refresh_books();
+                }
+                Update::Teams(teams) => self.board.set_teams(teams),
+                Update::Trace(update) => self.board.ingest_trace(update),
+                Update::Notice(notice) => self.board.notice = Some(notice),
+                Update::Machines(machines) => {
+                    self.containers.retain(|id, _| {
+                        machines
+                            .iter()
+                            .any(|machine| &machine.id == id && self.machines.contains(machine))
+                    });
+                    self.machines.clone_from(&machines);
+                    self.board.set_machines(machines, now());
+                }
+                Update::Containers(machine, counts) => {
+                    if self.machines.contains(&machine) {
+                        self.containers.insert(machine.id, counts);
+                    }
+                }
+                Update::Remote(id, result) => self.board.ingest_remote(&id, result, now()),
+                Update::Started(Err(why)) => {
+                    self.board.notice = Some(format!("Could not start the session. {why}"));
+                }
+                Update::Started(Ok(begun)) => {
+                    self.started
+                        .insert(gate::key(&self.socket, &begun.pane_id), begun.started);
+                    save_started(&self.state_dir, &self.started);
+                    self.board.set_started(self.started.clone());
+                    self.board.notice = Some(if begun.typed {
+                        format!("Started {}. Type the task there.", begun.label)
+                    } else {
+                        format!("Started {}.", begun.label)
+                    });
+                    self.arriving = Some(begun.pane_id);
+                    if begun.focus && herdr::focus_tab(&begun.tab_id).is_ok() && self.popup {
+                        self.quit = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Point the reader thread at whatever the board has open.
+    fn sync_trace(&mut self) {
+        let wanted = self.board.trace.path().cloned();
+        if wanted != self.trace_path {
+            self.trace_path = wanted;
+            let _ = self.trace_requests.send(self.board.trace.session.clone());
+        }
+    }
+}
+
+/// The pane and tab the office key was last pressed in, written by
+/// `open-pane.sh`. None when the office was never opened from a terminal.
+fn return_target(state_dir: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(state_dir.join("return-to")).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let pane = lines.next().filter(|pane| !pane.is_empty())?;
+    Some((pane.to_owned(), lines.next().unwrap_or_default().to_owned()))
+}
+
+/// Preserve old game saves before atomically publishing the usage totals.
+fn write_sidebar_figure(state_dir: &Path, today: f64, week: f64) -> std::io::Result<()> {
+    let path = state_dir.join("office.json");
+    if path.try_exists()? {
+        let contents = std::fs::read(&path)?;
+        // An empty or cut-off file is no game save: it is replaced.
+        let is_game_save = serde_json::from_slice::<serde_json::Value>(&contents)
+            .is_ok_and(|old| old.get("spent_today").is_none());
+        if is_game_save {
+            let backup = state_dir.join("office-game-save.json");
+            // A previous attempt may have saved the game but failed to publish the totals.
+            if let Err(error) = std::fs::hard_link(&path, &backup)
+                && (error.kind() != std::io::ErrorKind::AlreadyExists
+                    || std::fs::read(&backup)? != contents)
+            {
+                return Err(error);
+            }
+        }
+    }
+    let figure = serde_json::json!({
+        "version": 2,
+        "spent_today": today,
+        "spent_week": week,
+    });
+    let tmp = state_dir.join(format!("office.json.tmp{}", std::process::id()));
+    std::fs::write(&tmp, figure.to_string())?;
+    std::fs::rename(tmp, path)
+}
+
+/// Move sessions to the Trash and say how it went.
+fn trash_sessions(sessions: &[Session]) -> String {
+    let (Some(home), Some(bin)) = (dirs::home_dir(), sessions::trash::trash_dir()) else {
+        return "No home directory, so there is no Trash to move sessions to.".into();
+    };
+    let mut moved = 0;
+    let mut freed = 0;
+    let mut failed = Vec::new();
+    for session in sessions {
+        match sessions::trash::trash(session, &home, &bin) {
+            Ok(()) => {
+                moved += 1;
+                freed += session.size;
+            }
+            Err(err) => failed.push(format!("{}: {err}", session.short_id())),
+        }
+    }
+    let mut notice = format!(
+        "Moved {} ({}) to the Trash.",
+        sessions::plural(moved),
+        sessions::trash::format_size(freed)
+    );
+    if let Some(first) = failed.first() {
+        notice.push_str(&format!(
+            " {} failed, first {first}",
+            sessions::plural(failed.len())
+        ));
+    }
+    notice
+}
+
+/// Write a digest under the plugin state directory and copy it to the
+/// clipboard when there is one. Returns the notice to show.
+fn save_digest(name: &str, text: &str) -> String {
+    let dir = paths::state_dir().join("digests");
+    let path = dir.join(format!("{name}.md"));
+    let saved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text));
+    if let Err(err) = saved {
+        return format!("Could not save the digest: {err}");
+    }
+    let copied = copy_to_clipboard(text);
+    format!(
+        "Saved digest to {}{}",
+        sessions::tilde(&path.to_string_lossy()),
+        if copied { " and copied it." } else { "." }
+    )
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (program, args) in [
+        ("pbcopy", &[][..]),
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        return child.wait().is_ok_and(|status| status.success()) && wrote;
+    }
+    false
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn enter() -> std::io::Result<()> {
+    enable_raw_mode()?;
+    ACTIVE.store(true, Ordering::SeqCst);
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+fn leave() -> std::io::Result<()> {
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let screen = execute!(
+        stdout(),
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
+    );
+    let raw = disable_raw_mode();
+    screen.and(raw)
+}
+
+fn suspend<T>(term: &mut Tui, run: impl FnOnce() -> T) -> anyhow::Result<T> {
+    leave()?;
+    let result = run();
+    enter()?;
+    term.clear()?;
+    Ok(result)
+}
+
+pub(super) fn run(
+    screen: Screen,
+    journal: Option<Journal>,
+    socket: String,
+    popup: bool,
+) -> anyhow::Result<()> {
+    let (sender, updates) = mpsc::channel();
+    let state_dir = paths::state_dir();
+    let config_dir = paths::config_dir();
+    std::fs::create_dir_all(&state_dir)?;
+    let pin = if popup { None } else { Pin::take(&state_dir)? };
+    let (watch, building, trouble) = building::Watch::new(config_dir.clone());
+    let started = load_started(&state_dir);
+    let mut board = Board::new(journal.is_some(), socket.clone(), building.clone());
+    board.home = !popup && std::env::var_os("HERDR_PANE_ID").is_some();
+    board.building_trouble = trouble.clone();
+    board.notice = trouble.or_else(|| building.warning.clone());
+    board.set_started(started.clone());
+    let watched = Arc::new(Mutex::new(Vec::new()));
+    let keeps_ledger = Arc::new(AtomicBool::new(pin.is_some()));
+    let income = boardroom::income::load(&config_dir);
+    let ledger_dir = state_dir.clone();
+    let mut app = App {
+        machines: Vec::new(),
+        containers: HashMap::new(),
+        screen,
+        board,
+        office: Office::default(),
+        workspace: Workspace::new(),
+        launcher: None,
+        door: Door::new(&state_dir),
+        watch,
+        config_dir,
+        state_dir,
+        socket,
+        pin,
+        popup,
+        tabs: Vec::new(),
+        trace_requests: spawn_trace_reader(sender.clone()),
+        trace_path: None,
+        updates: sender.clone(),
+        watched: watched.clone(),
+        started,
+        arriving: None,
+        racks_seen: HashMap::new(),
+        racks: Vec::new(),
+        room: boardroom::Room::default(),
+        placed: Vec::new(),
+        read: false,
+        prices: Prices::with(&building.prices),
+        income,
+        unread: Vec::new(),
+        made: String::new(),
+        books_day: String::new(),
+        keeps_ledger: keeps_ledger.clone(),
+        sidebar_cents: None,
+        sidebar_trouble: None,
+        quit: false,
+    };
+    app.refresh_books();
+    app.install_door(&building);
+    spawn_herdr_poller(journal, sender.clone());
+    spawn_machine_pollers(sender.clone());
+    spawn_team_poller(sender.clone(), watched);
+    spawn_catalog_poller(sender, ledger_dir, keeps_ledger);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = leave();
+        hook(info);
+    }));
+    let result = (|| -> anyhow::Result<()> {
+        enter()?;
+        let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let mut redraw = true;
+        let mut second = now();
+        let mut next_frame = Instant::now();
+        catch_signals();
+        loop {
+            if STOP.load(Ordering::Relaxed) || app.quit {
+                break;
+            }
+            let instant = Instant::now();
+            // Keep the 90 ms clock independent of input and redraws. After
+            // sleep, discard old ticks instead of replaying the entire night.
+            if instant.saturating_duration_since(next_frame) > Duration::from_secs(2) {
+                next_frame = instant;
+            }
+            while instant >= next_frame {
+                next_frame += OFFICE_FRAME;
+                match app.screen {
+                    Screen::Office => {
+                        app.office.tick();
+                        redraw = true;
+                    }
+                    Screen::Boardroom => redraw |= app.room.tick(),
+                    Screen::Docker => {}
+                }
+            }
+            redraw |= app.receive(&updates);
+            app.sync_trace();
+            redraw |= app.workspace.docker.tick(app.screen == Screen::Docker);
+            if now() != second {
+                second = now();
+                app.second(second);
+                if app.pin.is_some() {
+                    redraw |= app.take_screen_request();
+                }
+                redraw |= app.screen != Screen::Docker;
+            }
+            if redraw {
+                if app.screen == Screen::Boardroom {
+                    app.room.prepare(&boardroom::Books {
+                        placed: &app.placed,
+                        building: &app.board.building,
+                        prices: &app.prices,
+                        income: &app.income,
+                        unread: &app.unread,
+                        now: second,
+                    });
+                }
+                term.draw(|frame| app.draw(frame))?;
+                redraw = false;
+            }
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            let quit = match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => app.key(&mut term, key)?,
+                Event::Paste(text) => {
+                    app.paste(&text);
+                    false
+                }
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    ) =>
+                {
+                    app.mouse(&mut term, mouse)?
+                }
+                Event::Resize(..) => false,
+                _ => continue,
+            };
+            if quit {
+                break;
+            }
+            redraw = true;
+        }
+        Ok(())
+    })();
+    leave()?;
+    result
+}
+
+/// Only one argus is the pinned one: the launcher brings it back instead of
+/// opening another. The file names its process and its pane.
+struct Pin(PathBuf);
+
+impl Pin {
+    fn take(dir: &Path) -> anyhow::Result<Option<Pin>> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("office.pid");
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(Ok(pid)) = text.lines().next().map(|line| line.trim().parse::<i32>())
+            && pid != std::process::id() as i32
+            // SAFETY: signal 0 only checks that the process exists.
+            && unsafe { libc::kill(pid, 0) } == 0
+        {
+            return Ok(None);
+        }
+        // The pane id lets the launcher bring this argus back instead of
+        // opening another one.
+        let pane = std::env::var("HERDR_PANE_ID").unwrap_or_default();
+        std::fs::write(&path, format!("{}\n{pane}\n", std::process::id()))?;
+        Ok(Some(Pin(path)))
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Set when herdr closes the pane (SIGHUP) or argus is asked to stop, so the
+/// terminal is put back on the way out.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn catch_signals() {
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe {
+            libc::signal(signal, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sidebar_figure_is_todays_spend_and_an_old_game_save_is_kept() {
+        let dir = std::env::temp_dir().join(format!("argus-sidebar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let save = r#"{"version":1,"cash":6.02,"desks":[1,2]}"#;
+        std::fs::write(dir.join("office.json"), save).expect("write");
+        write_sidebar_figure(&dir, 12.4, 84.1).expect("first write");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).expect("read");
+        // The game's save is kept under another name.
+        assert_eq!(read("office-game-save.json"), save);
+        let figure: serde_json::Value = serde_json::from_str(&read("office.json")).expect("json");
+        assert!(figure.get("cash").is_none());
+        assert_eq!(figure["spent_today"], 12.4);
+        assert_eq!(figure["spent_week"], 84.1);
+        // Writing again replaces the figure and leaves the save alone.
+        write_sidebar_figure(&dir, 13.0, 85.0).expect("update");
+        assert_eq!(read("office-game-save.json"), save);
+        let figure: serde_json::Value = serde_json::from_str(&read("office.json")).expect("json");
+        assert_eq!(figure["spent_today"], 13.0);
+        assert_eq!(figure["spent_week"], 85.0);
+        let another = r#"{"version":1,"cash":3.50}"#;
+        std::fs::write(dir.join("office.json"), another).expect("another save");
+        assert!(write_sidebar_figure(&dir, 13.0, 90.0).is_err());
+        assert_eq!(read("office-game-save.json"), save);
+        assert_eq!(read("office.json"), another);
+        // A cut-off file is no save to keep: the figure replaces it.
+        std::fs::write(dir.join("office.json"), "{\"spent_to").expect("cut-off file");
+        write_sidebar_figure(&dir, 14.0, 91.0).expect("replace a cut-off file");
+        let figure: serde_json::Value = serde_json::from_str(&read("office.json")).expect("json");
+        assert_eq!(figure["spent_today"], 14.0);
+        assert_eq!(read("office-game-save.json"), save);
+        // The office key leaves the pane and tab it was pressed in.
+        assert_eq!(return_target(&dir), None);
+        std::fs::write(dir.join("return-to"), "w3:p1\nw3:t2\n").expect("write");
+        assert_eq!(return_target(&dir), Some(("w3:p1".into(), "w3:t2".into())));
+        std::fs::write(dir.join("return-to"), "\n").expect("write");
+        assert_eq!(return_target(&dir), None);
+        // Without an office running, nothing else keeps the ledger.
+        assert!(!cli::office_running(&dir));
+        std::fs::write(dir.join("office.pid"), format!("{}\n", std::process::id())).expect("write");
+        assert!(
+            !cli::office_running(&dir),
+            "this process is not another office"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

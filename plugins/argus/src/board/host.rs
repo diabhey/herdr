@@ -335,6 +335,107 @@ pub fn tag(pane_id: &str, tokens: &[(&str, &str)]) {
     let _ = run(None, &args);
 }
 
+/// Direct attach needs a TTY. The saved-machine JSON API handles identity
+/// checks, but cannot transport an interactive terminal.
+impl Machine {
+    fn ssh(&self, interactive: bool) -> anyhow::Result<Command> {
+        anyhow::ensure!(
+            self.enabled
+                && !self.target.is_empty()
+                && !self.target.starts_with('-')
+                && !self
+                    .target
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+            "Invalid or disabled SSH target"
+        );
+        let mut ssh = Command::new("ssh");
+        ssh.args([
+            "-oBatchMode=yes",
+            "-oConnectTimeout=6",
+            "-oServerAliveInterval=10",
+            "-oServerAliveCountMax=2",
+            if interactive { "-t" } else { "-T" },
+            "--",
+            &self.target,
+        ]);
+        Ok(ssh)
+    }
+
+    fn attach_command(&self, terminal: &str) -> anyhow::Result<Command> {
+        use crate::building::launch::sh_quote;
+        anyhow::ensure!(
+            !self.session.is_empty() && !terminal.is_empty(),
+            "Missing remote session or terminal"
+        );
+        let mut ssh = self.ssh(true)?;
+        ssh.arg(format!(
+            "herdr --session {} terminal attach {}",
+            sh_quote(&self.session),
+            sh_quote(terminal)
+        ));
+        Ok(ssh)
+    }
+
+    pub fn attach(&self, target: &AgentTarget) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            target.machine.as_deref() == Some(&self.id),
+            "Machine changed"
+        );
+        check_target(target)?;
+        let status = self.attach_command(&target.terminal_id)?.status()?;
+        anyhow::ensure!(status.success(), "Remote attach exited with {status}");
+        Ok(())
+    }
+
+    pub fn docker_counts(&self) -> anyhow::Result<String> {
+        let mut child = self
+            .ssh(false)?
+            .arg("docker ps -a --format '{{.State}}'")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("Remote Docker check timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let result = child.wait_with_output()?;
+        anyhow::ensure!(result.status.success(), "Docker unavailable");
+        let states = std::str::from_utf8(&result.stdout)?;
+        Ok(format!(
+            "{}/{} up",
+            states.lines().filter(|s| *s == "running").count(),
+            states.lines().count()
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn attach_uses_saved_profile_and_terminal_without_takeover() {
+    let mut machine = Machine {
+        target: "devbox".into(),
+        session: "work".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    let ssh = machine.attach_command("term-2").expect("command");
+    let args: Vec<_> = ssh.get_args().collect();
+    assert!(args.ends_with(&[
+        "--".as_ref(),
+        "devbox".as_ref(),
+        "herdr --session 'work' terminal attach 'term-2'".as_ref()
+    ]));
+    machine.target = "-oBad".into();
+    assert!(machine.attach_command("term-2").is_err());
+}
+
 pub fn focus(target: &AgentTarget) -> anyhow::Result<()> {
     call(
         target.machine.as_deref(),

@@ -97,6 +97,7 @@ pub(super) struct Navigation {
     pub avatar: Option<Avatar>,
     goal: Option<(Space, Option<usize>)>,
     pub stairs: bool,
+    stride_ticks: u8,
 }
 
 impl Navigation {
@@ -136,6 +137,7 @@ impl Navigation {
         if matches!(person.motion, Motion::Riding(_) | Motion::Climbing(_)) {
             return None;
         }
+        let start = person.feet;
         for _ in 0..3 {
             let next = (person.feet.0 + dx, person.feet.1 + dy);
             if !person.space.walkable(next) {
@@ -143,6 +145,7 @@ impl Navigation {
             }
             person.feet = next;
         }
+        self.stride_ticks = if start == person.feet { 0 } else { 3 };
         person.motion = Motion::Free;
         let desk = person.space.nearby(person.feet);
         self.goal = Some((person.space, desk));
@@ -155,6 +158,7 @@ impl Navigation {
     }
 
     pub fn tick(&mut self) {
+        self.stride_ticks = self.stride_ticks.saturating_sub(1);
         let (Some(person), Some((target, desk))) = (&mut self.avatar, self.goal) else {
             return;
         };
@@ -234,7 +238,8 @@ impl Navigation {
                 x,
                 y,
                 name,
-                moving: matches!(person.motion, Motion::Walking | Motion::Climbing(_)),
+                moving: matches!(person.motion, Motion::Walking | Motion::Climbing(_))
+                    || (person.motion == Motion::Free && self.stride_ticks > 0),
                 riding,
             }
         });
@@ -278,6 +283,11 @@ mod tests {
         let mut nav = Navigation::default();
         nav.aim(space, Some(0), false);
         nav.nudge(-1, 0);
+        assert!(nav.walker(space.level, "guest").0.expect("walker").moving);
+        for _ in 0..3 {
+            nav.tick();
+        }
+        assert!(!nav.walker(space.level, "guest").0.expect("walker").moving);
         let feet = nav.avatar.unwrap().feet;
         assert!(!space.walkable((feet.0, feet.1 - 1)));
         nav.nudge(0, -1);

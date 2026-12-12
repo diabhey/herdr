@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | Claude Code | Each reply's `usage`, in the session's transcript and in each of its agents' | Every reply once, even when a resumed session's transcript repeats it |
 //! | Codex | Running totals in `token_count` events | What the total grew by |
-//! | Cursor | Not recorded | Nothing: its spend can't be read |
+//! | Cursor | Assistant usage, when present | Explicit usage only |
 //!
 //! The ledger holds tokens, not dollars, so a changed price list reprices the
 //! history without reading a transcript again. It is saved to `spend.json` in
@@ -24,7 +24,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Days of history kept.
-pub const KEEP_DAYS: i64 = 62;
+pub const KEEP_DAYS: i64 = 365;
+
 /// A session written this recently has its agents' transcripts looked for on
 /// every pass; older ones were found when the ledger first saw them.
 const ACTIVE_SECS: i64 = 2 * 86_400;
@@ -41,6 +42,7 @@ pub struct Price {
     pub cache_write_1h: Option<f64>,
     /// Fast mode's input and output prices, where the model has one.
     pub fast: Option<(f64, f64)>,
+    pub search_usd: Option<f64>,
     /// A prompt over this many tokens pays these input, output and cache-read
     /// prices instead.
     pub long: Option<(u64, f64, f64, f64)>,
@@ -53,6 +55,7 @@ pub const fn price(input: f64, output: f64, cache_read: f64) -> Price {
         cache_read,
         cache_write_5m: None,
         cache_write_1h: None,
+        search_usd: None,
         fast: None,
         long: None,
     }
@@ -75,7 +78,17 @@ const fn long(base: Price, over: u64, input: f64, output: f64, cache_read: f64) 
 /// OpenAI prices a prompt over this many tokens at its long-context rates.
 const GPT_LONG: u64 = 272_000;
 
-/// API list prices, checked on 2026-12-11 against
+/// Update this date when reviewing the built-in rates below.
+const PRICE_LIST_DATE: &str = "2026-12-11";
+
+pub fn price_reminder(now: i64) -> Option<String> {
+    let (cutoff, _) = local_day(now - 90 * 86_400);
+    (cutoff.as_str() >= PRICE_LIST_DATE).then(|| format!(
+        "Built-in prices date from {PRICE_LIST_DATE}. Check rates or override them under [[prices]]."
+    ))
+}
+
+/// API list prices, checked against
 /// platform.claude.com/docs/en/about-claude/pricing and the standard tier of
 /// developers.openai.com/api/docs/pricing. A building file adds to these or
 /// replaces them under `[[prices]]`.
@@ -151,6 +164,8 @@ pub struct Tokens {
     pub cache_write_1h: u64,
     #[serde(default)]
     pub output: u64,
+    #[serde(default)]
+    pub searches: u64,
 }
 
 impl Tokens {
@@ -169,6 +184,7 @@ impl Tokens {
         self.cache_write_5m += other.cache_write_5m;
         self.cache_write_1h += other.cache_write_1h;
         self.output += other.output;
+        self.searches += other.searches;
     }
 }
 
@@ -204,14 +220,22 @@ impl Default for Prices {
 
 impl Prices {
     /// The built-in list with `extra` over it, so a price from the building
-    /// file replaces a built-in one for the same model.
+    /// file replaces a built-in one for the same model. The building file
+    /// cannot state a long-prompt tier and may leave fast mode out; a
+    /// built-in model keeps those, so calls billed at them stay priced.
     pub fn with(extra: &[(String, Price)]) -> Prices {
         let mut table: HashMap<String, Price> = LIST
             .iter()
             .map(|(model, price)| ((*model).to_owned(), *price))
             .collect();
         for (model, price) in extra {
-            table.insert(family(model), *price);
+            let model = family(model);
+            let mut price = *price;
+            if let Some((_, built_in)) = LIST.iter().find(|(listed, _)| *listed == model) {
+                price.long = price.long.or(built_in.long);
+                price.fast = price.fast.or(built_in.fast);
+            }
+            table.insert(model, price);
         }
         Prices { table }
     }
@@ -242,6 +266,16 @@ impl Prices {
         rate
     }
 
+    pub fn missing_search_fee(&self, rate: &str, tokens: &Tokens) -> bool {
+        tokens.searches > 0
+            && (self
+                .table
+                .get(&rate_model(rate).0)
+                .and_then(|price| price.search_usd)
+                .is_none()
+                || self.cost(rate, tokens).is_none())
+    }
+
     /// USD for tokens billed at a rate, or None when the rate has no price.
     pub fn cost(&self, rate: &str, tokens: &Tokens) -> Option<f64> {
         let (model, fast, long) = rate_model(rate);
@@ -254,10 +288,16 @@ impl Prices {
         if fast {
             // Cache prices keep their ratio to the input price in fast mode.
             let (fast_input, fast_output) = price.fast?;
-            read *= fast_input / input;
+            if input > 0. {
+                read *= fast_input / input;
+            }
             (input, output) = (fast_input, fast_output);
         }
-        let ratio = input / price.input;
+        let ratio = if price.input > 0. {
+            input / price.input
+        } else {
+            1.
+        };
         let write_5m = price.cache_write_5m.map_or(input * 1.25, |p| p * ratio);
         let write_1h = price.cache_write_1h.map_or(input * 2.0, |p| p * ratio);
         Some(
@@ -266,7 +306,8 @@ impl Prices {
                 + tokens.cache_write_5m as f64 * write_5m
                 + tokens.cache_write_1h as f64 * write_1h
                 + tokens.output as f64 * output)
-                / 1e6,
+                / 1e6
+                + price.search_usd.unwrap_or_default() * tokens.searches as f64,
         )
     }
 }
@@ -300,6 +341,10 @@ struct Tail {
     /// cached input and output at the last count.
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    tier_aware: bool,
+    #[serde(default)]
+    fast: bool,
     #[serde(default)]
     total: Option<(u64, u64, u64)>,
     #[serde(default)]
@@ -335,6 +380,8 @@ struct Counted {
     ids: HashSet<u64>,
     /// The same ids by the day they were first seen, so old ones can go.
     by_day: BTreeMap<String, Vec<u64>>,
+    sources: HashMap<String, String>,
+    attributed: HashMap<String, Tail>,
 }
 
 impl Counted {
@@ -423,6 +470,7 @@ fn claude_call(value: &Value) -> Option<(String, i64, Call)> {
         cache_write_5m: write_5m,
         cache_write_1h: write_1h,
         output: n(&usage["output_tokens"]),
+        searches: n(&usage["server_tool_use"]["web_search_requests"]),
     };
     let prompt = tokens.prompt();
     // The API bills steps it ran on its own, such as compacting the
@@ -454,7 +502,7 @@ fn claude_call(value: &Value) -> Option<(String, i64, Call)> {
 
 impl Tail {
     fn record(&mut self, day: String, call: &Call, prices: &Prices) {
-        if call.tokens.total() == 0 {
+        if call.tokens.total() == 0 && call.tokens.searches == 0 {
             return;
         }
         self.days
@@ -478,9 +526,66 @@ impl Tail {
         let day = local_day(at).0;
         // One reply is logged on several lines, and again in every transcript
         // resumed from this one.
-        if counted.first(&id, &day) {
-            self.record(day, &call, prices);
+        if id == ":" || counted.first(&id, &day) {
+            // A resumed transcript can be newer OR older than its source.
+            if let Some(owner) = value["sessionId"]
+                .as_str()
+                .and_then(|id| counted.sources.get(id))
+                && owner != &self.owner
+            {
+                counted
+                    .attributed
+                    .entry(owner.clone())
+                    .or_default()
+                    .record(day, &call, prices);
+            } else {
+                self.record(day, &call, prices);
+            }
         }
+    }
+
+    fn cursor_line(&mut self, line: &str, prices: &Prices) {
+        if !line.contains("\"usage\"") {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let msg = if value["message"].is_object() {
+            &value["message"]
+        } else {
+            &value
+        };
+        if value["role"] != "assistant"
+            && msg["role"] != "assistant"
+            && value["type"] != "assistant"
+        {
+            return;
+        }
+        let Some(at) = value["timestamp"].as_str().and_then(parse_rfc3339) else {
+            return;
+        };
+        let usage = &msg["usage"];
+        let cache = usage["cached_tokens"].as_u64().unwrap_or_default();
+        let tokens = Tokens {
+            input: usage["input_tokens"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_sub(cache),
+            output: usage["output_tokens"].as_u64().unwrap_or_default(),
+            cache_read: cache,
+            ..Tokens::default()
+        };
+        self.record(
+            local_day(at).0,
+            &Call {
+                model: msg["model"].as_str().unwrap_or("cursor").to_owned(),
+                prompt: tokens.prompt(),
+                tokens,
+                ..Call::default()
+            },
+            prices,
+        );
     }
 
     fn codex_line(&mut self, line: &str, prices: &Prices) {
@@ -493,6 +598,7 @@ impl Tail {
         };
         let payload = &value["payload"];
         if value["type"] == "turn_context" {
+            self.fast = matches!(payload["service_tier"].as_str(), Some("fast" | "priority"));
             if let Some(model) = payload["model"].as_str() {
                 self.model = Some(model.to_owned());
             }
@@ -532,7 +638,13 @@ impl Tail {
                 .as_u64()
                 .unwrap_or_else(|| tokens.prompt()),
             tokens,
-            fast: false,
+            fast: match info["service_tier"]
+                .as_str()
+                .or_else(|| payload["service_tier"].as_str())
+            {
+                Some(tier) => matches!(tier, "fast" | "priority"),
+                None => self.fast,
+            },
         };
         self.record(local_day(at).0, &call, prices);
     }
@@ -549,13 +661,18 @@ impl Tail {
             return false;
         };
         let size = file.metadata().map_or(0, |meta| meta.len());
-        if size < self.offset {
+        // Re-read Codex totals once when upgrading a ledger that did not
+        // distinguish service tiers. Missing files keep their last totals.
+        let upgrade = provider == Provider::Codex && !self.tier_aware;
+        self.tier_aware = true;
+        if size < self.offset || upgrade {
             // Rewritten from scratch: it is read again from the top. Replies
             // already counted stay counted once.
             self.offset = 0;
             self.model = None;
+            self.fast = false;
             self.total = None;
-            if provider == Provider::Codex {
+            if provider != Provider::Claude {
                 self.days.clear();
             }
         }
@@ -579,7 +696,7 @@ impl Tail {
                     match provider {
                         Provider::Claude => self.claude_line(text, counted, prices),
                         Provider::Codex => self.codex_line(text, prices),
-                        Provider::Cursor => {}
+                        Provider::Cursor => self.cursor_line(text, prices),
                     }
                 }
             }
@@ -629,6 +746,7 @@ impl Ledger {
         ledger.counted = Counted {
             ids: ledger.seen.values().flatten().copied().collect(),
             by_day: std::mem::take(&mut ledger.seen),
+            ..Counted::default()
         };
         ledger.path = Some(path);
         ledger
@@ -650,18 +768,23 @@ impl Ledger {
     }
 
     /// Read what the transcripts gained since the last pass. Returns whether
-    /// anything changed. The first pass reads two months of history; later
+    /// anything changed. The first pass reads one year of history; later
     /// ones read only what was appended.
     pub fn update(&mut self, sessions: &[Session], prices: &Prices, now: i64) -> bool {
         let mut changed = false;
         let horizon = now - KEEP_DAYS * 86_400;
-        // Oldest first, so the session a reply was first written in is the
-        // one it counts under, and a session resumed from it adds only its own.
+        // Prefer an explicit sessionId. For old logs without one, the
+        // oldest available transcript still wins the tie.
         let mut ordered: Vec<&Session> = sessions
             .iter()
-            .filter(|session| session.provider != Provider::Cursor && session.modified >= horizon)
+            .filter(|session| session.modified >= horizon)
             .collect();
         ordered.sort_by(|a, b| (a.modified, &a.path).cmp(&(b.modified, &b.path)));
+        self.counted.sources = ordered
+            .iter()
+            .filter(|s| s.provider == Provider::Claude)
+            .map(|s| (s.id.clone(), s.path.to_string_lossy().into_owned()))
+            .collect();
         for session in ordered {
             let owner = session.path.to_string_lossy().into_owned();
             let known = self.tails.contains_key(&owner);
@@ -697,6 +820,16 @@ impl Ledger {
                 meta.last = session.modified;
                 meta.harness = session.agent();
                 changed = true;
+            }
+        }
+        for (owner, extra) in self.counted.attributed.drain() {
+            if let Some(origin) = self.tails.get_mut(&owner) {
+                for (day, rates) in extra.days {
+                    let into = origin.days.entry(day).or_default();
+                    for (rate, tokens) in rates {
+                        into.entry(rate).or_default().add(&tokens);
+                    }
+                }
             }
         }
         // Forget days past the horizon, and files that have none left.
@@ -824,6 +957,68 @@ pub mod tests {
     }
 
     #[test]
+    fn old_price_lists_prompt_a_review() {
+        let reviewed = parse_rfc3339(&format!("{PRICE_LIST_DATE}T12:00:00Z")).expect("date");
+        assert!(price_reminder(reviewed).is_none());
+        let reminder = price_reminder(reviewed + 91 * 86_400).expect("old rates");
+        assert!(reminder.contains(PRICE_LIST_DATE));
+    }
+
+    #[test]
+    fn a_building_price_for_a_listed_model_keeps_its_long_and_fast_tiers() {
+        let listed = Prices::default();
+        let (long_model, long) = LIST
+            .iter()
+            .find_map(|(model, price)| price.long.map(|long| (*model, long)))
+            .expect("a model with a long-prompt tier");
+        let (fast_model, fast) = LIST
+            .iter()
+            .find_map(|(model, price)| price.fast.map(|fast| (*model, fast)))
+            .expect("a model with a fast tier");
+        // The building file restates a price only to add a search fee.
+        let restated = |model: &str| {
+            let base = listed.of(model).expect("listed");
+            (
+                model.to_owned(),
+                Price {
+                    search_usd: Some(10.0),
+                    ..price(base.input, base.output, base.cache_read)
+                },
+            )
+        };
+        let prices = Prices::with(&[restated(long_model), restated(fast_model)]);
+        assert_eq!(prices.of(long_model).and_then(|p| p.long), Some(long));
+        assert_eq!(prices.of(fast_model).and_then(|p| p.fast), Some(fast));
+        assert_eq!(prices.of(long_model).and_then(|p| p.search_usd), Some(10.0));
+        // A prompt past the mark is still priced, at the long rates.
+        let tokens = Tokens {
+            input: 1_000_000,
+            ..Tokens::default()
+        };
+        let rate = prices.rate(long_model, false, long.0 + 1);
+        assert!(rate.ends_with("+long"), "{rate}");
+        assert_eq!(prices.cost(&rate, &tokens), Some(long.1));
+        // A fast price the building file states wins over the listed one.
+        let stated = (
+            fast_model.to_owned(),
+            Price {
+                fast: Some((1.0, 2.0)),
+                ..price(1.0, 1.0, 0.1)
+            },
+        );
+        assert_eq!(
+            Prices::with(&[stated]).of(fast_model).and_then(|p| p.fast),
+            Some((1.0, 2.0))
+        );
+        // A model the list has not heard of gets exactly what the file says.
+        let unknown = ("brand-new-model".to_owned(), price(1.0, 2.0, 0.1));
+        assert_eq!(
+            Prices::with(&[unknown]).of("brand-new-model"),
+            Some(price(1.0, 2.0, 0.1))
+        );
+    }
+
+    #[test]
     fn only_the_listed_model_itself_has_its_price() {
         let prices = Prices::default();
         assert_eq!(prices.of("claude-opus-5-5").map(|p| p.input), Some(4.0));
@@ -856,6 +1051,7 @@ pub mod tests {
     fn costs_follow_the_list_with_cache_fast_and_long_prompt_prices() {
         let prices = Prices::default();
         let million = Tokens {
+            searches: 0,
             input: 1_000_000,
             output: 1_000_000,
             cache_write_5m: 1_000_000,
@@ -956,6 +1152,51 @@ pub mod tests {
         let cheap = Prices::with(&[("claude-opus-5-5".into(), price(0.0, 1.0, 0.0))]);
         assert!((cost(&again.accounts()[0], &cheap).0 - 23.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_usage_tiers_and_search_fees() {
+        let mut rate = price(1., 2., 0.1);
+        rate.fast = Some((2., 4.));
+        rate.search_usd = Some(0.02);
+        let prices = Prices::with(&[("demo".into(), rate)]);
+        let mut tail = Tail::default();
+        tail.codex_line(
+            r#"{"type":"turn_context","payload":{"model":"demo","service_tier":"priority"}}"#,
+            &prices,
+        );
+        tail.codex_line(r#"{"timestamp":"2026-12-11T12:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"output_tokens":1000000}}}}"#,&prices);
+        tail.cursor_line(r#"{"timestamp":"2026-12-11T12:00:00Z","role":"assistant","model":"demo","usage":{"input_tokens":1000000}}"#,&prices);
+        let rates = tail.days.values().next().expect("day");
+        assert_eq!(prices.cost("demo+fast", &rates["demo+fast"]), Some(4.));
+        assert_eq!(prices.cost("demo", &rates["demo"]), Some(1.));
+        let mut tokens = rates["demo"];
+        tokens.searches = 2;
+        assert_eq!(prices.cost("demo", &tokens), Some(1.04));
+    }
+
+    #[test]
+    fn copied_reply_keeps_its_original_owner_even_if_the_original_was_modified_later() {
+        let dir = root("explicit-origin");
+        let now = parse_rfc3339("2026-12-11T12:00:00Z").expect("time");
+        let mut original = session(Provider::Claude, dir.join("original.jsonl"), now);
+        original.id = "original".into();
+        let mut fork = session(Provider::Claude, dir.join("fork.jsonl"), now - 1);
+        fork.id = "fork".into();
+        let line = claude_line("m1", "2026-12-10T10:00:00Z", "demo", 100).replacen(
+            '{',
+            r#"{"sessionId":"original","#,
+            1,
+        );
+        for path in [&original.path, &fork.path] {
+            std::fs::write(path, &line).expect("fixture");
+        }
+        let mut ledger = Ledger::default();
+        ledger.update(&[fork, original.clone()], &Prices::default(), now);
+        let accounts = ledger.accounts();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].path, original.path);
+        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]

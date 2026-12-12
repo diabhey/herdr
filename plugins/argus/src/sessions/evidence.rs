@@ -85,18 +85,27 @@ const CHECKS: &[(&str, &str)] = &[
 
 /// The check a command line runs, if it runs one. Matches whole words, so
 /// `latest` is not `test` and `tsconfig` is not `tsc`.
-pub fn check_name(command: &str) -> Option<&'static str> {
+#[cfg(test)]
+fn check_name(command: &str) -> Option<&'static str> {
+    match_check(command, &[])
+}
+
+fn match_check<'a>(command: &str, extra: &'a [String]) -> Option<&'a str> {
     let boundary =
         |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
-    CHECKS.iter().find_map(|(needle, name)| {
-        command.match_indices(needle).find_map(|(at, _)| {
-            let before = command[..at].chars().next_back();
-            let after = command[at + needle.len()..].chars().next();
-            // `./gradlew` and `npx vitest` are fine: a path or a runner in front.
-            let starts = boundary(before) || matches!(before, Some('/'));
-            (starts && boundary(after)).then_some(*name)
+    extra
+        .iter()
+        .map(|name| (name.as_str(), name.as_str()))
+        .chain(CHECKS.iter().copied())
+        .find_map(|(needle, name)| {
+            command.match_indices(needle).find_map(|(at, _)| {
+                let before = command[..at].chars().next_back();
+                let after = command[at + needle.len()..].chars().next();
+                // `./gradlew` and `npx vitest` are fine: a path or a runner in front.
+                let starts = boundary(before) || matches!(before, Some('/'));
+                (starts && boundary(after)).then_some(name)
+            })
         })
-    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,7 +132,11 @@ pub enum Standing {
 
 impl Evidence {
     /// Feed the transcript's events in order.
-    pub fn observe(&mut self, event: &Event) {
+    #[cfg(test)]
+    fn observe(&mut self, event: &Event) {
+        self.observe_with(event, &[])
+    }
+    pub fn observe_with(&mut self, event: &Event, extra: &[String]) {
         // Only the session's own work counts, not what its agents ran.
         if event.actor.is_some() {
             return;
@@ -133,14 +146,14 @@ impl Evidence {
             Kind::Prompt if says_something(&event.text) => *self = Evidence::default(),
             Kind::Tool if EDITORS.contains(&event.label.as_str()) => self.edits += 1,
             Kind::Tool if SHELLS.contains(&event.label.as_str()) => {
-                if let Some(name) = check_name(&event.text) {
+                if let Some(name) = match_check(&event.text, extra) {
                     // A re-run replaces the earlier result of the same check.
                     self.checks.retain(|(seen, _)| seen != name);
                     self.checks.push((name.to_owned(), None));
                 }
             }
             Kind::Result | Kind::Error => {
-                if let Some(name) = check_name(&event.call)
+                if let Some(name) = match_check(&event.call, extra)
                     && let Some(check) = self.checks.iter_mut().rev().find(|(seen, _)| seen == name)
                 {
                     check.1 = Some(event.kind == Kind::Result);
@@ -225,6 +238,12 @@ mod tests {
         assert_eq!(check_name("docker pull node:latest"), None);
         assert_eq!(check_name("echo pytest-cov"), None);
         assert_eq!(check_name("git status"), None);
+        let extra = vec!["just verify".to_owned()];
+        assert_eq!(
+            match_check("cd api && just verify", &extra),
+            Some("just verify")
+        );
+        assert_eq!(match_check("just verify-logs", &extra), None);
     }
 
     #[test]

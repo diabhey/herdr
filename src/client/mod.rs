@@ -856,11 +856,11 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::EndpointCatalog(reload) => pending_catalog = Some(reload),
-            ClientLoopEvent::OfficeCash(cents) => {
+            ClientLoopEvent::OfficeSpend(cents) => {
                 let frozen = state.presentation_frozen;
                 let size = state.reported_size;
                 let frame = state.shell.as_mut().and_then(|shell| {
-                    (shell.receive_office_cash(cents) && !frozen)
+                    (shell.receive_office_spend(cents) && !frozen)
                         .then(|| shell.compose(size.0, size.1))
                         .flatten()
                 });

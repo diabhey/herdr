@@ -17,6 +17,7 @@ const HEAD_BYTES: u64 = 1024 * 1024;
 const PROMPT_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
 
 pub struct Catalog {
+    checks: Vec<String>,
     home: PathBuf,
     cache: HashMap<PathBuf, (u64, Session)>,
 }
@@ -26,6 +27,14 @@ impl Catalog {
         Self {
             home,
             cache: HashMap::new(),
+            checks: Vec::new(),
+        }
+    }
+
+    pub fn set_checks(&mut self, checks: Vec<String>) {
+        if checks != self.checks {
+            self.checks = checks;
+            self.cache.clear();
         }
     }
 
@@ -48,7 +57,7 @@ impl Catalog {
             let session = match self.cache.get(&path) {
                 Some((cached_len, session)) if *cached_len == len => session.clone(),
                 _ => {
-                    let session = summarise(provider, &path, project, modified);
+                    let session = summarise(provider, &path, project, modified, &self.checks);
                     self.cache.insert(path.clone(), (len, session.clone()));
                     session
                 }
@@ -123,7 +132,13 @@ fn jsonl_in(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn summarise(provider: Provider, path: &Path, project: String, modified: i64) -> Session {
+fn summarise(
+    provider: Provider,
+    path: &Path,
+    project: String,
+    modified: i64,
+    checks: &[String],
+) -> Session {
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -166,7 +181,7 @@ fn summarise(provider: Provider, path: &Path, project: String, modified: i64) ->
             let mut events = Vec::new();
             parser.line(&line, &mut meta, &mut events);
             for event in &events {
-                evidence.observe(event);
+                evidence.observe_with(event, checks);
             }
             if let Some(prompt) = events
                 .iter()
@@ -277,7 +292,7 @@ mod tests {
         ]
         .concat();
         std::fs::write(&path, text).expect("write");
-        let session = summarise(Provider::Claude, &path, String::new(), 0);
+        let session = summarise(Provider::Claude, &path, String::new(), 0, &[]);
         let _ = std::fs::remove_file(&path);
         assert_eq!(
             session.last_prompt.as_deref(),

@@ -37,9 +37,10 @@ pub enum Step {
     Office,
     Docker,
     Quit,
+    Record,
 }
 
-/// Everything the room reads, gathered by the app each frame.
+/// Inputs to the spending report.
 pub struct Books<'a> {
     pub placed: &'a [Placed],
     pub building: &'a Building,
@@ -47,18 +48,27 @@ pub struct Books<'a> {
     pub income: &'a Income,
     /// Sessions whose harness records no usage: floor and last write.
     pub unread: &'a [(usize, i64)],
+    pub now: i64,
+}
+
+/// Presentation can change independently of the spending report.
+pub struct View<'a> {
+    pub name: &'a str,
+    pub home: bool,
     /// A session is working, so money is being spent now.
     pub live: bool,
     /// The transcripts have not been read once yet.
     pub reading: bool,
-    pub now: i64,
 }
 
 #[derive(Default)]
 pub struct Room {
     /// One floor, or the whole building.
     pub scope: Option<usize>,
-    pub period: Period,
+    period: Period,
+    report: Option<Report>,
+    pub amount: Option<String>,
+    pub feedback: Option<String>,
     frame: u64,
     /// The frame the view last changed on: the bars grow from there.
     changed: u64,
@@ -106,6 +116,7 @@ impl Room {
         if (self.scope, self.period) != (scope, period) {
             self.scope = scope;
             self.period = period;
+            self.invalidate();
             self.changed = self.frame;
         }
     }
@@ -120,7 +131,25 @@ impl Room {
     }
 
     pub fn key(&mut self, code: KeyCode, floors: usize) -> Step {
+        self.feedback = None;
+        if let Some(amount) = self.amount.as_mut() {
+            match code {
+                KeyCode::Esc => self.amount = None,
+                KeyCode::Enter => return Step::Record,
+                KeyCode::Backspace => {
+                    amount.pop();
+                }
+                KeyCode::Char(c)
+                    if amount.len() < 15 && (c.is_ascii_digit() || matches!(c, '.' | '-')) =>
+                {
+                    amount.push(c)
+                }
+                _ => {}
+            }
+            return Step::Stay;
+        }
         match code {
+            KeyCode::Char('i') => self.amount = Some(String::new()),
             KeyCode::Char('q') => return Step::Quit,
             KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('b') => return Step::Office,
             KeyCode::Char('2') | KeyCode::Char('D') => return Step::Docker,
@@ -142,6 +171,9 @@ impl Room {
 
     /// Returns whether the click landed on something.
     pub fn click(&mut self, column: u16, row: u16) -> bool {
+        if self.amount.is_some() {
+            return true;
+        }
         let hit = self
             .hits
             .iter()
@@ -155,26 +187,36 @@ impl Room {
         true
     }
 
-    pub fn report(&self, books: &Books) -> Report {
+    /// Called when accounts, the building, income, unread sessions or the local day change.
+    pub fn invalidate(&mut self) {
+        self.report = None;
+    }
+
+    /// Build once before drawing. Bars, resizes and activity updates reuse the same totals.
+    pub fn prepare(&mut self, books: &Books) -> bool {
+        if self.report.is_some() {
+            return false;
+        }
         // A floor the building no longer has is the whole building.
-        let scope = self
+        self.scope = self
             .scope
             .filter(|floor| *floor < books.building.floors.len());
-        report::report(
+        self.report = Some(report::report(
             books.placed,
             &Query {
                 building: books.building,
                 prices: books.prices,
                 income: books.income,
-                scope,
+                scope: self.scope,
                 period: self.period,
                 unread: books.unread,
                 now: books.now,
             },
-        )
+        ));
+        true
     }
 
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, books: &Books) {
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, view: &View) {
         self.hits.clear();
         if area.height < 6 || area.width < 40 {
             frame.render_widget(
@@ -184,10 +226,12 @@ impl Room {
             );
             return;
         }
-        let report = self.report(books);
-        let notes = notes(&report, books, area.width);
-        // The room takes what the lists don't need, and never less than two
-        // fifths of the pane.
+        // `prepare` runs before every draw; without it there is nothing to show.
+        let Some(report) = self.report.as_ref() else {
+            return;
+        };
+        let notes = notes(report, area.width);
+        // Leave space for the lists and cap the scene at 30 rows even in tall panes.
         let longest = [&report.projects, &report.sessions, &report.models]
             .iter()
             .map(|rows| rows.len())
@@ -195,9 +239,9 @@ impl Room {
             .unwrap_or(0) as u16;
         let rest = area.height.saturating_sub(notes.len() as u16 + 2);
         let room_rows = if area.height >= MIN_FOR_ROOM {
+            let minimum = (u32::from(rest) * 2 / 5).clamp(9, 30) as u16;
             rest.saturating_sub(longest.clamp(4, 14) + 2)
-                .clamp(rest * 2 / 5, 30)
-                .max(9)
+                .clamp(minimum, 30)
         } else {
             0
         };
@@ -209,30 +253,47 @@ impl Room {
             Constraint::Length(1),
         ])
         .areas(area);
-        self.draw_head(frame, head, &report, books);
+        Self::draw_head(&mut self.hits, frame, head, report, view);
         if room_rows > 0 {
             let floors: Vec<String> = report.floors.iter().map(|line| line.name.clone()).collect();
             let title = match report.scope.and_then(|floor| floors.get(floor)) {
                 Some(name) => name.clone(),
-                None => books.building.name.clone(),
+                None => view.name.to_owned(),
             };
             let view = scene::Scene {
                 width: room.width as i32,
                 rows: room.height as i32,
-                report: &report,
+                report,
                 title: &title,
                 floors: &floors,
-                live: books.live,
+                live: view.live,
                 frame: self.frame,
                 grown: self.grown(),
-                reading: books.reading,
+                reading: view.reading,
             };
             scene::room(&view).blit(frame.buffer_mut(), room, 0);
         }
-        self.draw_lists(frame, lists, &report, books);
+        self.draw_lists(frame, lists, report, view);
         frame.render_widget(Paragraph::new(notes), foot);
+        if let Some(amount) = &self.amount {
+            let hint = self
+                .feedback
+                .as_deref()
+                .unwrap_or("Enter save · Esc cancel");
+            frame.render_widget(
+                Paragraph::new(format!(" Income USD {amount}_  {hint}"))
+                    .style(Style::new().fg(theme::ACCENT)),
+                keys,
+            );
+            return;
+        }
+        if let Some(message) = &self.feedback {
+            frame.render_widget(Paragraph::new(message.as_str()), keys);
+            return;
+        }
         frame.render_widget(
             Paragraph::new(Line::from(vec![
+                Span::styled(" i income  ", Style::new().fg(theme::ACCENT)),
                 Span::styled(" [ ] ", Style::new().fg(theme::ACCENT)),
                 Span::raw("floor  "),
                 Span::styled("p ", Style::new().fg(theme::ACCENT)),
@@ -242,7 +303,7 @@ impl Room {
                 Span::styled("2 ", Style::new().fg(theme::ACCENT)),
                 Span::raw("server room  "),
                 Span::styled("q ", Style::new().fg(theme::ACCENT)),
-                Span::raw("close"),
+                Span::raw(if view.home { "office" } else { "close" }),
             ]))
             .style(Style::new().fg(theme::SUBDUED)),
             keys,
@@ -250,11 +311,17 @@ impl Room {
     }
 
     /// The building and its floors with what each spent, then the periods.
-    fn draw_head(&mut self, frame: &mut Frame, area: Rect, report: &Report, books: &Books) {
+    fn draw_head(
+        hits: &mut Vec<(Rect, Hit)>,
+        frame: &mut Frame,
+        area: Rect,
+        report: &Report,
+        view: &View,
+    ) {
         let whole: f64 = report.floors.iter().map(|line| line.cost).sum();
         let mut chips = vec![(
             None,
-            format!(" {} {} ", books.building.name, money(whole)),
+            format!(" {} {} ", view.name, money(whole)),
             theme::ACCENT,
         )];
         for (floor, line) in report.floors.iter().enumerate() {
@@ -284,7 +351,7 @@ impl Room {
             };
             let rect = Rect::new(x, area.y, width, 1);
             frame.render_widget(Paragraph::new(text).style(style), rect);
-            self.hits.push((rect, Hit::Scope(scope)));
+            hits.push((rect, Hit::Scope(scope)));
             x += width + 1;
         }
         let mut x = area.right().saturating_sub(periods as u16 + 1);
@@ -298,17 +365,17 @@ impl Room {
             };
             let rect = Rect::new(x, area.y, width, 1).intersection(area);
             frame.render_widget(Paragraph::new(text).style(style), rect);
-            self.hits.push((rect, Hit::Period(period)));
+            hits.push((rect, Hit::Period(period)));
             x += width + 1;
         }
     }
 
-    fn draw_lists(&self, frame: &mut Frame, area: Rect, report: &Report, books: &Books) {
+    fn draw_lists(&self, frame: &mut Frame, area: Rect, report: &Report, view: &View) {
         if area.height < 2 {
             return;
         }
         let period = report.period.label();
-        let empty = if books.reading {
+        let empty = if view.reading {
             "Reading the transcripts…".to_owned()
         } else {
             format!("Nothing spent in {period}.")
@@ -380,16 +447,11 @@ fn panel(title: &str, rows: &[Row], rect: Rect, grown: f64, empty: &str) -> Vec<
         }
         return lines;
     }
-    // Name, bar, dollars, share.
-    let money_w = rows
-        .iter()
-        .map(|row| money(row.cost).len())
-        .max()
-        .unwrap_or(5)
-        .max(8);
+    // Each list is sorted by descending cost. Only format the widest amount.
+    let peak = rows[0].cost;
+    let money_w = money(peak).len().max(8);
     let bar_w = (width / 4).clamp(4, 22);
     let name_w = width.saturating_sub(bar_w + money_w + 9).max(6);
-    let peak = rows.iter().map(|row| row.cost).fold(0.0_f64, f64::max);
     let shown = if rows.len() > room {
         room.saturating_sub(1)
     } else {
@@ -459,7 +521,7 @@ fn panel(title: &str, rows: &[Row], rect: Rect, grown: f64, empty: &str) -> Vec<
 }
 
 /// What the numbers leave out, and what they are, in plain words.
-fn notes(report: &Report, books: &Books, width: u16) -> Vec<Line<'static>> {
+fn notes(report: &Report, width: u16) -> Vec<Line<'static>> {
     let dim = Style::new().fg(theme::SUBDUED);
     let warn = Style::new().fg(theme::WARN);
     let fit = |text: String| crate::sessions::truncate(&text, width.saturating_sub(2) as usize);
@@ -481,6 +543,9 @@ fn notes(report: &Report, books: &Books, width: u16) -> Vec<Line<'static>> {
     if let Some(trouble) = &report.made_trouble {
         lines.push(Line::styled(fit(format!(" {trouble}")), warn));
     }
+    if let Some(reminder) = &report.price_reminder {
+        lines.push(Line::styled(fit(format!(" {reminder}")), warn));
+    }
     if !report.unpriced.is_empty() {
         let models: Vec<String> = report
             .unpriced
@@ -496,10 +561,19 @@ fn notes(report: &Report, books: &Books, width: u16) -> Vec<Line<'static>> {
             warn,
         ));
     }
+    if report.unpriced_searches > 0 {
+        lines.push(Line::styled(
+            fit(format!(
+                " {} searches lack a price. Set search_usd in [[prices]].",
+                report.unpriced_searches
+            )),
+            warn,
+        ));
+    }
     if report.unread > 0 {
         lines.push(Line::styled(
             fit(format!(
-                " {} Cursor session{} not counted: Cursor doesn't record usage.",
+                " {} Cursor session{} not counted: no recorded usage.",
                 report.unread,
                 if report.unread == 1 { " is" } else { "s are" }
             )),
@@ -516,7 +590,35 @@ fn notes(report: &Report, books: &Books, width: u16) -> Vec<Line<'static>> {
         )),
         dim,
     ));
-    let _ = books;
+    if let Some(plans) = report.plans {
+        let delta = report.month - plans;
+        lines.push(Line::styled(
+            fit(format!(
+                " 30-day usage {} · {} {} plan cost",
+                money(report.month),
+                money(delta.abs()),
+                if delta >= 0. { "above" } else { "below" }
+            )),
+            dim,
+        ));
+    }
+    if report.scope.is_none()
+        && let Some(limit) = report.budget_30d
+    {
+        let alert = report.month >= limit;
+        lines.insert(
+            0,
+            Line::styled(
+                fit(format!(
+                    " {} · {} of {} in 30 days",
+                    if alert { "Budget reached" } else { "Budget" },
+                    money(report.month),
+                    money(limit)
+                )),
+                if alert { warn } else { dim },
+            ),
+        );
+    }
     lines
 }
 
@@ -529,9 +631,16 @@ mod tests {
     use std::path::Path;
 
     fn draw(room: &mut Room, books: &Books, width: u16, height: u16) -> String {
+        room.prepare(books);
+        let view = View {
+            name: &books.building.name,
+            home: false,
+            live: false,
+            reading: books.placed.is_empty(),
+        };
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|frame| room.draw(frame, frame.area(), books))
+            .draw(|frame| room.draw(frame, frame.area(), &view))
             .expect("draw");
         let buffer = terminal.backend().buffer().clone();
         (0..height)
@@ -557,8 +666,6 @@ mod tests {
             prices: &prices,
             income: &income,
             unread: &[(1, now())],
-            live: false,
-            reading: false,
             now: now(),
         };
         let mut room = Room::default();
@@ -619,6 +726,10 @@ mod tests {
             drawn.contains("The plans here cost $100.00 a month."),
             "{drawn}"
         );
+        // Tall terminals have more than 30 rows in the top two fifths.
+        let tall = draw(&mut room, &books, 150, 100);
+        assert!(tall.contains("Spent per day · 1 Work"), "{tall}");
+        assert!(tall.contains("By project  2"), "{tall}");
         // Past the top floor is the whole building again.
         room.key(KeyCode::Char(']'), 2);
         assert_eq!(room.scope, None);
@@ -637,8 +748,6 @@ mod tests {
             prices: &prices,
             income: &income,
             unread: &[],
-            live: true,
-            reading: false,
             now: now(),
         };
         let mut room = Room::default();
@@ -662,6 +771,7 @@ mod tests {
             .expect("chip");
         assert!(room.click(x as u16 + 1, 0));
         assert_eq!(room.scope, Some(1));
+        assert!(room.prepare(&books));
         let x = drawn
             .lines()
             .next()
@@ -669,6 +779,7 @@ mod tests {
             .expect("period");
         assert!(room.click(x as u16 + 1, 0));
         assert_eq!(room.period, Period::Month);
+        assert!(room.prepare(&books));
         assert!(!room.click(3, 20));
     }
 
@@ -683,8 +794,6 @@ mod tests {
             prices: &prices,
             income: &income,
             unread: &[],
-            live: false,
-            reading: false,
             now: now(),
         };
         let mut room = Room::default();
@@ -696,14 +805,84 @@ mod tests {
             "{drawn}"
         );
         // Nothing read yet is said, not shown as nothing spent.
+        room.invalidate();
         let reading = Books {
             placed: &[],
-            reading: true,
             ..books
         };
         let drawn = draw(&mut room, &reading, 150, 44);
         assert!(drawn.contains("Reading the transcripts…"), "{drawn}");
         assert!(!drawn.contains("Nothing spent"), "{drawn}");
+    }
+
+    #[test]
+    fn report_survives_frames_but_tracks_changes_to_the_books_and_selection() {
+        let building = parse(BUILDING, Path::new("/w")).expect("parses");
+        let placed = placed(&building);
+        let books = Books {
+            placed: &placed,
+            building: &building,
+            prices: &Prices::default(),
+            income: &Income::default(),
+            unread: &[],
+            now: now(),
+        };
+        let mut room = Room::default();
+        assert!(room.prepare(&books));
+        assert_eq!(room.report.as_ref().unwrap().unread, 0);
+        room.open();
+        room.tick();
+        room.key(KeyCode::Char('w'), 2);
+        assert!(!room.prepare(&books));
+
+        room.invalidate();
+        let updated = Books {
+            unread: &[(1, now())],
+            ..books
+        };
+        room.prepare(&updated);
+        assert_eq!(room.report.as_ref().unwrap().unread, 1);
+        room.key(KeyCode::Char('t'), 2);
+        assert!(room.report.is_none());
+        room.prepare(&updated);
+        assert_eq!(room.report.as_ref().unwrap().period, Period::Today);
+        room.key(KeyCode::Right, 2);
+        assert!(room.report.is_none());
+        room.prepare(&updated);
+        assert_eq!(room.report.as_ref().unwrap().unread, 0);
+    }
+
+    #[test]
+    fn a_budget_applies_to_the_building_and_survives_a_redraw() {
+        let mut building = parse(BUILDING, Path::new("/w")).expect("building");
+        building.budget_30d = Some(5.);
+        let placed = placed(&building);
+        let books = Books {
+            placed: &placed,
+            building: &building,
+            prices: &Prices::default(),
+            income: &Income::default(),
+            unread: &[],
+            now: now(),
+        };
+        let mut room = Room::default();
+        for _ in 0..2 {
+            assert!(draw(&mut room, &books, 130, 38).contains("Budget reached"));
+        }
+        room.key(KeyCode::Right, 2);
+        assert!(!draw(&mut room, &books, 130, 38).contains("Budget reached"));
+    }
+
+    #[test]
+    fn income_editor_keeps_numbers_out_of_navigation() {
+        let mut room = Room::default();
+        for c in "i123.45".chars() {
+            assert_eq!(room.key(KeyCode::Char(c), 2), Step::Stay);
+        }
+        assert_eq!(room.amount.as_deref(), Some("123.45"));
+        assert_eq!(room.key(KeyCode::Enter, 2), Step::Record);
+        room.key(KeyCode::Esc, 2);
+        assert!(room.amount.is_none());
     }
 
     #[test]

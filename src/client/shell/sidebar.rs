@@ -261,7 +261,7 @@ pub(crate) fn render_sidebar(
         config,
         collapsed.contains(sections::SidebarSection::Agents),
         state.office_view,
-        state.system_widgets.office_cash(),
+        state.system_widgets.office_spend(),
         state.agent_scroll,
         hits,
     );

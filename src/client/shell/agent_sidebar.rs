@@ -60,7 +60,7 @@ pub(super) fn render_agent_panel(
     config: &ClientShellConfig,
     collapsed: bool,
     office_view: bool,
-    office_cash: Option<u64>,
+    office_spend: Option<u64>,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
@@ -78,7 +78,7 @@ pub(super) fn render_agent_panel(
         return;
     }
 
-    render_office_row(buffer, area, snapshot, office_cash, config, hits);
+    render_office_row(buffer, area, snapshot, office_spend, config, hits);
     let rows = agent_rows(snapshot, config, None);
     if office_view == Some(true) {
         let desks: Vec<&AgentRow> = rows.iter().collect();
@@ -125,13 +125,13 @@ pub(super) fn is_office_command(command: &crate::protocol::ClientShellCommand) -
             .is_some_and(|description| description.trim().eq_ignore_ascii_case("office"))
 }
 
-/// ` ▣ open      $6.02 · 2 working` in the blank row under the section header.
+/// ` ▣ open      $6.02 spent · 2 working` in the blank row under the section header.
 /// A click runs the office binding, which opens the office and its agent board.
 pub(super) fn render_office_row(
     buffer: &mut Buffer,
     area: Rect,
     snapshot: &ClientShellSnapshot,
-    office_cash: Option<u64>,
+    office_spend: Option<u64>,
     config: &ClientShellConfig,
     hits: &mut ShellHitMap,
 ) {
@@ -163,10 +163,7 @@ pub(super) fn render_office_row(
     );
     // The longest detail that fits beside the label.
     let room = row.width.saturating_sub(label_width + 1);
-    if let Some(detail) = office_details(office_cash, working)
-        .into_iter()
-        .find(|detail| display_width(detail) as u16 <= room)
-    {
+    if let Some(detail) = office_details(office_spend, working, usize::from(room)) {
         let detail_width = display_width(&detail) as u16;
         put_text(
             buffer,
@@ -183,20 +180,28 @@ pub(super) fn render_office_row(
     }
 }
 
-/// What the office row can say on its right, longest first: `$6.02 · 2 working`,
-/// `$6.02 ▶2`, `$6.02`. Before the office has saved, just who is working.
-fn office_details(cents: Option<u64>, working: usize) -> Vec<String> {
-    match cents {
-        Some(cents) => {
-            let cash = format!("${}.{:02}", cents / 100, cents % 100);
-            vec![
-                format!("{cash} · {working} working"),
-                format!("{cash} ▶{working}"),
-                cash,
-            ]
-        }
-        None => vec![format!("{working} working"), format!("▶{working}")],
+/// Prefer a labelled amount. Narrow sidebars keep the amount when the label won't fit.
+fn office_details(cents: Option<u64>, working: usize, room: usize) -> Option<String> {
+    let count = working.checked_ilog10().unwrap_or(0) as usize + 1;
+    let Some(cents) = cents else {
+        return if room >= count + " working".len() {
+            Some(format!("{working} working"))
+        } else {
+            (room > count).then(|| format!("▶{working}"))
+        };
+    };
+    let mut amount = format!("${}.{:02}", cents / 100, cents % 100);
+    let spare = room.checked_sub(amount.len())?;
+    if spare >= " spent ·  working".chars().count() + count {
+        amount.push_str(&format!(" spent · {working} working"));
+    } else if spare >= " spent ▶".chars().count() + count {
+        amount.push_str(&format!(" spent ▶{working}"));
+    } else if spare >= " spent".len() {
+        amount.push_str(" spent");
+    } else if spare >= 2 + count {
+        amount.push_str(&format!(" ▶{working}"));
     }
+    Some(amount)
 }
 
 const DESK_W: u16 = 6;
@@ -818,11 +823,25 @@ mod office_tests {
 
     #[test]
     fn office_details_shorten_to_fit() {
+        for (width, expected) in [
+            (23, "$6.02 spent · 2 working"),
+            (14, "$6.02 spent ▶2"),
+            (11, "$6.02 spent"),
+            (8, "$6.02 ▶2"),
+            (5, "$6.02"),
+        ] {
+            assert_eq!(
+                office_details(Some(602), 2, width).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(office_details(Some(602), 2, 4), None);
         assert_eq!(
-            office_details(Some(602), 2),
-            vec!["$6.02 · 2 working", "$6.02 ▶2", "$6.02"]
+            office_details(Some(5), 10, 14).as_deref(),
+            Some("$0.05 spent")
         );
-        assert_eq!(office_details(Some(5), 0)[2], "$0.05");
-        assert_eq!(office_details(None, 1), vec!["1 working", "▶1"]);
+        assert_eq!(office_details(None, 1, 10).as_deref(), Some("1 working"));
+        assert_eq!(office_details(None, 1, 2).as_deref(), Some("▶1"));
+        assert_eq!(office_details(None, 12, 2), None);
     }
 }

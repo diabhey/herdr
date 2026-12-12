@@ -14,6 +14,9 @@
 
 name = "HQ"
 
+# budget_30d = 250   # warning for the whole office, in USD
+# checks = ["just verify", "pnpm smoke"]
+
 # Floors, bottom to top. The first is the ground floor.
 # A session is on the floor whose root is the deepest folder above it. A
 # folder under no root lands on the first floor without roots, or the ground
@@ -79,7 +82,9 @@ access = "ask"      # ask: wait for you. allow: run and log. deny: refuse.
 read_only = "allow" # commands that only look: docker ps, docker logs
 grant_minutes = 0   # how long "let in" lasts. 0: until the session ends.
 wait_seconds = 90   # how long a command waits at the door before giving up
-tools = ["docker", "docker-compose"]
+tools = ["docker", "docker-compose", "podman", "nerdctl", "kubectl", "terraform", "aws", "az", "gcloud"]
+# Optional. Run every new harness through an installed isolation program.
+# sandbox = ["/opt/office/run-isolated", "--"]
 
 # Prices. The board room prices what sessions use at API list prices, from a
 # built-in list of current Claude and GPT models. Add a model the list lacks,
@@ -89,6 +94,9 @@ tools = ["docker", "docker-compose"]
 # model = "some-new-model"
 # input = 3.00
 # output = 15.00
+# fast_input = 6.00    # optional example values, USD per million tokens
+# fast_output = 30.00
+# search_usd = 0.01    # example price per recorded web search
 # cache_read = 0.30      # left out: a tenth of input
 # cache_write = 3.75     # left out: 1.25 times input
 # cache_write_1h = 6.00  # left out: twice input

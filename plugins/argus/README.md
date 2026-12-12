@@ -30,7 +30,7 @@ Press `l` for the session card, checks, agents and door requests, including requ
 2. **The folder decides the floor.** A floor is a set of folders and the subscriptions you use there. A floor can only start a harness it has a subscription for, so a work folder never opens under your personal account.
 3. **Sessions don't chat.** A session speaks up in three cases. It has a question for you, it is done, or it wants into the server room. Each one plays a sound and moves the session to the top. Nothing else does.
 4. **Done means it ran.** Next to "done" the list shows which checks the session ran since you last asked it for something, and how they came out. A session that edited files and ran nothing says so.
-5. **Sessions ask before they use Docker.** Looking is free. A command that starts, stops, builds or deletes waits at the server-room door until you answer. Every Docker call lands in a log with the session that made it.
+5. **Sessions ask before changing infrastructure.** The server room covers the tools you list. A grant applies to the session across all those tools. Use a sandbox runner when the harness needs enforced limits.
 6. **You answer.** The office lets nobody into the server room on its own, and it ends no session on its own.
 7. **Closing the office stops nothing.** Sessions run in herdr panes on the herdr server. They keep going until they finish or you end them.
 8. **Nothing is scored.** There is no cash, shop, level, trophy, sync score, streak or token budget.
@@ -236,7 +236,7 @@ The list is hidden until you press `l`. It groups sessions by floor, the top flo
 
 Each row is the name under the desk, then, dimmed, the last thing you asked the session. The name is the tab's when you named the tab, else the workspace's, else the folder's. On the right are the facts that matter before the state: `▤ inside` when the session holds server-room access, how many agents it has at work, once it is done its checks, and what it spent today. The header says what the building spent today and each floor's heading says what that floor spent.
 
-Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, the checks it ran, what it spent today and over the last two months, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
+Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, the checks it ran, what it spent today and over the last 365 days, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
 
 Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks.
 
@@ -290,11 +290,11 @@ A persona is a charter for one session: what it may touch, what counts as done, 
 
 | Persona | Charter | Harness arguments |
 | --- | --- | --- |
-| Builder | Owns one task end to end. Done means the change ran, with the command and its output shown. Three failed rounds on the same check and it stops | Claude: `--model opus` |
-| Scout | Reads, searches and explains. Changes nothing. Answers with file and line | Claude: plan mode, `--model sonnet`. Codex: read-only sandbox. Cursor: ask mode |
-| Reviewer | Reviews a change it did not write. Counts its findings and marks each Important, Nit or Pre-existing, with file and line | Claude: plan mode, `--model opus`. Codex: read-only sandbox. Cursor: plan mode |
-| Verifier | Proves a change works by running it. Changes no product code. A flaky test is a finding | Claude: `--model opus` |
-| Lead | Splits work too big for one context, hands the reading to its own agents on smaller models, keeps the edits and the decisions | Claude: `--model fable` |
+| Builder | Owns one task end to end. Done means the change ran, with the command and its output shown. Three failed rounds on the same check and it stops | Harness default |
+| Scout | Reads, searches and explains. Changes nothing. Answers with file and line | Claude: plan mode. Codex: read-only sandbox. Cursor: ask mode |
+| Reviewer | Reviews a change it did not write. Counts its findings and marks each Important, Nit or Pre-existing, with file and line | Claude: plan mode. Codex: read-only sandbox. Cursor: plan mode |
+| Verifier | Proves a change works by running it. Changes no product code. A flaky test is a finding | Harness default |
+| Lead | Splits work too big for one context, hands the reading to its own agents on smaller models, keeps the edits and the decisions | Harness default |
 
 Every persona is told that Docker sits behind the server-room door and that a refusal is final. Claude Code gets the charter as an appended system prompt. Other harnesses get it in front of the task.
 
@@ -302,7 +302,7 @@ Define your own under `[[personas]]` in the building file. They replace the buil
 
 ### The server-room door
 
-Sessions the office starts get a stand-in named `docker` first on their `PATH`. It hands every call to argus, which decides:
+Argus puts a wrapper for each configured tool first on the session's `PATH`. The table shows how the default rules handle Docker. Argus also recognizes selected reads such as `kubectl get pods`, `terraform state list`, `aws ec2 describe-instances`, `az vm list` and `gcloud compute instances list`. The sign-in helpers kubectl runs for a cluster also pass: `aws eks get-token`, `az account get-access-token` and `gcloud config config-helper`. `terraform providers lock` and `mirror` write files, so they ask. An unfamiliar command asks for approval.
 
 | The command | With the default rules |
 | --- | --- |
@@ -310,7 +310,7 @@ Sessions the office starts get a stand-in named `docker` first on their `PATH`. 
 | Changes something: `docker run`, `docker compose up`, `docker rm` | Waits at the door |
 | Anything argus doesn't recognise | Waits at the door |
 
-A waiting session stands at its desk under a blinking `▤`, herdr shows a toast and plays the request sound, and the session goes to the top of the list. Select it and press `y` to let it in or `x` to refuse. Let in, the command runs at once and the session stays inside until it ends, or for `grant_minutes`. Refused, the command exits with a message that tells the agent to carry on without Docker and not to look for another way.
+A waiting session stands at its desk under a blinking `▤`, herdr shows a toast and plays the request sound, and the session goes to the top of the list. Select it and press `y` to let it in or `x` to refuse. Let in, the command runs at once and the session stays inside until it ends, or for `grant_minutes`. Refused, the command exits with a message that tells the agent to carry on without that tool and not to look for another way.
 
 A command waits `wait_seconds`, 90 by default, then gives up with a message that tells the agent to say it is waiting and try again later. The request stays open in the office for half an hour, so you can answer after the fact.
 
@@ -320,7 +320,7 @@ access = "ask"      # ask, allow or deny
 read_only = "allow" # commands that only look
 grant_minutes = 0   # 0: until the session ends
 wait_seconds = 90
-tools = ["docker", "docker-compose"]
+tools = ["docker", "docker-compose", "podman", "nerdctl", "kubectl", "terraform", "aws", "az", "gcloud"]
 ```
 
 A floor or a persona can set its own `server_room`. To try the door before you enforce it, start with `access = "allow"`. Everything runs, and the log shows what would have had to ask.
@@ -330,7 +330,7 @@ argus gate                 # who is waiting, who is inside, who was refused
 argus gate grant w1:p2     # answer from a shell
 argus gate deny w1:p2
 argus gate forget w1:p2    # take the answer back
-argus gate log 50          # the last 50 Docker calls and what the door did
+argus gate log 50          # the last 50 tool calls and what the door did
 ```
 
 Sessions you start by hand don't pass the door unless their shell has the stand-ins on its `PATH`. To put every herdr pane behind it, add this to your shell's startup file:
@@ -341,7 +341,9 @@ Sessions you start by hand don't pass the door unless their shell has the stand-
 
 `argus gate path` prints that folder if yours is somewhere else.
 
-The door is a house rule for sessions that follow it. It is not a lock. A program that calls `/usr/local/bin/docker` by its full path walks past it. For a hard block, deny Docker in the harness's own permission rules or run the session in a sandbox.
+An explicit `tools` list replaces the defaults. An existing list of just Docker and Compose keeps that coverage until you edit it. A grant covers **all listed tools in that session**. Set `read_only = "ask"` to review reads too. If the pane ID is missing or Argus cannot read the rules or save a request, the wrapper stops the call. The infrastructure wrappers hide arguments in the approval prompt and log. Docker arguments can still appear there.
+
+A wrapper only sees commands on its path. Absolute paths, SDK calls and other shells can skip it. To run new Argus sessions under an existing isolation policy, set `sandbox` in the same `[server_room]` table. For example, `sandbox = ["/opt/office/run-isolated", "--"]` tells Argus to pass the harness and its arguments to that executable. Supply your own runner and policy. Argus checks the executable before opening a new pane and never retries a refused launch outside the runner. Existing sessions keep their original environment.
 
 ### Sounds
 
@@ -390,6 +392,8 @@ Two Codex or Cursor panes in the same folder both show the newest session there,
 
 ### Checks
 
+Add `checks = ["just verify", "pnpm smoke"]` before the first table in the building file to recognize your own checks. Argus reads the commands from transcripts. It never runs them for you.
+
 The checks beside "done" come from the transcript. Argus looks at what the session ran since your last ask that says something, so `yes` and `continue` don't reset it. It knows the common test, build and lint commands: `cargo test`, `pytest`, `npm test`, `go test`, `tsc`, `just check` and their relatives. The full list is in `src/sessions/evidence.rs`.
 
 It states what ran. It can't tell you the work is right. Read `3 edits, no checks` as the session to look at before you trust it.
@@ -408,6 +412,10 @@ argus digest 6a0879ae       # a session's digest, by id or its first characters
 ```
 
 ## The Server room screen
+
+Press `R` at the top level to check Docker on enabled SSH machines. The header shows running and total container counts from that check. The controls below still act on the local Docker context.
+
+To work on a remote session, select its underground desk and press `Enter`. Argus checks the session identity and runs a direct terminal attachment via SSH. Press `Ctrl+B` then `q` to return. This needs noninteractive SSH authentication and `herdr` on the remote path. It leaves the main Herdr client on its current machine.
 
 The screen is the Docker workspace, and its Live map is the server room at full size: a rack for every container in the map's scope, grouped by Compose project. A running container's lights blink green, faster the more CPU it uses, with a blue flicker for activity. A paused one glows amber, a restarting one flashes amber, and a stopped one shows a single red light. Under each rack are the container's name, its CPU or state, and the port it serves when something is connected to it. A handful of containers in a big pane get the room drawn twice as large. Click a rack to select that container. The wheel scrolls a room taller than the pane, and `v` swaps the room for the text list of endpoints.
 
@@ -472,6 +480,7 @@ The top line picks the scope, the whole building or one floor, and shows what ea
 | `[` `]` / `←` `→` | The building, then each floor |
 | `p` / `Tab` | Today, 7 days, 30 days |
 | `t` `w` `m` | Today, 7 days or 30 days directly |
+| `i` | Enter income for today in the selected scope. Save with `Enter` or cancel with `Esc`. |
 | `1` / `Esc` | Back to the office |
 | `2` | Server room screen |
 | `q` | Return to the pinned office or close a popup or standalone window |
@@ -484,9 +493,13 @@ Argus reads the token usage each harness writes to its transcripts and prices it
 | --- | --- | --- |
 | Claude Code | Each reply's usage, in the session's transcript and in each of its agents' | Every reply once. A resumed session's transcript repeats earlier replies, and those aren't billed again |
 | Codex | The running token totals it logs | What the total grew by |
-| Cursor | Nothing, because Cursor doesn't record usage | Nothing. The board room says how many Cursor sessions it left out |
+| Cursor | Timestamped assistant replies with a model and explicit token usage | Sessions without usage appear in the missing count |
 
-Cache reads, both cache write lengths, fast mode and the higher price some models charge for long prompts are priced the way the API prices them. The built-in list covers current Claude and GPT models and was checked against both vendors' price pages on 2026-12-11. A model that isn't on the list has no price. Its tokens show as `no price`, stay out of the totals, and the screen names the model. Give it a price in the building file:
+The board compares 30 days of priced usage with the plans in the selected scope. Put `budget_30d = 250` before the first table in the building file to show a warning when the whole office reaches $250 over 30 days. The warning leaves sessions running.
+
+Argus uses recorded Codex fast and priority tiers and counts web searches reported in Claude usage. Set `fast_input` and `fast_output` together in a model's price table. Set `search_usd` to the cost of one search. Missing rates appear separately, so check the warnings before relying on totals. When a copied reply identifies an available original session, Argus credits that session. Otherwise it keeps the first copy it counted.
+
+The built-in Claude and GPT prices date from 2026-12-11. After 90 days, the Board room and `argus spend` remind you to check the rates. A model that isn't on the list has no price. Its tokens show as `no price`, stay out of the totals, and the screen names the model. Give it a price in the building file:
 
 ```toml
 [[prices]]
@@ -495,7 +508,9 @@ input = 3.00     # USD per million tokens
 output = 15.00
 ```
 
-The ledger is `spend.json` in the plugin state directory. It keeps tokens per session per day for 62 days, so a new price reprices the history at once, and a transcript you moved to the Trash keeps what it spent. The first run reads two months of transcripts. In testing, about 900 MB took 1.4 seconds. After that argus reads only what was appended.
+A price for a model that is on the list replaces the listed one. The building file has no key for the long-prompt rates, so the listed ones stay. So do the listed fast rates when you leave `fast_input` and `fast_output` out.
+
+Argus keeps 365 days of usage by session in `spend.json`. A new price applies to the stored counts. On upgrade, Argus checks existing Codex transcripts for service tiers again. Older Claude totals stay in the ledger. A ledger from before 0.8 kept 62 days, and Argus doesn't read Claude transcripts it has already read again, so a Claude session's 365-day figure starts at most 62 days before the upgrade. Only newly read replies contribute search counts.
 
 `argus spend` prints the same numbers in a shell:
 
@@ -506,7 +521,7 @@ argus spend --days 30    # or --days 1
 
 ### Money made
 
-Argus can't read what the work earned, so you record it. Put `income.toml` in the plugin config directory:
+Press `i` in the board room to record today's income in USD. Use a negative amount for a refund. Select a floor first to credit that floor. To add a note or use a different date, edit `income.toml` in the plugin config directory.
 
 ```toml
 [[income]]
@@ -520,7 +535,7 @@ The Made screen then shows the total for the chosen period and scope, and the ne
 
 ### The sidebar figure
 
-herdr's sidebar row for the office shows a dollar figure. It is what the sessions spent today. If the idle game argus used to be left a save in the plugin state directory, argus keeps it as `office-game-save.json`.
+Use the updated Herdr client to read the new `spent_today` field. Older clients that rely on `cash` will show no amount. The office row in herdr's sidebar shows today's usage at API list prices, rounded to the nearest cent. If the idle game argus used to be left a save in the plugin state directory, argus keeps it as `office-game-save.json`.
 
 ## History
 
@@ -543,7 +558,6 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 - [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/) is why there are five personas and not fifteen, why their briefs give a goal and a stopping point and no step lists, and why none of them shouts in capitals.
 - [Safely scaling multi-agent teams](https://claude.dev/blog/safely-scaling-multi-agent-teams-with-fable-5-2/) is behind logging every Docker call against the session that made it, and behind agents that coordinate through their work and not through chatter.
 - [Building effective agent automations](https://claude.dev/blog/building-effective-agent-automations/) gave "report a failed read as unreadable, never as a quiet day". That is why an unreachable Docker engine is not drawn as an empty room, why a building file that doesn't parse stops new sessions, and why the board room names the spend it couldn't read or price.
-- [Which Claude model should you build with?](https://claude.dev/blog/which-claude-model-should-you-build-with/) set the personas' models: a smaller model for reading and searching, the main model for edits and judgment, the largest for leading. The board room's list by model shows whether your spend follows it.
 - [Claude Code in the cloud](https://claude.dev/blog/claude-code-in-the-cloud/) gave "one task, one session" and the launcher's hint about what a task should say.
 - [Getting started with Claude Code mods](https://claude.dev/blog/getting-started-with-claude-code-mods/) is where "a safety net, not a permission system" comes from. The door says the same about itself.
 
@@ -556,7 +570,10 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `run.sh` | Builds if needed, then runs `target/release/argus` |
 | `open-pane.sh` | Action that opens the pane with the same name. `home` is what the startup hook runs |
 | `record.sh` | Event hook for `pane.agent_status_changed`, `pane.moved` and `pane.closed`. Appends one JSON line with a timestamp and the server socket, then runs `argus hook`. Rotates at 1 MiB, keeping one old file. A `mkdir` lock covers the size check, rotation and append, because hooks run concurrently |
-| `src/main.rs` | Arguments, terminal setup, the tab bar, pollers, starting sessions and screen switching |
+| `src/main.rs` | Session launching and shared state |
+| `src/cli.rs` | Command parsing and shell reports |
+| `src/app.rs` | Input, screen changes and terminal setup |
+| `src/pollers.rs` | Background updates from herdr, saved machines, transcripts and the spend ledger |
 | `src/building/` | The building file. `mod.rs` reads and checks it and follows it as it changes, `defaults.rs` is the built-in building and personas, `launch.rs` writes the script a new session runs |
 | `src/office/` | The building's picture. `mod.rs` stacks the floors and records click targets, `floor.rs` is a floor's plan, `paint.rs` draws a floor, `basement.rs` the server-room strip, `boardroom.rs` the board room on top of the building and at full size, `launch.rs` the new-session dialog, `canvas.rs` the half-block canvas |
 | `src/office/server_room.rs` | The server room at full size: racks laid out by project, their lights, and which rack a click hit |
@@ -579,8 +596,16 @@ cargo test --locked
 cargo test --locked print_board -- --ignored --nocapture       # the session list with sample data
 cargo test --locked print_live_board -- --ignored --nocapture  # the same with this machine's sessions
 python3 tools/test_hooks.py
+python3 tools/smoke_restart.py  # disposable named server, requires local sockets
 cargo run --locked -- office-snapshot /tmp/office.json underground
 uv run tools/cells2png.py /tmp/office.json /tmp/office.png
 ```
 
 The snapshot command uses demo sessions and a fixed clock. It never needs a running server. Choose a view from `building`, `desk`, `walking`, `stairs`, `lift`, `brands`, `basement`, `cabinets`, `underground`, `short`, `list`, `floor`, `launcher`, `transcript`, `server` or `boardroom`. The `server` view shows the Docker map. The PNG tool uses Pillow. Pass `--font PATH` for a different monospace font.
+
+To look at what a running client drew, read its pane with colours and turn that into a picture. This one needs no libraries:
+
+```sh
+herdr pane read <pane> --source visible --format ansi > /tmp/screen.ansi
+python3 tools/ansi2png.py /tmp/screen.ansi /tmp/screen.png
+```

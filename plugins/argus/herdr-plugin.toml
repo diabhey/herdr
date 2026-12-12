@@ -1,6 +1,6 @@
 id = "argus"
 name = "Argus"
-version = "0.7.0"
+version = "0.8.0"
 min_herdr_version = "0.9.5"
 description = "One office for every coding session: floors per account, a desk per session with its agents, a Docker server room sessions ask to enter, and a board room for what it all costs"
 platforms = ["linux", "macos"]

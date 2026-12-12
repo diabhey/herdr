@@ -101,7 +101,7 @@ impl Order<'_> {
 
     /// The script the new pane runs. It removes itself first, so the task
     /// doesn't stay on disk.
-    pub fn script(&self) -> String {
+    pub fn script(&self, sandbox: &[String]) -> String {
         let argv = self.argv();
         let mut lines = vec![
             "#!/bin/sh".to_owned(),
@@ -112,16 +112,10 @@ impl Order<'_> {
                 self.persona
                     .map(|persona| format!(" · {}", persona.name))
                     .unwrap_or_default()
-            ),
+            )
+            .replace(['\r', '\n'], " "),
             r#"rm -f "$0""#.to_owned(),
         ];
-        if let Some(shims) = self.shims {
-            lines.push(format!(
-                r#"PATH={}:"$PATH""#,
-                sh_quote(&shims.to_string_lossy())
-            ));
-            lines.push("export PATH".to_owned());
-        }
         // Without its own config folder, Claude Code is the default account:
         // one inherited from the shell would start the wrong subscription.
         if self.harness.kind == "claude"
@@ -136,6 +130,13 @@ impl Order<'_> {
         for (name, value) in self.env() {
             lines.push(format!("export {name}={}", sh_quote(&value)));
         }
+        if let Some(shims) = self.shims {
+            lines.push(format!(
+                r#"PATH={}:"$PATH""#,
+                sh_quote(&shims.to_string_lossy())
+            ));
+            lines.push("export PATH".to_owned());
+        }
         let program = sh_quote(&argv[0]);
         lines.push(format!(
             r#"command -v {program} >/dev/null 2>&1 || {{ echo "argus: {} is not on PATH in this shell" >&2; exit 127; }}"#,
@@ -143,7 +144,9 @@ impl Order<'_> {
         ));
         lines.push(format!(
             "exec {}",
-            argv.iter()
+            sandbox
+                .iter()
+                .chain(argv.iter())
                 .map(|word| sh_quote(word))
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -220,7 +223,9 @@ args = { claude = ["--permission-mode", "plan"], codex = ["--sandbox", "read-onl
                 "review the it's-broken branch",
             ]
         );
-        let script = order.script();
+        let script = order.script(&[]);
+        let isolated = order.script(&["/opt/my runner".into(), "--".into()]);
+        assert!(isolated.contains("exec '/opt/my runner' '--'"));
         assert!(script.starts_with("#!/bin/sh\n# Started from the argus office: Work · Claude Code · me@work.example · Reviewer\nrm -f \"$0\"\n"));
         assert!(script.contains("PATH='/state/gate/bin':\"$PATH\"\nexport PATH\n"));
         assert!(script.contains("export CLAUDE_CONFIG_DIR='/home/me/.claude-work'\n"));
@@ -235,9 +240,35 @@ args = { claude = ["--permission-mode", "plan"], codex = ["--sandbox", "read-onl
     #[test]
     fn the_default_claude_account_drops_an_inherited_config_folder() {
         let building = parse(BUILDING, Path::new("/home/me")).expect("parses");
-        let script = order(&building, "claude", false, "").script();
+        let script = order(&building, "claude", false, "").script(&[]);
         assert!(script.contains("\nunset CLAUDE_CONFIG_DIR\n"));
         assert!(script.ends_with("exec 'claude'\n"));
+    }
+
+    #[test]
+    fn refusing_sandbox_never_falls_back_to_the_harness() {
+        let mut building = parse(BUILDING, Path::new("/demo")).expect("building");
+        let harness = building
+            .harnesses
+            .iter_mut()
+            .find(|h| h.id == "claude")
+            .expect("harness");
+        harness.command = vec!["/bin/echo".into(), "would run".into()];
+        let dir = std::env::temp_dir().join(format!("argus-runner-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("tempdir");
+        let script = dir.join("launch.sh");
+        std::fs::write(
+            &script,
+            order(&building, "claude", false, "").script(&["/usr/bin/false".into()]),
+        )
+        .expect("script");
+        let result = std::process::Command::new("sh")
+            .arg(script)
+            .output()
+            .expect("run");
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        std::fs::remove_dir(dir).expect("script cleaned up");
     }
 
     #[test]

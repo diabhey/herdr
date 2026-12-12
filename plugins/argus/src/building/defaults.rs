@@ -137,6 +137,8 @@ pub fn building(home: &Path) -> Building {
     let harnesses = harnesses(home, &on_path);
     Building {
         warning: None,
+        budget_30d: None,
+        checks: Vec::new(),
         name: "Office".into(),
         floors: vec![ground_floor(harnesses.len())],
         harnesses,
@@ -186,7 +188,7 @@ pub fn personas() -> Vec<Persona> {
             "Builder",
             "Owns one task end to end. Done means it ran.",
             "You own this task end to end, in this folder. Done means the change runs: run the check that proves it and show the command and its output. Don't report success without that. If the same check still fails after three rounds, stop and say what you tried. Before anything hard to undo (a data migration, a force push, deleting files outside the task, a release), stop and give the options with your recommendation.",
-            args(&[("claude", &["--model", "opus"])]),
+            args(&[]),
         ),
         persona(
             "scout",
@@ -194,10 +196,7 @@ pub fn personas() -> Vec<Persona> {
             "Reads, searches and explains. Changes nothing.",
             "You are here to find out, not to change. Read, search and run read-only commands; don't edit files. Answer with the file and line behind each claim, and say plainly what you could not determine.",
             args(&[
-                (
-                    "claude",
-                    &["--permission-mode", "plan", "--model", "sonnet"],
-                ),
+                ("claude", &["--permission-mode", "plan"]),
                 ("codex", &["--sandbox", "read-only"]),
                 ("cursor", &["--mode", "ask"]),
             ]),
@@ -208,7 +207,7 @@ pub fn personas() -> Vec<Persona> {
             "Reviews a change with fresh eyes. Changes nothing.",
             "Review the change you are pointed at as someone who did not write it. Don't edit files. Start with a count of findings. Mark each one Important (wrong results, lost data, or anything that blocks a rollback), Nit (five at most) or Pre-existing, and give the file and line as evidence, not a guess from a name. If there is nothing to fix, say so in one line.",
             args(&[
-                ("claude", &["--permission-mode", "plan", "--model", "opus"]),
+                ("claude", &["--permission-mode", "plan"]),
                 ("codex", &["--sandbox", "read-only"]),
                 ("cursor", &["--mode", "plan"]),
             ]),
@@ -218,14 +217,14 @@ pub fn personas() -> Vec<Persona> {
             "Verifier",
             "Proves a change works by running it.",
             "Prove the change works, or show where it breaks. Start the app or the service, drive the flow that changed, and run the tests that cover it. Change no product code; a missing test is yours to add. Report the steps you ran and what you saw, and don't report success without them. A flaky test is a finding: don't skip it, add sleeps or retry until it passes.",
-            args(&[("claude", &["--model", "opus"])]),
+            args(&[]),
         ),
         persona(
             "lead",
             "Lead",
             "Splits work too big for one context and keeps the decisions.",
             "This work is bigger than one context. Split it by the context each part needs, hand the reading, searching and log-reading to agents of your own on smaller models, and keep the edits and the judgment calls yourself. Every part comes back with the check that proves it. Before anything hard to undo, stop and give the options with your recommendation.",
-            args(&[("claude", &["--model", "fable"])]),
+            args(&[]),
         ),
     ]
 }

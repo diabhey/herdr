@@ -167,8 +167,11 @@ pub struct Report {
     pub models: Vec<Line>,
     /// Models without a price and their tokens in the period, most first.
     pub unpriced: Vec<(String, u64)>,
+    pub budget_30d: Option<f64>,
+    pub price_reminder: Option<String>,
     /// Sessions in the period whose spend can't be read at all.
     pub unread: usize,
+    pub unpriced_searches: u64,
     /// Money made in the period. None: nothing is recorded.
     pub made: Option<f64>,
     pub made_trouble: Option<String>,
@@ -235,6 +238,8 @@ pub fn report(placed: &[Placed], query: &Query) -> Report {
     let in_scope = |floor: usize| query.scope.is_none_or(|scope| scope == floor);
     let mut report = Report {
         period: query.period,
+        budget_30d: building.budget_30d,
+        price_reminder: crate::sessions::spend::price_reminder(query.now),
         scope: query.scope,
         days: (0..CHART_DAYS)
             .rev()
@@ -297,6 +302,9 @@ pub fn report(placed: &[Placed], query: &Query) -> Report {
                 if ago >= span {
                     continue;
                 }
+                if query.prices.missing_search_fee(rate, tokens) {
+                    report.unpriced_searches += tokens.searches;
+                }
                 report.total.add(cost, count);
                 session.add(cost, count);
                 let project = account
@@ -314,7 +322,7 @@ pub fn report(placed: &[Placed], query: &Query) -> Report {
                     .add(cost, count);
                 models.entry(rate.clone()).or_default().add(cost, count);
                 if cost.is_none() {
-                    *unpriced.entry(rate_model(rate).0).or_default() += count;
+                    *unpriced.entry(rate.clone()).or_default() += count;
                 }
             }
         }
@@ -397,6 +405,7 @@ pub fn report(placed: &[Placed], query: &Query) -> Report {
 /// What the office shows of the books without opening the board room.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
+    pub month: f64,
     pub today: f64,
     pub week: f64,
     /// Today's spend per floor, ground floor first.
@@ -410,7 +419,7 @@ pub struct Summary {
 }
 
 pub fn summary(placed: &[Placed], building: &Building, prices: &Prices, now: i64) -> Summary {
-    let calendar = Calendar::new(now, STRIP_DAYS);
+    let calendar = Calendar::new(now, CHART_DAYS);
     let floors = building.floors.len();
     let mut summary = Summary {
         floors: vec![0.0; floors],
@@ -428,13 +437,17 @@ pub fn summary(placed: &[Placed], building: &Building, prices: &Prices, now: i64
                 let Some(ago) = ago else {
                     continue;
                 };
-                summary.days[STRIP_DAYS - 1 - ago] += dollars;
+                summary.month += dollars;
+                if ago < STRIP_DAYS {
+                    summary.days[STRIP_DAYS - 1 - ago] += dollars;
+                }
                 if ago < 7 {
                     summary.week += dollars;
                 }
                 if ago == 0 {
                     today += dollars;
-                    summary.unpriced |= cost.is_none() && tokens.total() > 0;
+                    summary.unpriced |= (cost.is_none() && tokens.total() > 0)
+                        || prices.missing_search_fee(rate, tokens);
                 }
             }
         }

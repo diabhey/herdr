@@ -716,14 +716,14 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
 /// What a session spent, or why that can't be said.
 fn spent_spans(board: &Board, session: &Session) -> Vec<Span<'static>> {
     let muted = Style::new().fg(MUTED);
-    if session.provider == Provider::Cursor {
-        return vec![Span::styled("not recorded by Cursor", muted)];
-    }
     match board.spent_by(session) {
+        None if session.provider == Provider::Cursor && board.books().is_some() => {
+            vec![Span::styled("no Cursor usage recorded", muted)]
+        }
         None => vec![Span::styled("reading the transcripts…", muted)],
         Some((today, kept)) => vec![
             Span::raw(format!("{} today", money(today))),
-            Span::styled(format!(" · {} in two months", money(kept)), muted),
+            Span::styled(format!(" · {} in 365 days", money(kept)), muted),
             Span::styled("  at API list prices", muted),
         ],
     }
