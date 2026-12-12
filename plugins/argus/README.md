@@ -535,7 +535,7 @@ The Made screen then shows the total for the chosen period and scope, and the ne
 
 ### The sidebar figure
 
-Use the updated Herdr client to read the new `spent_today` field. Older clients that rely on `cash` will show no amount. The office row in herdr's sidebar shows today's usage at API list prices, rounded to the nearest cent. If the idle game argus used to be left a save in the plugin state directory, argus keeps it as `office-game-save.json`.
+The office row in herdr's sidebar shows today's usage at API list prices, rounded to the nearest cent. herdr reads it from `spent_today` in `office.json` in the plugin state directory. Argus writes the same amount as `cash` too, because a herdr client from before the rename reads that name. If the idle game argus used to be left a save in the plugin state directory, argus keeps it as `office-game-save.json`.
 
 ## History
 
