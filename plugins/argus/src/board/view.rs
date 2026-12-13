@@ -28,7 +28,7 @@ use crate::sessions::{self, Provider, Session};
 use crate::theme;
 use model::Status;
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 const ACCENT: Color = theme::ACCENT;
 const MUTED: Color = theme::SUBDUED;
@@ -40,6 +40,88 @@ pub const DOOR: &str = "▤";
 
 /// Rows the office keeps for the board when the list is hidden.
 pub const STRIP_ROWS: u16 = 3;
+
+/// Break text into lines no wider than `width`, at spaces where it can.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        // A word longer than a line is cut to fit.
+        while word.len() > width {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            lines.push(word.drain(..width).collect());
+        }
+        let needed = word.len() + usize::from(!line.is_empty());
+        if line.chars().count() + needed > width && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.extend(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// What the session being answered said, in a box over the bottom of the
+/// office, so the answer is written with the question in view.
+pub fn draw_talk(board: &Board, frame: &mut Frame, area: Rect) {
+    let Some(Pending::Talk(talk)) = &board.pending else {
+        return;
+    };
+    let width = area.width.saturating_sub(2).min(110);
+    if width < 24 || area.height < STRIP_ROWS + 5 {
+        return;
+    }
+    let inner = width as usize - 4;
+    let mut lines: Vec<Line> = talk
+        .lines
+        .iter()
+        .flat_map(|line| wrap(line, inner))
+        .map(|line| Line::raw(format!(" {line}")))
+        .collect();
+    if lines.is_empty() {
+        let note = if talk.choosing {
+            " Reading its screen…"
+        } else {
+            " No reply on record to show. Your message still goes to it."
+        };
+        lines.push(Line::styled(note, Style::new().fg(MUTED)));
+    }
+    // The newest lines are the ones that count.
+    let most = (area.height.saturating_sub(STRIP_ROWS + 3) as usize).clamp(1, 12);
+    let from = lines.len().saturating_sub(most);
+    let lines = lines.split_off(from);
+    let height = lines.len() as u16 + 2;
+    let rect = Rect::new(
+        area.x + 1,
+        area.bottom().saturating_sub(STRIP_ROWS + height),
+        width,
+        height,
+    );
+    let title = if talk.choosing {
+        format!(" {} asks ", talk.name)
+    } else {
+        format!(" {} said ", talk.name)
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(ACCENT))
+                .title_style(Style::new().fg(ACCENT).bold()),
+        ),
+        rect,
+    );
+}
 
 /// The board without its list, under a building that fills the office: the
 /// counts, the selection as its row would read, then prompts and keys.
@@ -403,8 +485,16 @@ fn draw_floor(board: &Board, frame: &mut Frame, rect: Rect, floor: usize, select
 /// one under its desk, so a row and its desk read the same.
 fn row_text(board: &Board, lane: &Lane) -> (String, Option<String>) {
     let session = board.session_for(lane);
-    let doing = session
-        .and_then(|s| s.last_prompt.clone())
+    // A session that waits on you is shown by what it said, in its words,
+    // not by what you asked it.
+    let said = lane
+        .live
+        .filter(|status| status.waiting())
+        .and(session)
+        .and_then(|s| s.last_reply.as_deref())
+        .map(|reply| format!("“{}”", sessions::question(reply)));
+    let doing = said
+        .or_else(|| session.and_then(|s| s.last_prompt.clone()))
         .or_else(|| session.and_then(|s| board.trace_title(s)))
         .or_else(|| {
             lane.title
@@ -656,6 +746,12 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
     lines.push(row("harness", plain(harness)));
     if let Some(ask) = session.and_then(|session| session.last_prompt.clone()) {
         lines.push(row("asked", plain(ask)));
+    }
+    if let Some(reply) = session.and_then(|session| session.last_reply.as_deref()) {
+        for (index, line) in reply.lines().enumerate() {
+            let label = if index == 0 { "said" } else { "" };
+            lines.push(row(label, plain(line.to_owned())));
+        }
     }
     // What it ran since it was asked: the evidence behind "done".
     if let Some(evidence) = session.map(|session| &session.evidence)
@@ -1190,6 +1286,28 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
             );
             return draw_prompt(board, frame, area, &prompt, warn, yes_no());
         }
+        Some(Pending::Talk(talk)) => {
+            let prompt = if talk.choosing {
+                format!(
+                    " answer {}: press its option (1-9, y, n, ⏎, ↑ ↓) · esc back",
+                    talk.name
+                )
+            } else {
+                // A long message shows its end, where you are typing.
+                let head = format!(" message {}: ", talk.name);
+                let tail = "▏  ⏎ send · esc cancel";
+                let room = (area.width as usize)
+                    .saturating_sub(head.chars().count() + tail.chars().count());
+                let typed: Vec<char> = talk.text.chars().collect();
+                let shown: String = typed[typed.len().saturating_sub(room)..].iter().collect();
+                format!("{head}{shown}{tail}")
+            };
+            frame.render_widget(
+                Paragraph::new(prompt).style(Style::new().fg(ACCENT).bold()),
+                area,
+            );
+            return;
+        }
         Some(Pending::Load(path)) => {
             let prompt = format!(" Building file to load: {path}▏  ⏎ load · esc cancel");
             frame.render_widget(
@@ -1298,9 +1416,22 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
     } else {
         None
     };
+    // A local session can be answered from here; one that waits says so.
+    let message = board
+        .selected_lane()
+        .filter(|lane| !lane.session.starts_with(MACHINE) && lane.live.is_some())
+        .map(|lane| {
+            let label = if lane.live.is_some_and(Status::waiting) {
+                "m answer"
+            } else {
+                "m message"
+            };
+            (label, Hit::Key('m'))
+        });
     let essentials = open
         .map(|label| (label, Hit::Open))
         .into_iter()
+        .chain(message)
         .chain([
             ("n new session", Hit::Key('n')),
             ("tab next waiting", Hit::Key('w')),

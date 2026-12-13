@@ -191,6 +191,7 @@ fn board(building: &Building) -> Board {
             cwd: Some(demo.folder.into()),
             title: Some(demo.prompt.into()),
             last_prompt: Some(demo.prompt.into()),
+            last_reply: None,
             modified: NOW - 30,
             project: crate::sessions::cursor_key(demo.folder),
             size: 0,

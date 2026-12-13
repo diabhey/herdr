@@ -145,6 +145,7 @@ fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
         cwd: Some(cwd.into()),
         title: Some(format!("title {id}")),
         last_prompt: None,
+        last_reply: None,
         modified,
         project: sessions::cursor_key(cwd),
         size: 1024,
@@ -1423,4 +1424,158 @@ fn unknown_building_keys_warn_without_blocking_launch() {
     assert!(board.building_trouble.is_none());
     assert!(render(&mut board, 120, 10).contains("ignored building keys"));
     assert_eq!(board.key(KeyCode::Char('n')), Outcome::Launch(0));
+}
+
+fn render_with_talk(board: &mut Board, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    term.draw(|frame| {
+        board.draw(frame, frame.area());
+        board.draw_talk(frame, frame.area());
+    })
+    .expect("draw board");
+    let buffer = term.backend().buffer().clone();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_waiting_session_is_shown_by_what_it_said_and_m_answers_it() {
+    let mut board = board();
+    let now = 100_000;
+    board.ingest(agents(vec![claude("c1", Status::Done, "/w")]), now);
+    let mut said = session(Provider::Claude, "c1", "/w", now - 10);
+    said.last_prompt = Some("fix the returns flow".into());
+    said.last_reply = Some(
+        "The labels come from one place.\nDo split shipments need their own return label?".into(),
+    );
+    board.set_catalog(vec![said]);
+    // Its row is its question, in its words, and the footer offers to answer.
+    let drawn = render(&mut board, 140, 24);
+    assert!(
+        drawn.contains("“Do split shipments need their own return label?”"),
+        "{drawn}"
+    );
+    assert!(drawn.contains("m answer"), "{drawn}");
+    // The card has both: what you asked and what it said.
+    assert!(drawn.contains("fix the returns flow"), "{drawn}");
+    assert!(drawn.contains("The labels come from one place."), "{drawn}");
+
+    let name = board.selected_lane().expect("selected").desk_name();
+    let target = claude("c1", Status::Done, "/w").target;
+    assert_eq!(board.key(KeyCode::Char('m')), Outcome::Stay);
+    assert!(board.editing(), "typing goes to the message");
+    assert!(board.choosing().is_none(), "this one takes text");
+    for c in "one eacj".chars() {
+        assert_eq!(board.key(KeyCode::Char(c)), Outcome::Stay);
+    }
+    board.key(KeyCode::Backspace);
+    board.paste("h, please\nand keep the old ones");
+    let drawn = render_with_talk(&mut board, 140, 24);
+    assert!(drawn.contains(&format!(" {name} said ")), "{drawn}");
+    assert!(
+        drawn.contains("Do split shipments need their own return label?"),
+        "{drawn}"
+    );
+    assert!(
+        drawn.contains(&format!(
+            "message {name}: one each, please and keep the old ones"
+        )),
+        "{drawn}"
+    );
+    assert_eq!(
+        board.key(KeyCode::Enter),
+        Outcome::Say {
+            target,
+            name,
+            text: "one each, please and keep the old ones".into(),
+        }
+    );
+    assert!(!board.editing());
+
+    // An empty message sends nothing, and Esc drops one half written.
+    board.key(KeyCode::Char('m'));
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
+    assert!(!board.editing());
+    board.key(KeyCode::Char('m'));
+    board.key(KeyCode::Char('q'));
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert!(!board.editing());
+
+    // Once you have said something back, its old words no longer stand in
+    // for it: the catalog drops them and the row is your prompt again.
+    let mut answered = session(Provider::Claude, "c1", "/w", now - 5);
+    answered.last_prompt = Some("one each, please".into());
+    board.set_catalog(vec![answered]);
+    let drawn = render(&mut board, 140, 24);
+    assert!(!drawn.contains("return label?”"), "{drawn}");
+    assert!(drawn.contains("one each, please"), "{drawn}");
+}
+
+#[test]
+fn a_session_asking_for_a_choice_takes_keys_until_it_carries_on() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let target = agent("a", Status::Blocked).target;
+    assert_eq!(board.key(KeyCode::Char('m')), Outcome::Stay);
+    assert_eq!(board.choosing(), Some(&target));
+    // Until its screen is read the box says so; then it shows the question.
+    let drawn = render_with_talk(&mut board, 120, 24);
+    assert!(drawn.contains("Reading its screen"), "{drawn}");
+    board.set_question(vec![
+        "Do you want to proceed?".into(),
+        "❯ 1. Yes".into(),
+        "2. No".into(),
+    ]);
+    let drawn = render_with_talk(&mut board, 120, 24);
+    assert!(drawn.contains(" asks "), "{drawn}");
+    assert!(drawn.contains("Do you want to proceed?"), "{drawn}");
+    assert!(drawn.contains("press its option"), "{drawn}");
+    // Your keys go to it.
+    assert_eq!(
+        board.key(KeyCode::Char('2')),
+        Outcome::Press(target.clone(), "2".into())
+    );
+    assert_eq!(
+        board.key(KeyCode::Down),
+        Outcome::Press(target.clone(), "down".into())
+    );
+    assert_eq!(
+        board.key(KeyCode::Enter),
+        Outcome::Press(target.clone(), "enter".into())
+    );
+    // A key it has no use for is not sent, and the message stays open.
+    assert_eq!(board.key(KeyCode::Char('/')), Outcome::Stay);
+    assert!(board.choosing().is_some());
+    // It carried on: the message closes and says so.
+    board.ingest(agents(vec![agent("a", Status::Working)]), 12);
+    assert!(board.choosing().is_none());
+    assert!(
+        board
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.ends_with("carried on.")),
+        "{:?}",
+        board.notice
+    );
+    // Esc leaves without sending anything.
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 14);
+    board.key(KeyCode::Char('m'));
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert!(board.choosing().is_none());
+    // A session whose pane closed mid-message ends the message too.
+    board.key(KeyCode::Char('m'));
+    assert!(board.choosing().is_some());
+    board.ingest(agents(Vec::new()), 16);
+    assert!(board.choosing().is_none());
+    // With no session selected there is nobody to message.
+    assert_eq!(board.key(KeyCode::Char('m')), Outcome::Stay);
+    assert!(!board.editing());
 }

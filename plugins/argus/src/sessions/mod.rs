@@ -53,6 +53,9 @@ pub struct Session {
     pub title: Option<String>,
     /// The most recent thing you asked, from the end of the transcript.
     pub last_prompt: Option<String>,
+    /// How its newest reply ends, when nothing was asked of it since: where
+    /// a question to you would be.
+    pub last_reply: Option<String>,
     /// Last write, seconds since the epoch.
     pub modified: i64,
     /// Cursor keys transcripts by a folder name derived from the cwd.
@@ -329,6 +332,31 @@ pub fn first_line(text: &str, max: usize) -> String {
     truncate(line, max)
 }
 
+/// The last few lines of a reply, each cut to `width`.
+pub fn closing_lines(text: &str, lines: usize, width: usize) -> String {
+    let mut kept: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(lines)
+        .map(|line| truncate(line, width))
+        .collect();
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// The one line of a reply to show where there is room for one: its last
+/// question, else its last line.
+pub fn question(reply: &str) -> &str {
+    reply
+        .lines()
+        .rev()
+        .find(|line| line.contains('?'))
+        .or_else(|| reply.lines().last())
+        .unwrap_or_default()
+}
+
 /// `1 session`, `3 sessions`.
 pub fn plural(count: usize) -> String {
     if count == 1 {
@@ -391,6 +419,7 @@ mod tests {
             cwd: Some(cwd.into()),
             title: None,
             last_prompt: None,
+            last_reply: None,
             modified,
             project: cursor_key(cwd),
             size: 0,

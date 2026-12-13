@@ -234,9 +234,9 @@ Three things keep their own colours because the colour carries the meaning: the 
 
 The list is hidden until you press `l`. It groups sessions by floor, the top floor first. Inside a floor the session that needs you most comes first: a question or a knock at the door, then done with output you haven't read, then working, then idle. Until you move the selection it follows the session that has waited longest, so opening argus and pressing Enter takes you to it.
 
-Each row is the name under the desk, then, dimmed, the last thing you asked the session. The name is the tab's when you named the tab, else the workspace's, else the folder's. On the right are the facts that matter before the state: `▤ inside` when the session holds server-room access, how many agents it has at work, once it is done its checks, and what it spent today. The header says what the building spent today and each floor's heading says what that floor spent.
+Each row is the name under the desk, then, dimmed, the last thing you asked the session. A session that waits on you shows what it said instead, in quotes: its last question, or the last line of its reply. The name is the tab's when you named the tab, else the workspace's, else the folder's. On the right are the facts that matter before the state: `▤ inside` when the session holds server-room access, how many agents it has at work, once it is done its checks, and what it spent today. The header says what the building spent today and each floor's heading says what that floor spent.
 
-Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, the checks it ran, what it spent today and over the last 365 days, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
+Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, how its last reply ended, the checks it ran, what it spent today and over the last 365 days, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
 
 Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks.
 
@@ -249,6 +249,7 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | `j` `k` / wheel | Select the next floor or session in list order. With the list open the arrows do this too |
 | `z` | Open the floor, or go back to the building |
 | `i` / `Enter` / click a selected row | Inspect: go to the session's terminal |
+| `m` | Message the session from the office: type an answer, or press an option when it shows a choice |
 | `n` | New session on this floor |
 | `Tab` / `w` | Next session waiting on you |
 | `y` `x` | Let the session into the server room, or refuse it. `x` also takes back an answer |
@@ -268,6 +269,17 @@ Sessions on your saved SSH machines get a section per machine, but only while th
 | `Ctrl+C` | Close the office. Sessions keep running |
 
 Pause works with harnesses that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
+
+### Answer from the office
+
+You don't have to open a session's terminal to answer it. Select the session and press `m`.
+
+- **It asked in words.** A box shows how its last reply ended, and the line under the building takes your answer. `Enter` sends it to the session as if you had typed it there. `Esc` drops it.
+- **It shows a choice,** such as an approval with numbered options. The box shows the question as it is on the session's screen, and your next key goes straight to it: a digit or a letter, `Enter`, `Tab` or the arrows. `Esc` leaves without sending anything. The box closes when the session carries on.
+
+The same key messages a session that is working or idle, so you can steer one without leaving the building. Messages go to sessions on this machine. For a session on another machine, `Enter` attaches to its terminal.
+
+Argus reads what a session said from its transcript and what a choice says from the bottom of its screen. It sends your answer through herdr and types nothing else.
 
 ### Start a session
 

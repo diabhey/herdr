@@ -184,6 +184,7 @@ mod tests {
             cwd: Some("/w".into()),
             title: None,
             last_prompt: None,
+            last_reply: None,
             modified: 0,
             project: String::new(),
             size: 0,

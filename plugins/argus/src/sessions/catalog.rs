@@ -168,6 +168,7 @@ fn summarise(
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     let mut tail_meta = Meta::default();
     let mut last_prompt = None;
+    let mut last_reply = None;
     let mut evidence = Evidence::default();
     // Long tool output can bury the last prompt, so look further back until
     // one turns up. The title only needs the first, nearest window.
@@ -177,11 +178,21 @@ fn summarise(
         // The widest window read is the one that reaches the last ask, so its
         // evidence is the one that counts.
         evidence = Evidence::default();
+        last_reply = None;
         for line in lines(path, len.saturating_sub(window), window) {
             let mut events = Vec::new();
             parser.line(&line, &mut meta, &mut events);
             for event in &events {
                 evidence.observe_with(event, checks);
+                // What it said last stands until you say something back.
+                match event.kind {
+                    Kind::Prompt => last_reply = None,
+                    Kind::Reply if event.actor.is_none() => {
+                        last_reply = Some(super::closing_lines(&event.text, 3, 400))
+                            .filter(|reply| !reply.is_empty());
+                    }
+                    _ => {}
+                }
             }
             if let Some(prompt) = events
                 .iter()
@@ -211,6 +222,7 @@ fn summarise(
         cwd,
         title: meta.title.or(first_prompt.clone()),
         last_prompt: last_prompt.or(first_prompt.filter(|p| says_something(p))),
+        last_reply,
         modified,
         project,
         size: 0,
@@ -300,6 +312,61 @@ mod tests {
         );
         assert!(says_something("how to test"));
         assert!(!says_something("yes"));
+    }
+
+    #[test]
+    fn what_it_said_last_stands_until_you_say_something_back() {
+        let path = std::env::temp_dir().join(format!("argus-reply-{}.jsonl", std::process::id()));
+        let user = |text: &str| {
+            format!("{{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{{\"content\":{text:?}}}}}\n")
+        };
+        let assistant = |text: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"cwd\":\"/w\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{text:?}}}]}}}}\n"
+            )
+        };
+        let asked = [
+            user("fix the returns flow"),
+            assistant("Looking at the label code."),
+            assistant("The labels come from one place.\n\nDo split shipments need their own return label?"),
+        ]
+        .concat();
+        std::fs::write(&path, &asked).expect("write");
+        let session = summarise(Provider::Claude, &path, String::new(), 0, &[]);
+        assert_eq!(
+            session.last_reply.as_deref(),
+            Some(
+                "The labels come from one place.\nDo split shipments need their own return label?"
+            )
+        );
+        assert_eq!(
+            crate::sessions::question(session.last_reply.as_deref().unwrap_or_default()),
+            "Do split shipments need their own return label?"
+        );
+        // Answered: the question no longer stands.
+        std::fs::write(&path, format!("{asked}{}", user("one each"))).expect("write");
+        let session = summarise(Provider::Claude, &path, String::new(), 0, &[]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(session.last_reply, None);
+        assert_eq!(session.last_prompt.as_deref(), Some("one each"));
+        // Only the end of a long reply is kept, and a reply with no question
+        // is shown by its last line.
+        let long = "one\n\ntwo\nthree\nfour";
+        assert_eq!(
+            crate::sessions::closing_lines(long, 3, 400),
+            "two\nthree\nfour"
+        );
+        assert_eq!(
+            crate::sessions::closing_lines("abcdefgh", 3, 4)
+                .chars()
+                .count(),
+            4
+        );
+        assert_eq!(
+            crate::sessions::question("Done.\nAll tests pass."),
+            "All tests pass."
+        );
+        assert_eq!(crate::sessions::question(""), "");
     }
 
     #[test]

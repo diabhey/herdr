@@ -418,6 +418,36 @@ impl Machine {
 
 #[cfg(test)]
 #[test]
+fn a_question_is_read_off_the_end_of_a_screen_without_its_frame() {
+    let screen = "\
+some earlier output
+╭──────────────────────────────╮
+│ Bash command                 │
+│                              │
+│   docker compose up -d       │
+│ Do you want to proceed?      │
+│ ❯ 1. Yes                     │
+│   2. No                      │
+╰──────────────────────────────╯
+";
+    assert_eq!(
+        question_lines(screen, 4),
+        [
+            "docker compose up -d",
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "2. No"
+        ]
+    );
+    assert_eq!(question_lines(screen, 50).len(), 6);
+    assert!(question_lines("\n  \n", 5).is_empty());
+    // An answer that starts with a dash is still text, not an option.
+    assert_eq!(as_text("-1 is fine"), " -1 is fine");
+    assert_eq!(as_text("one each"), "one each");
+}
+
+#[cfg(test)]
+#[test]
 fn attach_uses_saved_profile_and_terminal_without_takeover() {
     let mut machine = Machine {
         target: "devbox".into(),
@@ -454,6 +484,94 @@ fn check_target(target: &AgentTarget) -> anyhow::Result<()> {
     current.machine.clone_from(&target.machine);
     anyhow::ensure!(&current == target, "the selected agent pane changed");
     Ok(())
+}
+
+/// Text as an argument herdr takes for text: a leading dash would be read as
+/// an option, so it gets a space in front.
+fn as_text(text: &str) -> String {
+    if text.starts_with('-') {
+        format!(" {text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Type `text` into a session and submit it, as you would in its terminal.
+pub fn say(target: &AgentTarget, text: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        target.machine.is_none(),
+        "messages go to sessions on this machine"
+    );
+    check_target(target)?;
+    let text = as_text(text);
+    // herdr's own way in pastes the text and submits it as one piece. It
+    // wants the agent's process in front. A pane herdr knows only by what was
+    // reported to it takes the text typed, then Enter.
+    match call(None, &["agent", "prompt", &target.pane_id, &text]) {
+        Ok(_) => Ok(()),
+        Err(error) if format!("{error:#}").contains("agent_not_ready") => {
+            run(None, &["pane", "send-text", &target.pane_id, &text])?;
+            run(None, &["pane", "send-keys", &target.pane_id, "enter"]).map(|_| ())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Press a key in a session's terminal: an option of the question it shows.
+pub fn press(target: &AgentTarget, key: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        target.machine.is_none(),
+        "messages go to sessions on this machine"
+    );
+    check_target(target)?;
+    run(None, &["pane", "send-keys", &target.pane_id, key]).map(|_| ())
+}
+
+/// The bottom of a session's screen as text: the question it is showing.
+pub fn screen(target: &AgentTarget) -> anyhow::Result<String> {
+    let text = run(
+        None,
+        &[
+            "agent",
+            "read",
+            &target.pane_id,
+            "--source",
+            "detection",
+            "--format",
+            "text",
+        ],
+    )?;
+    Ok(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// What a screen is asking: its last lines without the frame around them.
+pub fn question_lines(screen: &str, most: usize) -> Vec<String> {
+    let frame = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '│' | '┃'
+                    | '║'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '─'
+                    | '━'
+                    | '═'
+            )
+    };
+    let mut lines: Vec<String> = screen
+        .lines()
+        .map(|line| line.trim_matches(frame).to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let from = lines.len().saturating_sub(most);
+    lines.split_off(from)
 }
 
 pub fn pause(target: &AgentTarget) -> anyhow::Result<()> {

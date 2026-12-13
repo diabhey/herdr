@@ -127,6 +127,7 @@ mod tests {
             cwd: None,
             title: None,
             last_prompt: None,
+            last_reply: None,
             modified: 0,
             project: String::new(),
             size: 0,

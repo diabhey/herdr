@@ -112,6 +112,7 @@ pub fn draw_office(
                 .areas(area);
         draw_building(frame, picture, office, board, room, made, now);
         board.draw_strip(frame, strip);
+        board.draw_talk(frame, area);
         return;
     }
     let side = if board.shows_transcripts() {
@@ -136,6 +137,7 @@ pub fn draw_office(
         draw_building(frame, left, office, board, room, made, now);
     }
     board.draw(frame, right);
+    board.draw_talk(frame, area);
 }
 
 pub(super) fn move_visitor(office: &mut Office, board: &mut Board, key: KeyEvent) -> bool {
@@ -220,6 +222,8 @@ struct App {
     sidebar_cents: Option<(u64, u64)>,
     /// The last failure to write that figure, so it is only said once.
     sidebar_trouble: Option<String>,
+    /// When to read the screen of the session being answered again.
+    question_due: Option<Instant>,
     quit: bool,
 }
 
@@ -463,6 +467,10 @@ impl App {
                     }
                 }
                 let outcome = self.board.key(key.code);
+                // A question with choices is read off the session's screen.
+                if self.board.choosing().is_some() && self.question_due.is_none() {
+                    self.question_due = Some(Instant::now());
+                }
                 self.apply(term, outcome)
             }
             Screen::Docker => {
@@ -709,9 +717,25 @@ impl App {
         changed
     }
 
+    /// Read what the session being answered shows, when it asks for a choice.
+    /// Returns whether there was a screen to read.
+    fn read_question(&mut self) -> bool {
+        self.question_due = None;
+        let Some(target) = self.board.choosing().cloned() else {
+            return false;
+        };
+        let lines = match herdr::screen(&target) {
+            Ok(screen) => herdr::question_lines(&screen, 12),
+            Err(error) => vec![format!("Its screen can't be read. {error:#}")],
+        };
+        self.board.set_question(lines);
+        true
+    }
+
     /// Once a second: the door, the building file, and what the pollers need.
     fn second(&mut self, now: i64) {
         self.board.tick(now);
+        self.read_question();
         self.board.set_door(self.door.snapshot(now));
         if now % 2 == 0
             && let Some((building, trouble)) = self.watch.poll()
@@ -986,6 +1010,20 @@ impl App {
                 });
                 board.set_door(self.door.snapshot(now));
             }
+            Outcome::Say { target, name, text } => {
+                board.notice = Some(match herdr::say(&target, &text) {
+                    Ok(()) => format!("Sent to {name}."),
+                    Err(error) => format!("Not sent to {name}. {error:#}"),
+                });
+            }
+            Outcome::Press(target, key) => match herdr::press(&target, &key) {
+                // Its screen changes in a moment: look again then.
+                Ok(()) => self.question_due = Some(Instant::now() + Duration::from_millis(300)),
+                Err(error) => {
+                    board.end_talk();
+                    board.notice = Some(format!("Not sent. {error:#}"));
+                }
+            },
             Outcome::Load(path) => {
                 match building::point_at(&self.config_dir, &paths::expand(&path)) {
                     // The watch sees the new pointer and loads it.
@@ -1286,6 +1324,7 @@ pub(super) fn run(
         keeps_ledger: keeps_ledger.clone(),
         sidebar_cents: None,
         sidebar_trouble: None,
+        question_due: None,
         quit: false,
     };
     app.refresh_books();
@@ -1328,6 +1367,9 @@ pub(super) fn run(
                 }
             }
             redraw |= app.receive(&updates);
+            if app.question_due.is_some_and(|due| Instant::now() >= due) {
+                redraw |= app.read_question();
+            }
             app.sync_trace();
             redraw |= app.workspace.docker.tick(app.screen == Screen::Docker);
             if now() != second {

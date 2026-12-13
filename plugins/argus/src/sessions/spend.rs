@@ -974,6 +974,7 @@ pub mod tests {
             cwd: Some("/w/shop".into()),
             title: Some("Fix the returns flow".into()),
             last_prompt: None,
+            last_reply: None,
             modified,
             project: String::new(),
             size: 0,

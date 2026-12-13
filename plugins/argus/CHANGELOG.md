@@ -1,5 +1,10 @@
 # Argus changes
 
+## 0.9.0
+
+- Answer a session from the office with `m`. Type a reply, or press an option when the session shows a choice. Its question stays in view while you answer.
+- A session that waits on you is listed by what it said, in its words. Before, the list showed what you had asked it.
+
 ## 0.8.0
 
 - Walk between desks with Shift and the arrow keys. Use the stairs or the lift to visit another floor.

@@ -367,6 +367,14 @@ pub enum Outcome {
     Door(Answer),
     /// Point the office at this building file.
     Load(String),
+    /// Send this text to a session as if typed in its terminal.
+    Say {
+        target: AgentTarget,
+        name: String,
+        text: String,
+    },
+    /// Press this key in a session's terminal.
+    Press(AgentTarget, String),
 }
 
 /// Something waiting for `y`, or for a choice.
@@ -386,6 +394,21 @@ pub enum Pending {
     },
     /// Typing the path of a building file to load.
     Load(String),
+    /// Answering a session from the office.
+    Talk(Talk),
+}
+
+/// A message to a session, written in the office with what it said in view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Talk {
+    pub target: AgentTarget,
+    /// The name under its desk.
+    pub name: String,
+    /// It shows a question with choices: keys go straight to it.
+    pub choosing: bool,
+    /// What it said last, or what its screen shows.
+    pub lines: Vec<String>,
+    pub text: String,
 }
 
 /// The list's selection.
@@ -811,6 +834,28 @@ impl Board {
             self.pending = None;
             self.notice = Some("Cancelled. The selection is no longer available.".into());
         }
+        // A message stays with its session whatever the selection does. It
+        // ends when the session goes, or stops asking for a choice.
+        let over = match &self.pending {
+            Some(Pending::Talk(talk)) => {
+                let lane = self.lanes.iter().find(|lane| {
+                    self.agent_of(lane)
+                        .is_some_and(|agent| agent.target == talk.target)
+                });
+                match lane {
+                    None => Some(format!("{} is gone.", talk.name)),
+                    Some(lane) if talk.choosing && lane.live != Some(Status::Blocked) => {
+                        Some(format!("{} carried on.", talk.name))
+                    }
+                    Some(_) => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(notice) = over {
+            self.pending = None;
+            self.notice = Some(notice);
+        }
         let wanted = self.wanted_session();
         self.trace.open(wanted);
     }
@@ -1042,6 +1087,11 @@ impl Board {
         view::draw_strip(self, frame, area);
     }
 
+    /// What the session being answered said, over the bottom of the office.
+    pub fn draw_talk(&self, frame: &mut Frame, area: Rect) {
+        view::draw_talk(self, frame, area);
+    }
+
     pub fn floor_is_selected(&self, floor: usize) -> bool {
         self.selected == Some(Selected::Floor(floor))
     }
@@ -1139,7 +1189,65 @@ impl Board {
 
     /// Typing goes to a text field, not to shortcuts.
     pub fn editing(&self) -> bool {
-        self.trace.searching || matches!(self.pending, Some(Pending::Load(_)))
+        self.trace.searching || matches!(self.pending, Some(Pending::Load(_) | Pending::Talk(_)))
+    }
+
+    /// The session being answered, when its question is one of choices: the
+    /// app reads its screen for it.
+    pub fn choosing(&self) -> Option<&AgentTarget> {
+        match &self.pending {
+            Some(Pending::Talk(talk)) if talk.choosing => Some(&talk.target),
+            _ => None,
+        }
+    }
+
+    /// Stop answering, when the session can't be reached.
+    pub fn end_talk(&mut self) {
+        if matches!(self.pending, Some(Pending::Talk(_))) {
+            self.pending = None;
+        }
+    }
+
+    /// What the screen of the session being answered shows now.
+    pub fn set_question(&mut self, lines: Vec<String>) {
+        if let Some(Pending::Talk(talk)) = &mut self.pending {
+            talk.lines = lines;
+        }
+    }
+
+    /// Start a message to the selected session.
+    fn talk(&mut self) {
+        let Some(lane) = self.selected_lane() else {
+            self.notice = Some("Select a session to message it.".into());
+            return;
+        };
+        if lane.session.starts_with(MACHINE) {
+            self.notice =
+                Some("Messages go to sessions on this machine. Enter attaches to this one.".into());
+            return;
+        }
+        let Some(agent) = self.agent_of(lane) else {
+            self.notice = Some("That session's pane is closed.".into());
+            return;
+        };
+        // Blocked is a question with choices on its screen. Anything else
+        // takes a line of text.
+        let choosing = lane.live == Some(Status::Blocked);
+        let lines = if choosing {
+            Vec::new()
+        } else {
+            self.session_for(lane)
+                .and_then(|session| session.last_reply.as_deref())
+                .map(|reply| reply.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        self.pending = Some(Pending::Talk(Talk {
+            target: agent.target.clone(),
+            name: lane.desk_name(),
+            choosing,
+            lines,
+            text: String::new(),
+        }));
     }
 
     /// Text pasted while a field is open.
@@ -1147,6 +1255,12 @@ impl Board {
         let line = text.lines().next().unwrap_or_default().trim();
         if let Some(Pending::Load(path)) = &mut self.pending {
             path.push_str(line);
+        } else if let Some(Pending::Talk(talk)) = &mut self.pending {
+            if !talk.choosing {
+                // A pasted answer keeps its words; its line breaks become spaces.
+                let pasted: Vec<&str> = text.lines().map(str::trim).collect();
+                talk.text.push_str(pasted.join(" ").trim());
+            }
         } else if self.trace.searching {
             self.trace.search.push_str(line);
         }
@@ -1280,7 +1394,7 @@ impl Board {
             Some(Pending::Close { target, .. }) => Outcome::Delete(target, None),
             Some(Pending::Trash(session)) => Outcome::Trash(vec![session]),
             Some(Pending::Cleanup { sessions, .. }) => Outcome::Trash(sessions),
-            Some(keep @ (Pending::Choose | Pending::Load(_))) => {
+            Some(keep @ (Pending::Choose | Pending::Load(_) | Pending::Talk(_))) => {
                 self.pending = Some(keep);
                 Outcome::Stay
             }
@@ -1462,6 +1576,41 @@ impl Board {
             self.trace.scroll = 0;
             return Outcome::Stay;
         }
+        if let Some(Pending::Talk(talk)) = &mut self.pending {
+            if talk.choosing {
+                // The question is on its screen: your key goes to it.
+                let key = match code {
+                    KeyCode::Esc => {
+                        self.pending = None;
+                        return Outcome::Stay;
+                    }
+                    KeyCode::Char(c) if c.is_ascii_alphanumeric() => c.to_string(),
+                    KeyCode::Enter => "enter".into(),
+                    KeyCode::Up => "up".into(),
+                    KeyCode::Down => "down".into(),
+                    KeyCode::Tab => "tab".into(),
+                    _ => return Outcome::Stay,
+                };
+                return Outcome::Press(talk.target.clone(), key);
+            }
+            match code {
+                KeyCode::Enter => {
+                    let text = talk.text.trim().to_owned();
+                    let (target, name) = (talk.target.clone(), talk.name.clone());
+                    self.pending = None;
+                    if !text.is_empty() {
+                        return Outcome::Say { target, name, text };
+                    }
+                }
+                KeyCode::Esc => self.pending = None,
+                KeyCode::Backspace => {
+                    talk.text.pop();
+                }
+                KeyCode::Char(c) => talk.text.push(c),
+                _ => {}
+            }
+            return Outcome::Stay;
+        }
         if let Some(Pending::Load(path)) = &mut self.pending {
             match code {
                 KeyCode::Enter => {
@@ -1549,6 +1698,7 @@ impl Board {
             KeyCode::Char('l') => self.show_list = !self.show_list,
             KeyCode::Char('X') => self.pending = Some(Pending::Choose),
             KeyCode::Char('L') => self.pending = Some(Pending::Load(String::new())),
+            KeyCode::Char('m') => self.talk(),
             KeyCode::Char('f') => {
                 self.trace.filter = self.trace.filter.next();
                 self.trace.scroll = 0;
