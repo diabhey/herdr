@@ -224,6 +224,8 @@ struct App {
     sidebar_trouble: Option<String>,
     /// When to read the screen of the session being answered again.
     question_due: Option<Instant>,
+    /// Review teams: those at work and the last few that are over.
+    reviews: Vec<reviews::Run>,
     quit: bool,
 }
 
@@ -687,6 +689,9 @@ impl App {
             self.board.notice = Some(format!("Cannot set up the server room. {error:#}"));
             return;
         }
+        if let Some(team) = request.team {
+            return self.start_review(request, team);
+        }
         let state_dir = self.state_dir.clone();
         let updates = self.updates.clone();
         std::thread::spawn(move || {
@@ -694,6 +699,202 @@ impl App {
                 begin(&request, &building, &shims, &state_dir).map_err(|err| format!("{err:#}"));
             let _ = updates.send(Update::Started(result));
         });
+    }
+
+    /// Start a review by a team: its reviewers now, one after another so
+    /// they land in the same space, and its lead when they have reported.
+    fn start_review(&mut self, request: office::launch::Request, team: usize) {
+        let building = self.board.building.clone();
+        let (Some(team), Some(floor), Some(harness)) = (
+            building.teams.get(team).cloned(),
+            building.floors.get(request.floor),
+            building.harnesses.get(request.harness),
+        ) else {
+            self.board.notice = Some("That team, floor or harness is gone.".into());
+            return;
+        };
+        if self.pin.is_none() {
+            self.board.notice = Some(
+                "Start a review team from the office itself, not the popup: the office is what starts the lead."
+                    .into(),
+            );
+            return;
+        }
+        let at = now();
+        let run = reviews::Run::new(
+            format!("{at}-{}", self.reviews.len()),
+            &team,
+            &request.folder.to_string_lossy(),
+            &floor.id,
+            &harness.id,
+            &request.task,
+            &self.socket,
+            at,
+        );
+        self.board.notice = Some(format!(
+            "Starting the {} of {}…",
+            run.title.to_lowercase(),
+            run.subject
+        ));
+        let id = run.id.clone();
+        self.reviews.push(run);
+        reviews::save(&self.state_dir, &self.reviews);
+        let (shims, state_dir, updates) = (
+            self.door.bin(),
+            self.state_dir.clone(),
+            self.updates.clone(),
+        );
+        std::thread::spawn(move || {
+            for role in &team.reviewers {
+                let task = team.brief(role, &request.task);
+                let spec = Spec {
+                    floor: request.floor,
+                    folder: &request.folder,
+                    harness: request.harness,
+                    persona: Some(&team.charter),
+                    tab: Some(&role.id),
+                    task: &task,
+                };
+                let result = begin_with(&spec, &building, &shims, &state_dir)
+                    .map_err(|err| format!("{err:#}"));
+                let update = Update::Member {
+                    run: id.clone(),
+                    role: role.id.clone(),
+                    result,
+                };
+                if updates.send(update).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Start a review's lead, with the reports it is to merge as its task.
+    fn start_lead(&mut self, id: &str, task: String) {
+        let building = self.board.building.clone();
+        let Some(run) = self.reviews.iter_mut().find(|run| run.id == id) else {
+            return;
+        };
+        // The building may have changed since the review began.
+        let team = building.team(&run.team).cloned().or_else(|| {
+            building::defaults::teams()
+                .into_iter()
+                .find(|team| team.id == run.team)
+        });
+        let floor = building
+            .floors
+            .iter()
+            .position(|floor| floor.id == run.floor);
+        let harness = building
+            .harnesses
+            .iter()
+            .position(|harness| harness.id == run.harness);
+        let (Some(team), Some(floor), Some(harness)) = (team, floor, harness) else {
+            // The next look ends the run and says this.
+            if let Some(lead) = run.member_mut("lead") {
+                lead.state = reviews::State::Gone;
+            }
+            run.trouble = Some("Its team, floor or harness left the building file.".into());
+            return;
+        };
+        let (folder, id) = (PathBuf::from(&run.folder), id.to_owned());
+        let (shims, state_dir, updates) = (
+            self.door.bin(),
+            self.state_dir.clone(),
+            self.updates.clone(),
+        );
+        std::thread::spawn(move || {
+            let spec = Spec {
+                floor,
+                folder: &folder,
+                harness,
+                persona: Some(&team.charter),
+                tab: Some("lead"),
+                task: &task,
+            };
+            let result =
+                begin_with(&spec, &building, &shims, &state_dir).map_err(|err| format!("{err:#}"));
+            let _ = updates.send(Update::Member {
+                run: id,
+                role: "lead".into(),
+                result,
+            });
+        });
+    }
+
+    /// Keep a review's merged report where it can be found again.
+    fn keep_report(&mut self, id: &str, report: &str, at: i64) {
+        let Some(run) = self.reviews.iter().find(|run| run.id == id) else {
+            return;
+        };
+        let path = reviews::report_path(&self.state_dir, run, &sessions::local_day(at).0);
+        let text = format!("# {}\n\n{}\n\n{report}\n", run.name(), run.task);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text));
+        if let Err(error) = written {
+            self.board.notice = Some(format!(
+                "{} is ready, but its report could not be saved. {error}",
+                run.name()
+            ));
+        }
+    }
+
+    /// Look at the review teams at work and do what follows: say how far
+    /// along they are, start a lead, keep a finished report. Only the
+    /// pinned office does this, so a lead is started once.
+    fn step_reviews(&mut self, at: i64) {
+        // Another office is running them: show what it wrote down. An
+        // office that takes over then starts from the record as it stands,
+        // and can't start a lead the first one already started.
+        if self.pin.is_none() {
+            self.reviews = reviews::load(&self.state_dir);
+        }
+        if self.pin.is_some() {
+            let mut todo = Vec::new();
+            let mut changed = false;
+            for run in &mut self.reviews {
+                if !run.active() || run.socket != self.socket {
+                    continue;
+                }
+                let before = run.clone();
+                let board = &self.board;
+                let mut effects = run.step(at, &mut |member| see(board, member));
+                if run.active()
+                    && !run.unnamed
+                    && effects.is_empty()
+                    && let Some(role) = unnamed(board, run, at)
+                {
+                    run.unnamed = true;
+                    effects.push(reviews::Effect::Say(format!(
+                        "{}: {role} has stopped, but the office can't tell which transcript is its own, so its report can't be read. Check herdr's Claude integration for that account: herdr integration status.",
+                        run.name()
+                    )));
+                }
+                changed |= *run != before;
+                todo.push((run.id.clone(), effects));
+            }
+            for (id, effects) in todo {
+                for effect in effects {
+                    match effect {
+                        reviews::Effect::Say(text) => self.board.notice = Some(text),
+                        reviews::Effect::StartLead(task) => self.start_lead(&id, task),
+                        reviews::Effect::Save(report) => self.keep_report(&id, &report, at),
+                    }
+                }
+            }
+            if changed {
+                reviews::save(&self.state_dir, &self.reviews);
+            }
+        }
+        self.board.set_reviews(
+            self.reviews
+                .iter()
+                .filter(|run| run.socket == self.socket)
+                .filter_map(reviews::Run::progress)
+                .collect(),
+        );
     }
 
     /// The launcher asks a running argus for a screen through a file, since
@@ -736,6 +937,7 @@ impl App {
     fn second(&mut self, now: i64) {
         self.board.tick(now);
         self.read_question();
+        self.step_reviews(now);
         self.board.set_door(self.door.snapshot(now));
         if now % 2 == 0
             && let Some((building, trouble)) = self.watch.poll()
@@ -1084,6 +1286,45 @@ impl App {
                 Update::Started(Err(why)) => {
                     self.board.notice = Some(format!("Could not start the session. {why}"));
                 }
+                Update::Member { run, role, result } => {
+                    let Some(review) = self.reviews.iter_mut().find(|review| review.id == run)
+                    else {
+                        continue;
+                    };
+                    let name = review.name();
+                    match result {
+                        Ok(begun) => {
+                            self.started
+                                .insert(gate::key(&self.socket, &begun.pane_id), begun.started);
+                            save_started(&self.state_dir, &self.started);
+                            self.board.set_started(self.started.clone());
+                            if let Some(member) = review.member_mut(&role) {
+                                member.pane = Some(begun.pane_id);
+                                member.started = now();
+                            }
+                            // The last reviewer is in: say the team is at work.
+                            let seated = review.reviewers.iter().all(|member| {
+                                member.pane.is_some() || member.state == reviews::State::Gone
+                            });
+                            if role != "lead" && seated {
+                                self.board.notice = Some(format!(
+                                    "{name}: {} reviewers at work. The lead starts when they are done.",
+                                    reviews::count(review.reviewers.len())
+                                ));
+                            }
+                        }
+                        Err(why) => {
+                            if let Some(member) = review.member_mut(&role) {
+                                member.state = reviews::State::Gone;
+                            }
+                            let said = format!("Could not start {role}. {why}");
+                            self.board.notice = Some(format!("{name}: {said}"));
+                            review.trouble = Some(said);
+                        }
+                    }
+                    reviews::save(&self.state_dir, &self.reviews);
+                    changed = true;
+                }
                 Update::Started(Ok(begun)) => {
                     self.started
                         .insert(gate::key(&self.socket, &begun.pane_id), begun.started);
@@ -1112,6 +1353,56 @@ impl App {
             let _ = self.trace_requests.send(self.board.trace.session.clone());
         }
     }
+}
+
+/// What the office sees of a review team's member: gone, still at it, or
+/// done with a report. A turn that ended on a question is not a report: the
+/// session shows as waiting, and you can answer it.
+fn see(board: &Board, member: &reviews::Member) -> reviews::Seen {
+    use board::model::Status;
+    let Some((status, session)) = member.pane.as_deref().and_then(|pane| board.at_desk(pane))
+    else {
+        return reviews::Seen::Missing;
+    };
+    // How its last reply ends is on record already, so a session that is
+    // waiting on an answer costs nothing to look at. The whole reply is
+    // read once, when it ends like a report.
+    if matches!(status, Status::Done | Status::Idle)
+        && let Some(session) = session
+        && session
+            .last_reply
+            .as_deref()
+            .is_some_and(reviews::is_report)
+        && let Some(reply) = sessions::catalog::final_reply(session.provider, &session.path)
+        && reviews::is_report(&reply)
+    {
+        return reviews::Seen::Reported(reply);
+    }
+    reviews::Seen::Busy
+}
+
+/// How long a member may sit finished with no transcript to its name before
+/// the office says its report can't be read.
+const UNNAMED_SECONDS: i64 = 45;
+
+/// A member that has stopped working while herdr names no transcript for
+/// it: its report can't be told from another session's in the same folder.
+fn unnamed(board: &Board, run: &reviews::Run, at: i64) -> Option<String> {
+    use board::model::Status;
+    run.reviewers
+        .iter()
+        .chain(&run.lead)
+        .filter(|member| at - member.started > UNNAMED_SECONDS)
+        .find(|member| {
+            matches!(
+                member.pane.as_deref().and_then(|pane| board.at_desk(pane)),
+                Some((Status::Done | Status::Idle, None))
+            ) && matches!(
+                member.state,
+                reviews::State::Starting | reviews::State::AtWork
+            )
+        })
+        .map(|member| member.role.clone())
 }
 
 /// The pane and tab the office key was last pressed in, written by
@@ -1280,6 +1571,7 @@ pub(super) fn run(
     let pin = if popup { None } else { Pin::take(&state_dir)? };
     let (watch, building, trouble) = building::Watch::new(config_dir.clone());
     let started = load_started(&state_dir);
+    let runs = reviews::load(&state_dir);
     let mut board = Board::new(journal.is_some(), socket.clone(), building.clone());
     board.home = !popup && std::env::var_os("HERDR_PANE_ID").is_some();
     board.building_trouble = trouble.clone();
@@ -1325,6 +1617,7 @@ pub(super) fn run(
         sidebar_cents: None,
         sidebar_trouble: None,
         question_due: None,
+        reviews: runs,
         quit: false,
     };
     app.refresh_books();

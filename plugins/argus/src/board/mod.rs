@@ -497,6 +497,8 @@ pub struct Board {
     show_list: bool,
     /// Transcripts on disk, newest first.
     catalog: Vec<Session>,
+    /// Review teams at work, as the header says them.
+    reviews: Vec<String>,
     pub trace: Trace,
     /// The agents each session has started, by transcript.
     teams: HashMap<PathBuf, Team>,
@@ -537,6 +539,7 @@ impl Board {
             show_keys: false,
             show_list: false,
             catalog: Vec::new(),
+            reviews: Vec::new(),
             trace: Trace::default(),
             teams: HashMap::new(),
             books: None,
@@ -1313,11 +1316,43 @@ impl Board {
     fn persona_of(&self, lane: &Lane) -> Option<String> {
         let started = self.started.get(&gate::key(&lane.session, &lane.pane_id))?;
         let id = started.persona.as_deref()?;
+        // A member of a review team was started with the team's charter.
         Some(
             self.building
                 .persona(id)
-                .map_or_else(|| id.to_owned(), |persona| persona.name.clone()),
+                .map(|persona| persona.name.clone())
+                .or_else(|| self.building.team(id).map(|team| team.title.clone()))
+                .unwrap_or_else(|| id.to_owned()),
         )
+    }
+
+    /// A session at its desk on this machine, by pane: what it is doing, and
+    /// its transcript when herdr says which one it writes. A transcript
+    /// guessed from the folder would not do: a team shares one folder.
+    pub fn at_desk(&self, pane_id: &str) -> Option<(Status, Option<&Session>)> {
+        let lane = self
+            .lanes
+            .iter()
+            .find(|lane| lane.session == self.session && lane.pane_id == pane_id)?;
+        let status = lane.live?;
+        let agent = self.agent_of(lane)?;
+        let session = provider_of(agent).and_then(|provider| {
+            let id = agent
+                .target
+                .agent_session
+                .as_ref()
+                .filter(|value| value["kind"] == "id")
+                .and_then(|value| value["value"].as_str())?;
+            self.catalog
+                .iter()
+                .find(|session| session.provider == provider && session.id == id)
+        });
+        Some((status, session))
+    }
+
+    /// The review teams at work, for the header: `security review of storefront 2/3`.
+    pub fn set_reviews(&mut self, reviews: Vec<String>) {
+        self.reviews = reviews;
     }
 
     /// Folders the new-session dialog offers first: the selected session's,

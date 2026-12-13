@@ -53,6 +53,12 @@ pub(super) enum Update {
     Remote(String, Result<(Vec<Agent>, Option<Labels>), String>),
     /// A session the launcher asked for has started, or couldn't.
     Started(Result<Begun, String>),
+    /// A member of a review team was started, or could not be.
+    Member {
+        run: String,
+        role: String,
+        result: Result<Begun, String>,
+    },
 }
 
 /// Watches `herdr machine list` and runs one poller per enabled machine, so a

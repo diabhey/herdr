@@ -259,6 +259,46 @@ fn cursor_folder(project: &str) -> String {
         .unwrap_or_else(|| format!("/{}", project.replace('-', "/")))
 }
 
+/// How far back to look for the end of a session's last turn.
+const REPLY_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
+
+/// Everything the session itself said since it was last asked something:
+/// its report, when the session is a reviewer. None while it has said
+/// nothing, and once it is asked something more.
+pub fn final_reply(provider: Provider, path: &Path) -> Option<String> {
+    let len = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let widest = REPLY_WINDOWS[REPLY_WINDOWS.len() - 1];
+    for window in REPLY_WINDOWS {
+        let mut parser = Parser::new(provider, None);
+        let mut meta = Meta::default();
+        let mut asked = false;
+        let mut said: Vec<String> = Vec::new();
+        for line in lines(path, len.saturating_sub(window), window) {
+            let mut events = Vec::new();
+            parser.line(&line, &mut meta, &mut events);
+            for event in events {
+                match event.kind {
+                    Kind::Prompt => {
+                        asked = true;
+                        said.clear();
+                    }
+                    Kind::Reply if event.actor.is_none() && !event.text.trim().is_empty() => {
+                        said.push(event.text.trim().to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The window should reach back to the ask, or the reply may be cut.
+        // The widest one is as far as this looks: the end of a turn that
+        // long is still worth having.
+        if asked || window >= len || window == widest {
+            return (!said.is_empty()).then(|| said.join("\n\n"));
+        }
+    }
+    None
+}
+
 /// The whole lines inside `[start, start + max)`. A start mid-line skips to
 /// the next line.
 fn lines(path: &Path, start: u64, max: u64) -> Vec<String> {
@@ -367,6 +407,41 @@ mod tests {
             "All tests pass."
         );
         assert_eq!(crate::sessions::question(""), "");
+    }
+
+    #[test]
+    fn a_report_is_everything_a_session_said_since_it_was_last_asked() {
+        let path = std::env::temp_dir().join(format!("argus-final-{}.jsonl", std::process::id()));
+        let user = |text: &str| {
+            format!("{{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{{\"content\":{text:?}}}}}\n")
+        };
+        let assistant = |text: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"cwd\":\"/w\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{text:?}}}]}}}}\n"
+            )
+        };
+        // Asked, and nothing said yet.
+        std::fs::write(&path, user("review the sign-in flow")).expect("write");
+        assert_eq!(final_reply(Provider::Claude, &path), None);
+        // Two replies in the same turn are one report, in order.
+        let turn = [
+            user("review the sign-in flow"),
+            assistant("I read the routes first."),
+            assistant("The link stays valid. auth/magic.ts:58\nFindings: 1 Important, 0 Nit, 0 Pre-existing."),
+        ]
+        .concat();
+        std::fs::write(&path, &turn).expect("write");
+        assert_eq!(
+            final_reply(Provider::Claude, &path).as_deref(),
+            Some(
+                "I read the routes first.\n\nThe link stays valid. auth/magic.ts:58\nFindings: 1 Important, 0 Nit, 0 Pre-existing."
+            )
+        );
+        // Asked again: what it said before is no longer its last word.
+        std::fs::write(&path, format!("{turn}{}", user("and the mail template?"))).expect("write");
+        assert_eq!(final_reply(Provider::Claude, &path), None);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(final_reply(Provider::Claude, &path), None);
     }
 
     #[test]

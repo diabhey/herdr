@@ -112,6 +112,44 @@ pub struct Persona {
     pub server_room: Option<Access>,
 }
 
+/// One reviewer of a team: the tab it works in and what it looks for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Role {
+    pub id: String,
+    pub looks_for: String,
+}
+
+/// A review done by several sessions: reviewers that each look for one kind
+/// of problem, then a lead that merges what they found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Team {
+    pub id: String,
+    /// In the new-session dialog: `Security review team`.
+    pub name: String,
+    pub about: String,
+    /// In a sentence: `Security review`.
+    pub title: String,
+    pub reviewers: Vec<Role>,
+    /// What every member starts with, and the arguments that keep it from
+    /// changing anything.
+    pub charter: Persona,
+    /// What the lead is told before it is handed the reports.
+    pub merge: String,
+}
+
+impl Team {
+    /// What a reviewer is asked: its side of the review, then the subject.
+    pub fn brief(&self, role: &Role, subject: &str) -> String {
+        format!(
+            "{}, your part: {}.\n{}\n\nWhat to review: {}",
+            self.title,
+            role.id,
+            role.looks_for,
+            subject.trim()
+        )
+    }
+}
+
 /// The house rules for the server room.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gate {
@@ -177,6 +215,8 @@ pub struct Building {
     pub floors: Vec<Floor>,
     pub harnesses: Vec<Harness>,
     pub personas: Vec<Persona>,
+    /// Reviews that several sessions do together.
+    pub teams: Vec<Team>,
     pub server_room: Gate,
     pub sounds: Sounds,
     /// Prices the file adds to the built-in list, or replaces in it.
@@ -234,6 +274,10 @@ impl Building {
 
     pub fn persona(&self, id: &str) -> Option<&Persona> {
         self.personas.iter().find(|persona| persona.id == id)
+    }
+
+    pub fn team(&self, id: &str) -> Option<&Team> {
+        self.teams.iter().find(|team| team.id == id)
     }
 
     /// The harnesses a floor can start.
@@ -720,6 +764,7 @@ pub fn parse(text: &str, home: &Path) -> Result<Building> {
         floors,
         harnesses,
         personas,
+        teams: defaults::teams(),
         server_room: Gate {
             access: raw.server_room.access.unwrap_or(gate.access),
             read_only: raw.server_room.read_only.unwrap_or(gate.read_only),

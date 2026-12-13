@@ -287,7 +287,7 @@ Argus reads what a session said from its transcript and what a choice says from 
 
 - **Folder.** Folders the floor's sessions are in come first, then recent ones, then every folder under the floor's roots. Type to narrow the list, or type a path.
 - **Harness.** Only the floor's subscriptions, each with its account.
-- **Persona.** Optional. See below.
+- **Persona.** Optional. A charter for one session, or a review team. See below.
 - **Task.** Optional. One task, one session. Say what's wrong, what done looks like, and the command that proves it.
 
 Enter opens a tab in the workspace that already works in that folder, or a new workspace named after the folder, and starts the harness there. With a task the session starts on it and you stay in the office. Without one argus takes you to the session so you can type.
@@ -311,6 +311,32 @@ A persona is a charter for one session: what it may touch, what counts as done, 
 Every persona is told that Docker sits behind the server-room door and that a refusal is final. Claude Code gets the charter as an appended system prompt. Other harnesses get it in front of the task.
 
 Define your own under `[[personas]]` in the building file. They replace the built-in ones. `personas = []` turns personas off.
+
+### Review teams
+
+Review is the one job where several sessions beat one. A reader who did not write the code and looks for one kind of problem finds what a generalist skims past. So the office has one built-in team, and it only reads.
+
+Pick **Security review team** in the launcher's Persona field, say what to review in Task, and press `Enter`. The harness has to be Claude Code.
+
+1. Three reviewers start. Each is a session at its own desk, in a tab named after its part.
+
+   | Reviewer | Looks at |
+   | --- | --- |
+   | `access` | Sign-in, sessions, permissions and tokens, and how secrets and personal data are stored, logged and sent |
+   | `input` | What untrusted input can reach: queries, commands, paths, templates, redirects and parsing |
+   | `deps` | Dependencies and their versions, configuration and defaults, cryptography, and the build and deploy files |
+
+2. A reviewer ends its report with a count, such as `Findings: 2 Important, 1 Nit, 0 Pre-existing.` The line above the session list counts the reviewers that are done: `security review of storefront 2/3`.
+3. When every reviewer has reported, the office starts a fourth session in a tab named `lead` and hands it the reports. The lead merges them into one report and adds no findings of its own.
+4. The office says when the review is ready and how many findings it has. Read the report at the lead's desk. Argus also saves it under `reviews/` in the plugin's state folder, one file per review.
+
+One review is four sessions on your subscription. All four start in Claude's plan mode and are told not to edit files.
+
+A reviewer that ends its turn on a question has not reported. It shows as waiting, like any session, and you answer it with `m`. A reviewer whose tab you close is left out: the lead starts once the others have reported, and is told who left. If no reviewer reports, the review ends without a lead.
+
+The office tab runs the review, so start one there and not in the popup. A review in progress carries on when the office restarts. It ends with a herdr restart, because that ends its sessions.
+
+The team needs Claude Code because herdr's Claude integration says which transcript each session writes. The four sessions share one folder, so nothing else tells their reports apart. If a reviewer has stopped and the office can't read its report, the office says so. Check the integration with `herdr integration status`.
 
 ### The server-room door
 
@@ -586,7 +612,8 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/cli.rs` | Command parsing and shell reports |
 | `src/app.rs` | Input, screen changes and terminal setup |
 | `src/pollers.rs` | Background updates from herdr, saved machines, transcripts and the spend ledger |
-| `src/building/` | The building file. `mod.rs` reads and checks it and follows it as it changes, `defaults.rs` is the built-in building and personas, `launch.rs` writes the script a new session runs |
+| `src/reviews.rs` | Review teams at work: which reviewers have reported, when the lead starts, and where the merged report is kept |
+| `src/building/` | The building file. `mod.rs` reads and checks it and follows it as it changes, `defaults.rs` is the built-in building, personas and review team, `launch.rs` writes the script a new session runs |
 | `src/office/` | The building's picture. `mod.rs` stacks the floors and records click targets, `floor.rs` is a floor's plan, `paint.rs` draws a floor, `basement.rs` the server-room strip, `boardroom.rs` the board room on top of the building and at full size, `launch.rs` the new-session dialog, `canvas.rs` the half-block canvas |
 | `src/office/server_room.rs` | The server room at full size: racks laid out by project, their lights, and which rack a click hit |
 | `src/boardroom/` | The Board room screen. `report.rs` adds the ledger up by day, floor, project, session and model, `income.rs` reads `income.toml`, `mod.rs` draws the screen and handles its keys |

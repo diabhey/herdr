@@ -28,6 +28,15 @@ pub enum Field {
 
 const FIELDS: [Field; 4] = [Field::Folder, Field::Harness, Field::Persona, Field::Task];
 
+/// What the Persona field holds: nothing, a persona for one session, or a
+/// team that reviews together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Plain,
+    Persona(usize),
+    Team(usize),
+}
+
 /// What to start, as the dialog was filled in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -37,6 +46,8 @@ pub struct Request {
     pub harness: usize,
     /// Index into the building's personas.
     pub persona: Option<usize>,
+    /// Index into the building's teams: start a review by that team.
+    pub team: Option<usize>,
     pub task: String,
 }
 
@@ -57,9 +68,13 @@ pub struct Launcher {
     /// (index into the building's harnesses, label).
     harnesses: Vec<(usize, String)>,
     harness: usize,
-    /// (index into the building's personas, name, about). The first is no persona.
-    personas: Vec<(Option<usize>, String, String)>,
+    /// Whether each harness on offer is Claude Code, which a team needs.
+    claude: Vec<bool>,
+    /// (what it is, name, about). The first is no persona; teams come last.
+    personas: Vec<(Pick, String, String)>,
     persona: usize,
+    /// How many reviewers each of the building's teams has.
+    reviewers: Vec<usize>,
     task: String,
     field: Field,
     trouble: Option<String>,
@@ -146,14 +161,31 @@ impl Launcher {
                     .position(|(index, _)| building.harnesses[*index].kind == kind)
             })
             .unwrap_or(0);
-        let mut personas = vec![(None, "None".to_owned(), "a plain session".to_owned())];
+        let mut personas = vec![(Pick::Plain, "None".to_owned(), "a plain session".to_owned())];
         personas.extend(
             building
                 .personas
                 .iter()
                 .enumerate()
-                .map(|(index, persona)| (Some(index), persona.name.clone(), persona.about.clone())),
+                .map(|(index, persona)| {
+                    (
+                        Pick::Persona(index),
+                        persona.name.clone(),
+                        persona.about.clone(),
+                    )
+                }),
         );
+        personas.extend(
+            building
+                .teams
+                .iter()
+                .enumerate()
+                .map(|(index, team)| (Pick::Team(index), team.name.clone(), team.about.clone())),
+        );
+        let claude = harnesses
+            .iter()
+            .map(|(index, _)| building.harnesses[*index].kind == "claude")
+            .collect();
         Ok(Launcher {
             floor,
             title: format!(" New session · {} {name} ", Building::level(floor)),
@@ -162,8 +194,14 @@ impl Launcher {
             folder: 0,
             harnesses,
             harness,
+            claude,
             personas,
             persona: 0,
+            reviewers: building
+                .teams
+                .iter()
+                .map(|team| team.reviewers.len())
+                .collect(),
             task: String::new(),
             field: Field::Folder,
             trouble: None,
@@ -246,11 +284,35 @@ impl Launcher {
             self.trouble = Some(format!("{} is not a folder.", folder.display()));
             return Step::Stay;
         }
+        let pick = self.personas[self.persona].0;
+        if matches!(pick, Pick::Team(_)) {
+            // A review needs a subject, and reports the lead can be handed.
+            if self.task.trim().is_empty() {
+                self.field = Field::Task;
+                self.trouble = Some("Say what the team should review.".into());
+                return Step::Stay;
+            }
+            if !self.claude[self.harness] {
+                self.field = Field::Harness;
+                self.trouble = Some(
+                    "A review team needs Claude Code: it tells herdr which transcript each session writes, and the reports are read from there."
+                        .into(),
+                );
+                return Step::Stay;
+            }
+        }
         Step::Start(Request {
             floor: self.floor,
             folder,
             harness: self.harnesses[self.harness].0,
-            persona: self.personas[self.persona].0,
+            persona: match pick {
+                Pick::Persona(index) => Some(index),
+                Pick::Plain | Pick::Team(_) => None,
+            },
+            team: match pick {
+                Pick::Team(index) => Some(index),
+                Pick::Plain | Pick::Persona(_) => None,
+            },
             task: self.task.trim().to_owned(),
         })
     }
@@ -448,9 +510,17 @@ impl Launcher {
         );
 
         let cursor = if self.field == Field::Task { "▏" } else { "" };
+        let team = match self.personas[self.persona].0 {
+            Pick::Team(index) => self.reviewers.get(index).copied(),
+            Pick::Plain | Pick::Persona(_) => None,
+        };
         let task_line = if self.task.is_empty() && self.field != Field::Task {
             Line::styled(
-                "optional: leave empty to type it in the session",
+                if team.is_some() {
+                    "what the team should review"
+                } else {
+                    "optional: leave empty to type it in the session"
+                },
                 Style::new().fg(MUTED),
             )
         } else {
@@ -458,9 +528,19 @@ impl Launcher {
         };
         self.field_rows(frame, task, Field::Task, "Task", vec![task_line], "");
 
-        let hint_text = match &self.trouble {
-            Some(trouble) => Line::styled(trouble.clone(), Style::new().fg(crate::theme::DANGER)),
-            None => Line::styled(
+        let hint_text = match (&self.trouble, team) {
+            (Some(trouble), _) => {
+                Line::styled(trouble.clone(), Style::new().fg(crate::theme::DANGER))
+            }
+            (None, Some(reviewers)) => Line::styled(
+                format!(
+                    "One review, {} sessions. The {} reviewers start now, and the lead starts when they are done.",
+                    crate::reviews::count(reviewers + 1),
+                    crate::reviews::count(reviewers)
+                ),
+                Style::new().fg(MUTED),
+            ),
+            (None, None) => Line::styled(
                 "One task, one session. Say what's wrong, what done looks like, and the command that proves it.",
                 Style::new().fg(MUTED),
             ),
@@ -674,6 +754,78 @@ id = "codex"
             Some("reviewer")
         );
         assert_eq!(request.task, "fix the header\nand show the test output");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_team_is_picked_where_a_persona_is_and_needs_a_subject_and_claude() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let root = tree("team");
+        let building = building(&root);
+        let list = folders(&building, 0, &[], &[]);
+        let mut dialog = Launcher::new(&building, 0, list, Some("codex")).expect("opens");
+        // Up from "None" wraps to the last choice, which is the team.
+        dialog.key(key(KeyCode::Tab));
+        dialog.key(key(KeyCode::Tab));
+        dialog.key(key(KeyCode::Up));
+        assert_eq!(dialog.personas[dialog.persona].1, "Security review team");
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).expect("terminal");
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .expect("draw");
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains("One review, four sessions."), "{drawn}");
+        assert!(drawn.contains("what the team should review"), "{drawn}");
+        // Without a subject it says so and waits in the Task field.
+        assert_eq!(dialog.key(key(KeyCode::Enter)), Step::Stay);
+        assert_eq!(
+            dialog.trouble.as_deref(),
+            Some("Say what the team should review.")
+        );
+        assert_eq!(dialog.field, Field::Task);
+        dialog.paste("the sign-in flow");
+        // Codex doesn't tell herdr which transcript is whose.
+        assert_eq!(dialog.key(key(KeyCode::Enter)), Step::Stay);
+        assert!(
+            dialog
+                .trouble
+                .as_deref()
+                .is_some_and(|trouble| trouble.contains("needs Claude Code")),
+            "{:?}",
+            dialog.trouble
+        );
+        assert_eq!(dialog.field, Field::Harness);
+        dialog.key(key(KeyCode::Up));
+        let Step::Start(request) = dialog.key(key(KeyCode::Enter)) else {
+            panic!("it starts");
+        };
+        assert_eq!(building.harnesses[request.harness].id, "claude");
+        assert_eq!(request.team, Some(0));
+        assert_eq!(request.persona, None);
+        assert_eq!(request.task, "the sign-in flow");
+        // A persona still starts one session, with no team.
+        let mut dialog = Launcher::new(
+            &building,
+            0,
+            vec![root.join("code/site").to_string_lossy().into_owned()],
+            None,
+        )
+        .expect("opens");
+        dialog.key(key(KeyCode::Tab));
+        dialog.key(key(KeyCode::Tab));
+        dialog.key(key(KeyCode::Down));
+        let Step::Start(request) = dialog.key(key(KeyCode::Enter)) else {
+            panic!("it starts");
+        };
+        assert_eq!(request.team, None);
+        assert!(request.persona.is_some());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -11,6 +11,7 @@ mod navigation;
 mod office;
 mod paths;
 mod pollers;
+mod reviews;
 mod sessions;
 mod sound;
 mod theme;
@@ -102,9 +103,41 @@ struct Begun {
     typed: bool,
 }
 
-/// Start a session: a new pane in the folder, running the harness.
+/// What to start and where: what the dialog asked for, or one member of a
+/// review team.
+struct Spec<'a> {
+    floor: usize,
+    folder: &'a Path,
+    harness: usize,
+    persona: Option<&'a building::Persona>,
+    /// The tab's name. None: the persona's, when there is one.
+    tab: Option<&'a str>,
+    task: &'a str,
+}
+
+/// Start the session the dialog asked for.
 fn begin(
     request: &office::launch::Request,
+    building: &Building,
+    shims: &Path,
+    state_dir: &Path,
+) -> anyhow::Result<Begun> {
+    let spec = Spec {
+        floor: request.floor,
+        folder: &request.folder,
+        harness: request.harness,
+        persona: request
+            .persona
+            .and_then(|index| building.personas.get(index)),
+        tab: None,
+        task: &request.task,
+    };
+    begin_with(&spec, building, shims, state_dir)
+}
+
+/// Start a session: a new pane in the folder, running the harness.
+fn begin_with(
+    spec: &Spec,
     building: &Building,
     shims: &Path,
     state_dir: &Path,
@@ -113,20 +146,18 @@ fn begin(
     use std::os::unix::fs::PermissionsExt;
     let floor = building
         .floors
-        .get(request.floor)
+        .get(spec.floor)
         .context("That floor is gone.")?;
     let harness = building
         .harnesses
-        .get(request.harness)
+        .get(spec.harness)
         .context("That harness is gone.")?;
-    let persona = request
-        .persona
-        .and_then(|index| building.personas.get(index));
+    let persona = spec.persona;
     let order = building::launch::Order {
         floor,
         harness,
         persona,
-        task: &request.task,
+        task: spec.task,
         shims: Some(shims),
     };
     // The script holds the task, so only you can read it, and it removes
@@ -150,8 +181,11 @@ fn begin(
     std::fs::write(&script, order.script(sandbox))?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
 
-    let folder = request.folder.to_string_lossy().into_owned();
-    let tab_label = persona.map(|persona| persona.name.to_lowercase());
+    let folder = spec.folder.to_string_lossy().into_owned();
+    let tab_label = spec
+        .tab
+        .map(str::to_owned)
+        .or_else(|| persona.map(|persona| persona.name.to_lowercase()));
     let run = herdr::open_in(&folder, tab_label.as_deref()).and_then(|opened| {
         let command = format!(
             "sh {}",
@@ -182,7 +216,7 @@ fn begin(
             at: now(),
         },
         label: format!("{} in {}", harness.name, sessions::tilde(&folder)),
-        focus: typed || request.task.trim().is_empty(),
+        focus: typed || spec.task.trim().is_empty(),
         typed,
     })
 }

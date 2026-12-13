@@ -313,6 +313,12 @@ fn draw_header(board: &mut Board, frame: &mut Frame, area: Rect) {
             Style::new().fg(MUTED),
         ));
     }
+    for review in &board.reviews {
+        spans.push(Span::styled(
+            format!("   {review}"),
+            Style::new().fg(ACCENT),
+        ));
+    }
     // On the right: the building, or what is wrong with its file.
     let (right, right_style) = match &board.building_trouble {
         Some(_) => (

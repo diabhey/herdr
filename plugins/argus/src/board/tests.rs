@@ -1579,3 +1579,44 @@ fn a_session_asking_for_a_choice_takes_keys_until_it_carries_on() {
     assert_eq!(board.key(KeyCode::Char('m')), Outcome::Stay);
     assert!(!board.editing());
 }
+
+#[test]
+fn a_desk_is_read_by_pane_with_the_transcript_herdr_names_and_no_other() {
+    let mut board = board();
+    let now = 100_000;
+    // Two Claude sessions in one folder: only the reported id tells them apart.
+    board.ingest(
+        agents(vec![
+            claude("c1", Status::Done, "/w"),
+            claude("c2", Status::Working, "/w"),
+        ]),
+        now,
+    );
+    board.set_catalog(vec![
+        session(Provider::Claude, "c1", "/w", now - 10),
+        session(Provider::Claude, "c2", "/w", now - 5),
+    ]);
+    let (status, session) = board.at_desk("c1").expect("at its desk");
+    assert_eq!(status, Status::Done);
+    assert_eq!(session.map(|session| session.id.as_str()), Some("c1"));
+    let (status, session) = board.at_desk("c2").expect("at its desk");
+    assert_eq!(status, Status::Working);
+    assert_eq!(session.map(|session| session.id.as_str()), Some("c2"));
+    assert!(board.at_desk("nobody").is_none());
+    // A session herdr gives no id for has no transcript to trust, even
+    // though one in the same folder is on record.
+    let mut unnamed = claude("c3", Status::Idle, "/w");
+    unnamed.target.agent_session = None;
+    board.ingest(agents(vec![unnamed]), now + 1);
+    let (status, session) = board.at_desk("c3").expect("at its desk");
+    assert_eq!(status, Status::Idle);
+    assert!(session.is_none());
+    assert!(board.at_desk("c1").is_none(), "its pane closed");
+    // A team at work is said in the header.
+    board.set_reviews(vec!["security review of storefront 2/3".into()]);
+    let drawn = render(&mut board, 140, 20);
+    assert!(
+        drawn.contains("security review of storefront 2/3"),
+        "{drawn}"
+    );
+}

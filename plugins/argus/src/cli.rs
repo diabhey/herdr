@@ -527,6 +527,7 @@ fn start_command(words: &[String]) -> anyhow::Result<()> {
         folder,
         harness,
         persona,
+        team: None,
         task,
     };
     let begun = begin(&request, &building, &door.bin(), &state_dir)?;

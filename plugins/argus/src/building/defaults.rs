@@ -1,7 +1,7 @@
 //! The building without a `building.toml`: one ground floor, every harness
 //! found on this machine, and the built-in personas.
 
-use super::{Building, Floor, Gate, Harness, Persona, Prompt, Sounds};
+use super::{Building, Floor, Gate, Harness, Persona, Prompt, Role, Sounds, Team};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -143,6 +143,7 @@ pub fn building(home: &Path) -> Building {
         floors: vec![ground_floor(harnesses.len())],
         harnesses,
         personas: personas(),
+        teams: teams(),
         server_room: Gate::default(),
         sounds: Sounds::default(),
         prices: Vec::new(),
@@ -229,9 +230,85 @@ pub fn personas() -> Vec<Persona> {
     ]
 }
 
+/// The built-in review teams. A team is for reviewing, where several fresh
+/// readers find more than one: each reviewer looks for one kind of problem
+/// and none of them can change anything.
+pub fn teams() -> Vec<Team> {
+    let role = |id: &str, looks_for: &str| Role {
+        id: id.into(),
+        looks_for: looks_for.into(),
+    };
+    vec![Team {
+        id: "security-review".into(),
+        name: "Security review team".into(),
+        about: "Three read-only reviewers and a lead who merges. 4 sessions.".into(),
+        title: "Security review".into(),
+        reviewers: vec![
+            role(
+                "access",
+                "Look at who can reach what: sign-in, sessions, permissions and tokens, and how secrets and personal data are stored, logged and sent.",
+            ),
+            role(
+                "input",
+                "Look at what untrusted input can do. Follow every value that arrives in a request, a file, a message or from the network to where it is used: queries, commands, paths, templates, redirects and parsing.",
+            ),
+            role(
+                "deps",
+                "Look at what the code stands on: dependencies and their versions, configuration and defaults, cryptography, and the build and deploy files.",
+            ),
+        ],
+        charter: Persona {
+            id: "security-review".into(),
+            name: "Security review".into(),
+            about: String::new(),
+            brief: format!(
+                "You are part of a security review done by several sessions: reviewers that each look at one side of the work, and a lead that merges their reports. Do the part you are given, as someone who did not write the code. Don't edit files. A finding needs the file and line behind it, not a guess from a name. Findings are marked Important (it can be exploited, or it exposes data), Nit (five at most from one reviewer) or Pre-existing (it was there before this work). Don't ask questions: if something is unclear, say so in your report and do what you can. Your report is your last message: write it as plain text, not as a plan to approve. End your report with one line in exactly this form: Findings: 2 Important, 1 Nit, 0 Pre-existing. {DOOR}"
+            ),
+            args: args(&[
+                ("claude", &["--permission-mode", "plan"]),
+                ("codex", &["--sandbox", "read-only"]),
+                ("cursor", &["--mode", "plan"]),
+            ]),
+            server_room: None,
+        },
+        merge: "Several reviewers each looked at one side of this. Their reports are below. Merge them into one report. Drop duplicates, keep the file and line of every finding, and put Important first, then Nit, then Pre-existing. Add no findings of your own, run nothing and edit no files. If a reviewer left without a report, say which. End with one line in exactly this form: Findings: 3 Important, 5 Nit, 1 Pre-existing.".into(),
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_security_review_team_keeps_every_member_read_only() {
+        let teams = teams();
+        let team = &teams[0];
+        let roles: Vec<&str> = team.reviewers.iter().map(|role| role.id.as_str()).collect();
+        assert_eq!(roles, ["access", "input", "deps"]);
+        // Every harness that has a read-only mode is started in it.
+        assert_eq!(team.charter.args["claude"], ["--permission-mode", "plan"]);
+        assert_eq!(team.charter.args["codex"], ["--sandbox", "read-only"]);
+        assert!(team.charter.brief.contains("Don't edit files."));
+        // A reviewer is told its part and the subject; all are told how to end.
+        let brief = team.brief(&team.reviewers[1], " the sign-in flow ");
+        assert!(
+            brief.starts_with("Security review, your part: input.\n"),
+            "{brief}"
+        );
+        assert!(
+            brief.ends_with("What to review: the sign-in flow"),
+            "{brief}"
+        );
+        assert!(
+            team.charter
+                .brief
+                .contains("Findings: 2 Important, 1 Nit, 0 Pre-existing.")
+        );
+        assert!(
+            team.merge
+                .contains("Findings: 3 Important, 5 Nit, 1 Pre-existing.")
+        );
+    }
 
     #[test]
     fn claude_gets_a_harness_for_every_account_folder() {
