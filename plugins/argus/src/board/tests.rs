@@ -22,6 +22,7 @@ fn agent(pane: &str, status: Status) -> Agent {
         status,
         title: None,
         cwd: None,
+        ssh: None,
     }
 }
 
@@ -687,6 +688,308 @@ fn shortcuts_and_mouse_controls_target_the_selected_live_session() {
         click(&mut board, Hit::Confirm),
         Outcome::Delete(target, None)
     );
+}
+
+/// A saved machine, as `herdr machine list` gives it.
+fn machine(id: &str, label: &str, target: &str) -> Machine {
+    Machine {
+        id: id.into(),
+        label: label.into(),
+        target: target.into(),
+        enabled: true,
+        ..Machine::default()
+    }
+}
+
+/// A Codex session reached through a pane here that runs `ssh <host>`. The
+/// pane's own folder is `cwd`.
+fn over_ssh(pane: &str, status: Status, host: &str, cwd: &str) -> Agent {
+    let mut agent = agent(pane, status);
+    agent.cwd = Some(cwd.into());
+    agent.ssh = Some(host.into());
+    agent
+}
+
+#[test]
+fn a_session_over_ssh_sits_with_its_machine_and_borrows_nothing_from_the_pane() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let mut far = over_ssh("w1:p2", Status::Working, "studio", "/code/notes");
+    far.title = Some("⠋ storefront".into());
+    board.ingest(
+        Feed {
+            agents: Some(vec![
+                claude("w1:p1", Status::Idle, "/code/notes"),
+                far.clone(),
+            ]),
+            labels: Some(labels()),
+            ..Feed::default()
+        },
+        1000,
+    );
+    // The newest Codex transcript in the pane's own folder is some earlier
+    // session's, not this one's. Nor was this one started as what the office
+    // once started in that pane.
+    let mut old = session(Provider::Codex, "old", "/code/notes", 900);
+    old.last_prompt = Some("old ask".into());
+    board.set_catalog(vec![old]);
+    board.set_started(
+        [(
+            gate::key(SESSION, "w1:p2"),
+            Started {
+                floor: "personal".into(),
+                harness: "codex".into(),
+                persona: Some("builder".into()),
+                at: 500,
+            },
+        )]
+        .into(),
+    );
+    board.set_machines(vec![machine("m1", "Studio", "you@studio")], 1000);
+
+    let lane = board
+        .lanes
+        .iter()
+        .find(|lane| lane.pane_id == "w1:p2")
+        .expect("the session over ssh")
+        .clone();
+    // It is on no floor of this building. It is with the machine it runs
+    // on, under the server room, and that machine's cabinet counts it.
+    assert_eq!(lane.floor, None);
+    assert_eq!(lane.under.as_deref(), Some("m1"));
+    assert_eq!(board.underground_levels(), [("Studio".to_owned(), true)]);
+    let index = board
+        .lanes
+        .iter()
+        .position(|lane| lane.pane_id == "w1:p2")
+        .expect("listed");
+    assert_eq!(
+        board.entries(),
+        [
+            Entry::Floor(1),
+            Entry::Floor(0),
+            Entry::Lane(1 - index),
+            Entry::Section("Studio".into()),
+            Entry::Lane(index),
+        ]
+    );
+    let hosts = board.hosts();
+    assert_eq!((hosts[0].sessions, hosts[0].working), (1, 1));
+    let seat = board
+        .occupants()
+        .into_iter()
+        .find(|seat| seat.pane_id == "w1:p2")
+        .expect("a desk");
+    assert_eq!(seat.level, Level::Machine(0));
+    // It is called what the far side put in the title, not what this
+    // machine's workspace and tab are called.
+    assert_eq!(seat.name, "storefront");
+    assert_eq!(seat.ask, None);
+
+    // Nothing is read for it here, and what it spends isn't counted here.
+    assert!(board.session_for(&lane).is_none());
+    assert!(!board.anyone_working());
+    assert!(board.select_pane("w1:p2"));
+    board.key(KeyCode::Char('l'));
+    let drawn = render(&mut board, 120, 30);
+    assert!(drawn.contains("over ssh from herdr/1"), "{drawn}");
+    assert!(drawn.contains("studio, over ssh from herdr/1"), "{drawn}");
+    assert!(
+        drawn.contains("its transcript, checks and spend stay on studio"),
+        "{drawn}"
+    );
+    assert!(!drawn.contains("title old"), "{drawn}");
+    assert!(!drawn.contains("old ask"), "{drawn}");
+    assert!(!drawn.contains("started as"), "{drawn}");
+    assert!(!drawn.contains("/code/notes"), "{drawn}");
+    // With transcripts showing, the empty side says where its transcript is.
+    board.key(KeyCode::Char('h'));
+    let drawn = render(&mut board, 160, 30);
+    assert!(
+        drawn.contains("This session runs on studio, over ssh."),
+        "{drawn}"
+    );
+    board.key(KeyCode::Char('h'));
+    board.key(KeyCode::Char('h'));
+
+    // The pane is here, so Enter goes to it and a message reaches it.
+    // Suspending is left to its own terminal: Ctrl+Z would land on the far
+    // shell, where the office can't tell whether fg is safe.
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Jump(far.target.clone()));
+    for key in ['p', 'r'] {
+        board.notice = None;
+        assert_eq!(board.key(KeyCode::Char(key)), Outcome::Stay);
+        assert!(
+            board
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("Over ssh.")),
+            "{key}: {:?}",
+            board.notice
+        );
+    }
+    board.key(KeyCode::Char('m'));
+    assert!(board.editing());
+}
+
+#[test]
+fn a_host_that_is_no_saved_machine_gets_a_level_of_its_own() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![over_ssh("w1:p1", Status::Blocked, "workbox", "/code")]),
+        1000,
+    );
+
+    assert_eq!(board.lanes[0].under.as_deref(), Some("ssh:workbox"));
+    assert_eq!(board.underground_levels(), [("workbox".to_owned(), true)]);
+    assert_eq!(
+        board.entries(),
+        [
+            Entry::Floor(0),
+            Entry::Section("workbox · over ssh".into()),
+            Entry::Lane(0)
+        ]
+    );
+    // No cabinet: the server room shows the machines that are saved.
+    assert!(board.hosts().is_empty());
+    assert_eq!(board.occupants()[0].level, Level::Machine(0));
+    // With no title from the far side it goes by its harness.
+    assert_eq!(board.occupants()[0].name, "codex");
+    // It waits on you, so it is selected, and its level can be stood on.
+    assert_eq!(board.selected_level(), Level::Machine(0));
+    board.stand_on(Level::Machine(0), None);
+    assert_eq!(
+        board.selected,
+        Some(Selected::Machine("ssh:workbox".into()))
+    );
+    assert_eq!(board.machine_label("ssh:workbox"), "workbox");
+}
+
+#[test]
+fn sessions_over_ssh_share_the_level_of_the_saved_machine_they_are_on() {
+    let mut board = board();
+    board.set_machines(
+        vec![
+            machine("m1", "laptop", "laptop.local"),
+            machine("m2", "spare", "you@10.0.0.7"),
+        ],
+        1000,
+    );
+    let mut remote = agent("w1:p1", Status::Idle);
+    remote.target.machine = Some("m1".into());
+    board.ingest_remote("m1", Ok((vec![remote], Some(labels()))), 1000);
+    board.ingest_remote("m2", Err("refused".into()), 1000);
+    board.ingest(
+        agents(vec![
+            // A host is the same host in any case. The spare was saved by its
+            // address, and its label names it too.
+            over_ssh("w1:p1", Status::Working, "LAPTOP.local", "/code"),
+            over_ssh("w1:p2", Status::Idle, "Spare", "/code"),
+            over_ssh("w1:p3", Status::Idle, "elsewhere", "/code"),
+        ]),
+        1000,
+    );
+
+    // The machine's own herdr sessions and the one over ssh share a level.
+    // The spare's herdr doesn't answer, which says nothing about a session
+    // that ssh reaches.
+    assert_eq!(
+        board.underground_levels(),
+        [
+            ("laptop".to_owned(), true),
+            ("spare".to_owned(), true),
+            ("elsewhere".to_owned(), true)
+        ]
+    );
+    let on = |level| {
+        board
+            .occupants()
+            .iter()
+            .filter(|seat| seat.level == Level::Machine(level))
+            .count()
+    };
+    assert_eq!((on(0), on(1), on(2)), (2, 1, 1));
+    assert_eq!(board.desks_on(Level::Machine(0)).len(), 2);
+    let sessions: Vec<usize> = board.hosts().iter().map(|host| host.sessions).collect();
+    assert_eq!(sessions, [2, 1]);
+
+    // When the laptop's herdr stops answering, its own session is the last
+    // one known, and the level says so.
+    board.ingest_remote("m1", Err("ssh: timeout".into()), 1010);
+    assert_eq!(board.underground_levels()[0], ("laptop".to_owned(), false));
+    assert!(
+        board
+            .entries()
+            .contains(&Entry::Section("laptop · unreachable, last known".into()))
+    );
+    assert!(board.entries().contains(&Entry::Section("spare".into())));
+}
+
+#[test]
+fn a_pane_that_runs_ssh_keeps_its_standing_at_the_door() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![over_ssh("w1:p1", Status::Working, "studio", "/code")]),
+        1000,
+    );
+    // The door keeps its book by pane. Something on this machine asked from
+    // that pane, so the knock shows on its session and can be answered.
+    board.set_door(Snapshot {
+        requests: vec![request("w1:p1", SESSION, 940)],
+        ..Snapshot::default()
+    });
+    assert!(board.strays().is_empty());
+    let screen = render(&mut board, 120, 12);
+    assert!(screen.contains("▤ wants docker · 1m"), "{screen}");
+    assert_eq!(
+        board.key(KeyCode::Char('y')),
+        Outcome::Door(Answer::LetIn {
+            socket: SESSION.into(),
+            pane: "w1:p1".into()
+        })
+    );
+}
+
+#[test]
+fn hosts_typed_in_different_case_share_one_level() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            over_ssh("w1:p1", Status::Idle, "Workbox", "/code"),
+            over_ssh("w1:p2", Status::Idle, "workbox", "/code"),
+        ]),
+        1000,
+    );
+    assert_eq!(board.underground_levels(), [("workbox".to_owned(), true)]);
+    assert_eq!(board.desks_on(Level::Machine(0)).len(), 2);
+}
+
+#[test]
+fn a_closed_pane_on_a_saved_machine_keeps_that_machines_level() {
+    let mut board = board();
+    board.set_machines(vec![machine("m1", "laptop", "laptop.local")], 1000);
+    let remote = |pane: &str| {
+        let mut remote = agent(pane, Status::Idle);
+        remote.target.machine = Some("m1".into());
+        remote
+    };
+    board.ingest_remote(
+        "m1",
+        Ok((vec![remote("w1:p1"), remote("w1:p2")], Some(labels()))),
+        1000,
+    );
+    board.ingest_remote("m1", Ok((vec![remote("w1:p1")], None)), 1010);
+    board.key(KeyCode::Char('c'));
+    let closed = board
+        .lanes
+        .iter()
+        .find(|lane| lane.live.is_none())
+        .expect("the closed pane is listed")
+        .clone();
+    assert_eq!(board.level_of(&closed), Some(Level::Machine(0)));
+    // Selected, it still stands the office on its machine's level, so a new
+    // session isn't started on some floor by mistake.
+    board.select(Selected::Lane(closed.id.clone()));
+    assert_eq!(board.selected_level(), Level::Machine(0));
 }
 
 #[test]

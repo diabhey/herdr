@@ -676,11 +676,14 @@ fn hook() -> anyhow::Result<()> {
             if pane.focused {
                 return Ok(());
             }
+            // Over ssh the session is on no floor here: the pane's folder
+            // is this machine's and says nothing about it.
+            let far = matches!(herdr::ssh_host(&pane.pane_id), Ok(Some(_)));
             let floor = building.floor_of(pane.cwd.as_deref());
-            let sound = if status == "done" {
-                building.done_sound(floor)
-            } else {
-                building.request_sound(floor)
+            let sound = match (status == "done", far) {
+                (done, true) => building.sound_off_floor(done),
+                (true, false) => building.done_sound(floor),
+                (false, false) => building.request_sound(floor),
             };
             if let Some(sound) = sound {
                 sound::play(sound);

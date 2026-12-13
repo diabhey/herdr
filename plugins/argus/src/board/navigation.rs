@@ -11,11 +11,15 @@ impl Board {
         }
     }
 
+    /// The levels under the server room, top down: what each is called and
+    /// whether its sessions are current.
     pub fn underground_levels(&self) -> Vec<(String, bool)> {
         self.machine_levels
             .keys()
-            .filter_map(|id| self.remotes.get(id))
-            .map(|remote| (remote.label.clone(), remote.error.is_none()))
+            .map(|key| {
+                let stale = self.remotes.get(key).is_some_and(Remote::stale);
+                (self.machine_label(key), !stale)
+            })
             .collect()
     }
 
@@ -23,8 +27,10 @@ impl Board {
         if let Some(floor) = lane.floor {
             return Some(Level::Floor(floor));
         }
-        let id = lane.session.strip_prefix(MACHINE)?;
-        self.machine_levels.get(id).copied().map(Level::Machine)
+        self.machine_levels
+            .get(lane.under.as_deref()?)
+            .copied()
+            .map(Level::Machine)
     }
 
     pub fn selected_level(&self) -> Level {

@@ -132,16 +132,67 @@ pub(super) fn spawn_remote_poller(id: String, stop: Arc<AtomicBool>, updates: Se
     });
 }
 
+/// Polls between looks at what a pane runs. A look costs a subprocess.
+const LOOK_EVERY: u32 = 3;
+
+/// Which sessions run on another machine, over ssh: the ones in a pane whose
+/// foreground job is ssh. What a pane runs can change while herdr goes on
+/// listing a session there, as when one session ends and the next starts
+/// over ssh right after it, so each pane is looked at again every few polls.
+#[derive(Default)]
+struct Links {
+    /// By terminal: the poll it was last looked at, and the host its job
+    /// was an ssh connection to then.
+    seen: HashMap<String, (u32, Option<String>)>,
+}
+
+impl Links {
+    /// Say of each agent whether it is over ssh. `look` reads a pane's
+    /// foreground job from herdr.
+    fn mark(
+        &mut self,
+        agents: &mut [Agent],
+        tick: u32,
+        look: impl Fn(&str) -> anyhow::Result<Option<String>>,
+    ) {
+        self.seen.retain(|terminal, _| {
+            agents
+                .iter()
+                .any(|agent| &agent.target.terminal_id == terminal)
+        });
+        for agent in agents {
+            let terminal = &agent.target.terminal_id;
+            let known = self.seen.get(terminal).cloned();
+            agent.ssh = match known {
+                Some((looked, host)) if tick.wrapping_sub(looked) < LOOK_EVERY => host,
+                _ => match look(&agent.target.pane_id) {
+                    Ok(host) => {
+                        self.seen.insert(terminal.clone(), (tick, host.clone()));
+                        host
+                    }
+                    // herdr didn't say. Go by the last look, and look again
+                    // at the next poll.
+                    Err(_) => known.and_then(|(_, host)| host),
+                },
+            };
+        }
+    }
+}
+
 pub(super) fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
     std::thread::spawn(move || {
         let mut tick = 0u32;
+        let mut links = Links::default();
         loop {
             let mut feed = Feed {
                 transitions: journal.as_ref().map(Journal::load).unwrap_or_default(),
                 ..Feed::default()
             };
             match herdr::agents(None) {
-                Ok(agents) => feed.agents = Some(agents),
+                Ok(mut agents) => {
+                    links.mark(&mut agents, tick, herdr::ssh_host);
+                    feed.agents = Some(agents);
+                }
                 Err(err) => feed.error = Some(format!("{err:#}")),
             }
             if tick.is_multiple_of(LABEL_EVERY) {
@@ -272,4 +323,132 @@ pub(super) fn spawn_trace_reader(updates: Sender<Update>) -> Sender<Option<Sessi
         }
     });
     requests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::host::AgentTarget;
+    use crate::board::model::Status;
+    use std::cell::RefCell;
+
+    fn agent(pane: &str, terminal: &str) -> Agent {
+        Agent {
+            target: AgentTarget {
+                pane_id: pane.into(),
+                terminal_id: terminal.into(),
+                agent: Some("codex".into()),
+                agent_session: None,
+                machine: None,
+            },
+            workspace_id: "w1".into(),
+            tab_id: None,
+            agent: Some("codex".into()),
+            status: Status::Idle,
+            title: None,
+            cwd: None,
+            ssh: None,
+        }
+    }
+
+    /// What herdr says each pane's foreground job is: a host, not ssh, or
+    /// nothing it can say.
+    type Jobs = RefCell<HashMap<&'static str, Result<Option<&'static str>, ()>>>;
+
+    /// One poll: the panes herdr lists, marked. Returns where each runs.
+    fn poll(
+        links: &mut Links,
+        tick: u32,
+        listed: &[(&str, &str)],
+        jobs: &Jobs,
+        looked: &RefCell<Vec<String>>,
+    ) -> Vec<Option<String>> {
+        let mut agents: Vec<Agent> = listed
+            .iter()
+            .map(|(pane, terminal)| agent(pane, terminal))
+            .collect();
+        links.mark(&mut agents, tick, |pane| {
+            looked.borrow_mut().push(pane.to_owned());
+            match jobs.borrow().get(pane).copied() {
+                Some(Ok(host)) => Ok(host.map(str::to_owned)),
+                _ => anyhow::bail!("herdr did not answer"),
+            }
+        });
+        agents.into_iter().map(|agent| agent.ssh).collect()
+    }
+
+    #[test]
+    fn a_session_is_wherever_its_pane_was_last_seen_to_run() {
+        let jobs: Jobs = RefCell::new(HashMap::from([
+            ("p1", Ok(None)),
+            ("p2", Ok(Some("studio"))),
+        ]));
+        let looked = RefCell::new(Vec::new());
+        let mut links = Links::default();
+        let both = [("p1", "t1"), ("p2", "t2")];
+        let studio = Some("studio".to_owned());
+
+        // Each pane is looked at when its session first shows up.
+        assert_eq!(
+            poll(&mut links, 0, &both, &jobs, &looked),
+            [None, studio.clone()]
+        );
+        assert_eq!(*looked.borrow(), ["p1", "p2"]);
+
+        // The local session ends and the next one starts over ssh in the
+        // same pane, with herdr listing the pane throughout. Between looks
+        // the last answer stands, and nothing is asked of herdr.
+        jobs.borrow_mut().insert("p1", Ok(Some("workbox")));
+        assert_eq!(
+            poll(&mut links, 1, &both, &jobs, &looked),
+            [None, studio.clone()]
+        );
+        assert_eq!(looked.borrow().len(), 2);
+
+        // The next look finds it, and finds the other's connection gone.
+        jobs.borrow_mut().insert("p2", Ok(None));
+        assert_eq!(
+            poll(&mut links, LOOK_EVERY, &both, &jobs, &looked),
+            [Some("workbox".to_owned()), None]
+        );
+        assert_eq!(looked.borrow().len(), 4);
+
+        // A pane that stops being listed is forgotten, so a session that
+        // shows up there later is looked at straight away.
+        poll(&mut links, LOOK_EVERY + 1, &both[..1], &jobs, &looked);
+        jobs.borrow_mut().insert("p2", Ok(Some("studio")));
+        assert_eq!(
+            poll(&mut links, LOOK_EVERY + 2, &both, &jobs, &looked)[1],
+            studio
+        );
+        assert_eq!(looked.borrow().len(), 5);
+    }
+
+    #[test]
+    fn when_herdr_does_not_say_the_last_look_stands_and_it_is_asked_again() {
+        let jobs: Jobs = RefCell::new(HashMap::from([("p1", Err(()))]));
+        let looked = RefCell::new(Vec::new());
+        let mut links = Links::default();
+        let listed = [("p1", "t1")];
+        let studio = Some("studio".to_owned());
+
+        // Nothing is known yet, and no answer is not an answer of "not ssh":
+        // it is asked again at the very next poll.
+        assert_eq!(poll(&mut links, 0, &listed, &jobs, &looked), [None]);
+        jobs.borrow_mut().insert("p1", Ok(Some("studio")));
+        assert_eq!(poll(&mut links, 1, &listed, &jobs, &looked)[0], studio);
+        assert_eq!(looked.borrow().len(), 2);
+
+        // A look that fails later leaves the session where it was.
+        jobs.borrow_mut().insert("p1", Err(()));
+        assert_eq!(
+            poll(&mut links, 1 + LOOK_EVERY, &listed, &jobs, &looked)[0],
+            studio
+        );
+        assert_eq!(
+            poll(&mut links, 2 + LOOK_EVERY, &listed, &jobs, &looked)[0],
+            studio
+        );
+        assert_eq!(looked.borrow().len(), 4);
+    }
 }

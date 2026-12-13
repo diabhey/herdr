@@ -316,6 +316,16 @@ impl Building {
             .or(self.sounds.request.as_deref())
     }
 
+    /// The sound for a session on no floor of this building, like one reached
+    /// over ssh: what a floor without its own would play.
+    pub fn sound_off_floor(&self, done: bool) -> Option<&Path> {
+        if done {
+            self.sounds.done.as_deref()
+        } else {
+            self.sounds.request.as_deref()
+        }
+    }
+
     /// Whether any floor plays its own sounds.
     pub fn has_sounds(&self) -> bool {
         self.sounds.done.is_some()
@@ -1172,6 +1182,12 @@ id = "codex"
         );
         assert_eq!(building.request_sound(1), None);
         assert!(building.has_sounds());
+        // A session on no floor plays what a floor without its own would.
+        assert_eq!(
+            building.sound_off_floor(true),
+            Some(Path::new("/sounds/done.mp3"))
+        );
+        assert_eq!(building.sound_off_floor(false), None);
     }
 
     #[test]

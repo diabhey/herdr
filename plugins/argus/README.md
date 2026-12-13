@@ -240,6 +240,14 @@ Under the list is the selection in more detail. For a session that is its folder
 
 Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks.
 
+A session you reach with `ssh` from a pane here runs on that host, so it sits with that host and not on a floor. Argus asks herdr what each session's pane is running, when the session shows up and every three seconds after. While that is `ssh` or `autossh`, the desk is on the level of the saved machine with that host or label, or on a level of the host's own when no saved machine matches. In the list it is in that machine's section, or under `<host> · over ssh` for a host that isn't saved. Through a jump host, as in `ssh -t jump ssh studio`, the last host counts.
+
+- **Its name.** The desk goes by the title the far side set, or by the harness when there is none. The pane's workspace, tab and folder are this machine's and say nothing about it.
+- **What works.** The pane is here, so `Enter` goes to it and `m` messages it. Suspend and resume it in its own terminal.
+- **What isn't read.** Its transcript, checks and spend stay on that host. Argus doesn't read them and the board room doesn't count them. Its commands run on that host, so they don't come to this machine's server-room door.
+- **What isn't recognized.** `ssh` counts when it is the pane's foreground job itself. Started through a wrapper such as `caffeinate` or `sshpass`, or reached with `mosh` or `docker exec`, the session still shows as a local one in the pane's folder.
+- **Two sessions in one pane.** Argus goes by what the pane runs now. A local session you suspend moves to the host's level while you run `ssh` from its shell, and comes back when that ends.
+
 | Key | Does |
 | --- | --- |
 | `Shift` + arrows | Walk freely with the list hidden. Approach a desk to select its session |
@@ -277,7 +285,7 @@ You don't have to open a session's terminal to answer it. Select the session and
 - **It asked in words.** A box shows how its last reply ended, and the line under the building takes your answer. `Enter` sends it to the session as if you had typed it there. `Esc` drops it.
 - **It shows a choice,** such as an approval with numbered options. The box shows the question as it is on the session's screen, and your next key goes straight to it: a digit or a letter, `Enter`, `Tab` or the arrows. `Esc` leaves without sending anything. The box closes when the session carries on.
 
-The same key messages a session that is working or idle, so you can steer one without leaving the building. Messages go to sessions on this machine. For a session on another machine, `Enter` attaches to its terminal.
+The same key messages a session that is working or idle, so you can steer one without leaving the building. Messages go to panes on this machine, and that includes a session you reach over `ssh` from one. For a session in a saved machine's own herdr, `Enter` attaches to its terminal.
 
 Argus reads what a session said from its transcript and what a choice says from the bottom of its screen. It sends your answer through herdr and types nothing else.
 
@@ -398,7 +406,7 @@ request_sound = "~/sounds/work-ask.mp3"
 done = "~/sounds/done.mp3"
 ```
 
-Argus plays them from its event hook, so they work while the office is shut. It stays quiet for the pane you are looking at. herdr's own sounds still play, so to hear only the floors', set `enabled = false` under `[ui.sound]`.
+Argus plays them from its event hook, so they work while the office is shut. It stays quiet for the pane you are looking at. A session over ssh is on no floor, so it plays the `[sounds]` ones. herdr's own sounds still play, so to hear only the floors', set `enabled = false` under `[ui.sound]`.
 
 ### Transcripts
 
@@ -526,7 +534,7 @@ The top line picks the scope, the whole building or one floor, and shows what ea
 
 ### Where the dollars come from
 
-Argus reads the token usage each harness writes to its transcripts and prices it at API list prices. A subscription bills a flat fee, so these dollars are what the usage would cost on the API. They are not your invoice. They do put sessions, projects and floors on one scale. Set `monthly` on a harness and the board room also says what your plans cost.
+Argus reads the token usage each harness writes to its transcripts and prices it at API list prices. A subscription bills a flat fee, so these dollars are what the usage would cost on the API. They are not your invoice. They do put sessions, projects and floors on one scale. Only transcripts on this machine are read, so a session on another machine is not counted, whether it is in a saved machine's herdr or over `ssh` from a pane here. Set `monthly` on a harness and the board room also says what your plans cost.
 
 | Harness | What argus reads | What counts |
 | --- | --- | --- |
@@ -624,7 +632,7 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/workspace.rs` | The Docker workspace and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
-Argus polls herdr once a second on its own thread. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds and reads what they gained into the spend ledger. A scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. A fourth reads which agents each live session has started, every two seconds, by listing the folder beside its transcript. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes.
+Argus polls herdr once a second on its own thread. That thread also asks herdr for each session's foreground job, when the session shows up and every third poll after, to tell a session over ssh from a local one. A look takes about 4 ms. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds and reads what they gained into the spend ledger. A scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. A fourth reads which agents each live session has started, every two seconds, by listing the folder beside its transcript. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes.
 
 Pane ids repeat across herdr servers, so the list and the door key every pane by its server socket as well as its id. Herdr reuses a pane id after its pane closes, so a pane that closes gives up its place at the door, and a session that later gets the same id starts with a clean slate.
 

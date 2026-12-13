@@ -490,6 +490,14 @@ fn draw_floor(board: &Board, frame: &mut Frame, rect: Rect, floor: usize, select
 /// A row's name and, dimmed after it, what the session is on. The name is the
 /// one under its desk, so a row and its desk read the same.
 fn row_text(board: &Board, lane: &Lane) -> (String, Option<String>) {
+    // Of a session over ssh only this can be said here: which pane reaches it.
+    if lane.ssh.is_some() {
+        let from = match lane.place.as_str() {
+            "" => "over ssh".to_owned(),
+            place => format!("over ssh from {place}"),
+        };
+        return (lane.desk_name(), Some(from));
+    }
     let session = board.session_for(lane);
     // A session that waits on you is shown by what it said, in its words,
     // not by what you asked it.
@@ -738,7 +746,14 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
         format!(" {}", lane.desk_name()),
         Style::new().bold(),
     )];
-    if let Some(cwd) = &lane.cwd {
+    // Over ssh the pane's folder is this machine's, not the session's.
+    if let Some(host) = &lane.ssh {
+        let from = match lane.place.as_str() {
+            "" => String::new(),
+            place => format!(" from {place}"),
+        };
+        lines.push(row("machine", plain(format!("{host}, over ssh{from}"))));
+    } else if let Some(cwd) = &lane.cwd {
         lines.push(row("folder", plain(sessions::tilde(cwd))));
     }
     let harness = session
@@ -811,6 +826,15 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
     };
     if let Some((text, style)) = door {
         lines.push(row("door", vec![Span::styled(text, style)]));
+    }
+    if let Some(host) = &lane.ssh {
+        lines.push(row(
+            "not read",
+            vec![Span::styled(
+                format!("its transcript, checks and spend stay on {host}"),
+                muted,
+            )],
+        ));
     }
     lines
 }
@@ -1075,6 +1099,9 @@ fn trace_placeholder(board: &Board) -> String {
             "Transcripts stay on {}. Install argus there to read them.",
             board.machine_label(machine)
         );
+    }
+    if let Some(host) = &lane.ssh {
+        return format!("This session runs on {host}, over ssh. Its transcript stays there.");
     }
     let Some(agent) = board.agent_of(lane) else {
         return "This pane is closed.".into();

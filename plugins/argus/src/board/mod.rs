@@ -24,7 +24,7 @@ use host::{Agent, AgentTarget, Labels, Machine};
 use model::{Change, Observed, PaneKey, Segment, Status, Transition};
 use ratatui::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use trace::{Filter, Trace, TraceUpdate};
 
@@ -45,17 +45,42 @@ fn machine_session(id: &str) -> String {
     format!("{MACHINE}{id}")
 }
 
+/// Level key prefix for a host reached over ssh that is no saved machine:
+/// `ssh:<host>`.
+const SSH: &str = "ssh:";
+
 /// Sessions on a saved SSH machine. No hook journals them here, so their
 /// history is what this board saw while open.
 #[derive(Default)]
 struct Remote {
     label: String,
+    /// The SSH target it was saved with.
+    target: String,
     agents: Option<Vec<Agent>>,
     /// Why the last poll failed. The last sessions stay listed meanwhile.
     error: Option<String>,
     labels: Labels,
     observed: HashMap<String, Observed>,
     memory: Vec<Transition>,
+}
+
+impl Remote {
+    /// Whether the host typed after `ssh` is this machine: the host it was
+    /// saved with, or its label.
+    fn is(&self, typed: &str) -> bool {
+        self.label.eq_ignore_ascii_case(typed)
+            || host::ssh_hostname(&self.target)
+                .is_some_and(|target| target.eq_ignore_ascii_case(typed))
+    }
+
+    /// Its sessions are the last ones seen: its herdr stopped answering.
+    fn stale(&self) -> bool {
+        self.error.is_some()
+            && self
+                .agents
+                .as_ref()
+                .is_some_and(|agents| !agents.is_empty())
+    }
 }
 
 /// Record every status change and closed pane in `agents` against `observed`.
@@ -134,8 +159,15 @@ pub struct Lane {
     pub cwd: Option<String>,
     /// The harness herdr detected: claude, codex, …
     pub kind: Option<String>,
+    /// The host the session runs on, when its pane is an SSH connection to
+    /// it. The pane is here. The folder, the transcript and the spend are
+    /// there.
+    pub ssh: Option<String>,
     /// The floor it is on. None on another machine, or once the pane closed.
     pub floor: Option<usize>,
+    /// The level under the server room it is on when it runs on another
+    /// machine: a saved machine's id, or `ssh:<host>`.
+    pub under: Option<String>,
     /// Current status while the pane still exists.
     pub live: Option<Status>,
     /// Whether the journal says when the current status began.
@@ -162,6 +194,18 @@ impl Lane {
     /// The short name under the session's desk: where it works, then what its
     /// tab is called when someone named the tab. `shop · reviewer`.
     pub fn desk_name(&self) -> String {
+        // Over ssh the workspace, the tab and the folder are this machine's
+        // and say nothing about the session. What the far side put in the
+        // terminal's title does.
+        if self.ssh.is_some() {
+            return self
+                .title
+                .as_deref()
+                .map(clean_title)
+                .filter(|title| !title.is_empty())
+                .or_else(|| self.kind.clone())
+                .unwrap_or_else(|| self.name.clone());
+        }
         let place = self
             .workspace
             .clone()
@@ -236,7 +280,9 @@ pub fn build_lanes(
             workspace: labels.workspaces.get(&agent.workspace_id).cloned(),
             cwd: agent.cwd.clone(),
             kind: agent.target.agent.clone().or_else(|| agent.agent.clone()),
+            ssh: agent.ssh.clone(),
             floor: None,
+            under: None,
             live: Some(agent.status),
             since_known,
             segments,
@@ -274,7 +320,9 @@ pub fn build_lanes(
             workspace: None,
             cwd: None,
             kind: None,
+            ssh: None,
             floor: None,
+            under: None,
             live: None,
             since_known: true,
             segments,
@@ -608,16 +656,32 @@ impl Board {
         self.remotes
             .retain(|id, _| machines.iter().any(|machine| &machine.id == id));
         for machine in machines {
-            self.remotes.entry(machine.id).or_default().label = machine.label;
+            let remote = self.remotes.entry(machine.id).or_default();
+            remote.label = machine.label;
+            remote.target = machine.target;
         }
         self.tick(now);
     }
 
-    /// The saved machine's label, or its id when it isn't known.
-    pub fn machine_label(&self, id: &str) -> String {
+    /// What a level under the server room is called: the saved machine's
+    /// label, or the host for one reached over ssh that isn't saved.
+    pub fn machine_label(&self, key: &str) -> String {
+        match self.remotes.get(key) {
+            Some(remote) => remote.label.clone(),
+            None => key.strip_prefix(SSH).unwrap_or(key).to_owned(),
+        }
+    }
+
+    /// The level a session over ssh to `host` is on: the saved machine that
+    /// host is, or one of the host's own. A host is the same host in any case.
+    fn level_key(&self, host: &str) -> String {
         self.remotes
-            .get(id)
-            .map_or_else(|| id.to_owned(), |remote| remote.label.clone())
+            .iter()
+            .find(|(_, remote)| remote.is(host))
+            .map_or_else(
+                || format!("{SSH}{}", host.to_ascii_lowercase()),
+                |(id, _)| id.clone(),
+            )
     }
 
     /// One poll of a saved machine: its sessions and, now and then, its labels.
@@ -707,10 +771,20 @@ impl Board {
     /// Saved remote machines as the server room shows them, by name.
     pub fn hosts(&self) -> Vec<crate::office::basement::Host> {
         self.remotes
-            .values()
-            .map(|remote| {
+            .iter()
+            .map(|(id, remote)| {
                 let agents = remote.agents.as_deref().unwrap_or_default();
-                let count = |status: Status| agents.iter().filter(|a| a.status == status).count();
+                // Sessions run there over ssh from a pane here count too.
+                let linked: Vec<Status> = self
+                    .lanes
+                    .iter()
+                    .filter(|lane| lane.ssh.is_some() && lane.under.as_deref() == Some(id))
+                    .filter_map(|lane| lane.live)
+                    .collect();
+                let count = |status: Status| {
+                    agents.iter().filter(|a| a.status == status).count()
+                        + linked.iter().filter(|live| **live == status).count()
+                };
                 crate::office::basement::Host {
                     name: remote.label.clone(),
                     reachable: match (&remote.error, &remote.agents) {
@@ -718,7 +792,7 @@ impl Board {
                         (None, Some(_)) => Some(true),
                         (None, None) => None,
                     },
-                    sessions: agents.len(),
+                    sessions: agents.len() + linked.len(),
                     working: count(Status::Working),
                     waiting: count(Status::Blocked),
                 }
@@ -759,6 +833,9 @@ impl Board {
 
     /// Where a lane stands at the server-room door.
     fn standing(&self, lane: &Lane) -> Standing {
+        // The door keeps its book by pane, so a pane that runs ssh has a
+        // standing like any other pane here: something on this machine asked
+        // from it, or was let in before the connection was made.
         if lane.live.is_none() || lane.session.starts_with(MACHINE) {
             return Standing::None;
         }
@@ -799,21 +876,30 @@ impl Board {
         }
         lanes.retain(|lane| lane.live.is_some() || self.show_closed);
         for lane in &mut lanes {
-            if lane.live.is_some() && !lane.session.starts_with(MACHINE) {
-                lane.floor = Some(self.building.floor_of(lane.cwd.as_deref()));
+            if let Some(id) = lane.session.strip_prefix(MACHINE) {
+                // A closed pane keeps the level of the machine it was on.
+                lane.under = Some(id.to_owned());
+            } else if lane.live.is_some() {
+                match lane.ssh.as_deref() {
+                    // Over ssh the pane's folder is this machine's, and no
+                    // floor of this building is where the session works.
+                    Some(host) => lane.under = Some(self.level_key(host)),
+                    None => lane.floor = Some(self.building.floor_of(lane.cwd.as_deref())),
+                }
             }
         }
-        let occupied: HashSet<_> = lanes
+        // A level under the server room for each machine with a live
+        // session, in the order of their keys, so a level's number is its
+        // place in the map.
+        let occupied: BTreeSet<&str> = lanes
             .iter()
             .filter(|lane| lane.live.is_some())
-            .filter_map(|lane| lane.session.strip_prefix(MACHINE))
+            .filter_map(|lane| lane.under.as_deref())
             .collect();
-        self.machine_levels = self
-            .remotes
-            .keys()
-            .filter(|id| occupied.contains(id.as_str()))
+        self.machine_levels = occupied
+            .into_iter()
             .enumerate()
-            .map(|(index, id)| (id.clone(), index))
+            .map(|(index, key)| (key.to_owned(), index))
             .collect();
         self.lanes = lanes;
         let mut order: Vec<usize> = (0..self.lanes.len()).collect();
@@ -926,25 +1012,26 @@ impl Board {
             entries.push(Entry::Section("at the server-room door".into()));
             entries.extend(strays.into_iter().map(|(index, _)| Entry::Knock(index)));
         }
-        for (id, remote) in &self.remotes {
-            let session = machine_session(id);
+        // A machine with nothing running has no level and stays out of the way.
+        for key in self.machine_levels.keys() {
             let lanes: Vec<Entry> = self
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(_, lane)| lane.session == session && lane.live.is_some())
+                .filter(|(_, lane)| lane.live.is_some() && lane.under.as_deref() == Some(key))
                 .map(|(index, _)| Entry::Lane(index))
                 .collect();
-            // A machine with nothing running stays out of the way.
             if lanes.is_empty() {
                 continue;
             }
-            let state = if remote.error.is_some() {
-                " · unreachable, last known"
-            } else {
-                ""
+            let title = match self.remotes.get(key) {
+                Some(remote) if remote.stale() => {
+                    format!("{} · unreachable, last known", remote.label)
+                }
+                Some(remote) => remote.label.clone(),
+                None => format!("{} · over ssh", self.machine_label(key)),
             };
-            entries.push(Entry::Section(format!("{}{state}", remote.label)));
+            entries.push(Entry::Section(title));
             entries.extend(lanes);
         }
         let closed: Vec<Entry> = self
@@ -1167,7 +1254,9 @@ impl Board {
 
     /// The transcript behind a live local lane, when argus can read it.
     pub fn session_for(&self, lane: &Lane) -> Option<&Session> {
-        if lane.session.starts_with(MACHINE) {
+        // Over ssh the transcript is on the far side. The newest one in the
+        // pane's own folder is some other session's.
+        if lane.session.starts_with(MACHINE) || lane.ssh.is_some() {
             return None;
         }
         let agent = self.agent_of(lane)?;
@@ -1325,6 +1414,10 @@ impl Board {
 
     /// The persona a lane's session was started as, by name.
     fn persona_of(&self, lane: &Lane) -> Option<String> {
+        // What was started in this pane earlier is not what runs over ssh now.
+        if lane.ssh.is_some() {
+            return None;
+        }
         let started = self.started.get(&gate::key(&lane.session, &lane.pane_id))?;
         let id = started.persona.as_deref()?;
         // A member of a review team was started with the team's charter.
@@ -1425,6 +1518,12 @@ impl Board {
         let Some(agent) = self.selected_agent() else {
             return Outcome::Stay;
         };
+        // Ctrl+Z would go through to the far shell, and whether fg is safe
+        // there can't be checked from here.
+        if matches!(key, 'p' | 'r') && agent.ssh.is_some() {
+            self.notice = Some("Over ssh. Suspend and resume it in its terminal.".into());
+            return Outcome::Stay;
+        }
         let target = agent.target.clone();
         let session = self
             .selected_lane()

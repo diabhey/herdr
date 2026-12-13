@@ -31,6 +31,10 @@ pub struct Agent {
     pub title: Option<String>,
     /// The pane's working directory, for finding its transcript.
     pub cwd: Option<String>,
+    /// The host the session runs on, while the pane's foreground job is an
+    /// SSH connection to it. The poller fills this in; `agent list` doesn't
+    /// say.
+    pub ssh: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,8 +173,107 @@ pub fn agents(machine: Option<&str>) -> anyhow::Result<Vec<Agent>> {
                 .terminal_title_stripped
                 .filter(|title| !title.is_empty()),
             cwd: raw.cwd.filter(|cwd| !cwd.is_empty()),
+            ssh: None,
         })
         .collect())
+}
+
+/// The host a pane's foreground job is an SSH connection to, or None when
+/// it is anything else. An agent herdr sees in such a pane runs on that
+/// host: its folder, its transcript and what it spends are there, and the
+/// pane's own folder says nothing about it. An error when herdr doesn't say
+/// what the job is, which is not the same as a job that isn't ssh.
+pub fn ssh_host(pane_id: &str) -> anyhow::Result<Option<String>> {
+    let value = call(None, &["pane", "process-info", "--pane", pane_id])?;
+    ssh_link(&value["result"]["process_info"])
+        .context("herdr did not say what the pane's foreground job is")
+}
+
+/// None when the answer doesn't name the job's leader. `Some(None)` when it
+/// does and the leader isn't ssh.
+fn ssh_link(info: &serde_json::Value) -> Option<Option<String>> {
+    let group = info["foreground_process_group_id"].as_u64()?;
+    // Only the job's leader counts. An agent on this machine runs ssh under
+    // itself whenever it pushes to a git remote.
+    let leader = info["foreground_processes"]
+        .as_array()?
+        .iter()
+        .find(|process| process["pid"].as_u64() == Some(group))?;
+    Some(ssh_of(leader))
+}
+
+/// The host, when the process is an ssh client.
+fn ssh_of(leader: &serde_json::Value) -> Option<String> {
+    let argv: Vec<&str> = leader["argv"]
+        .as_array()
+        .map(|argv| argv.iter().filter_map(|arg| arg.as_str()).collect())
+        .unwrap_or_default();
+    let program = argv
+        .first()
+        .copied()
+        .or_else(|| leader["name"].as_str())?
+        .rsplit('/')
+        .next()?;
+    let autossh = match program {
+        "ssh" => false,
+        "autossh" => true,
+        _ => return None,
+    };
+    // An ssh whose destination can't be read is still an ssh.
+    Some(
+        ssh_destination(&argv, autossh)
+            .and_then(ssh_hostname)
+            .unwrap_or_else(|| "ssh".to_owned()),
+    )
+}
+
+/// The destination in an ssh command line: the first argument that is
+/// neither an option nor an option's value. What follows it is the command
+/// to run there, and when that is ssh again, as in `ssh -t jump ssh studio`,
+/// the session is on the host the last hop names.
+fn ssh_destination<'a>(argv: &[&'a str], autossh: bool) -> Option<&'a str> {
+    // From ssh(1). autossh passes these on and takes a port after -M itself,
+    // where ssh's -M takes nothing.
+    const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut args = argv.iter().skip(1).copied();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next();
+        }
+        let Some(flags) = arg.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
+            let onward: Vec<&str> = args.collect();
+            let hop = onward
+                .first()
+                .is_some_and(|program| program.rsplit('/').next() == Some("ssh"));
+            return hop
+                .then(|| ssh_destination(&onward, false))
+                .flatten()
+                .or(Some(arg));
+        };
+        // `-tt`, `-vp2222`, `-Cp 2222`: flags share a dash, and the first one
+        // that takes a value takes the rest of the word or the next word.
+        if let Some(at) = flags.find(|flag| WITH_VALUE.contains(flag) || (autossh && flag == 'M'))
+            && at + 1 == flags.len()
+        {
+            args.next();
+        }
+    }
+    None
+}
+
+/// The host in `host`, `user@host` or `ssh://user@host:port`. A saved
+/// machine's target and a typed destination compare by this.
+pub fn ssh_hostname(destination: &str) -> Option<String> {
+    let uri = destination.strip_prefix("ssh://");
+    let rest = uri.unwrap_or(destination).trim_end_matches('/');
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let host = match rest.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next()?,
+        // Only a URI carries a port. Elsewhere a colon is an IPv6 address.
+        None if uri.is_some() => rest.split(':').next()?,
+        None => rest,
+    };
+    (!host.is_empty()).then(|| host.to_owned())
 }
 
 fn id_labels(
@@ -823,5 +926,123 @@ mod tests {
             "work"
         );
         assert_eq!(session_label("/tmp/custom.sock"), "/tmp/custom.sock");
+    }
+
+    /// What `pane process-info` says about a pane's foreground job.
+    fn job(group: u64, processes: &[(u64, &[&str])]) -> serde_json::Value {
+        let processes: Vec<_> = processes
+            .iter()
+            .map(|(pid, argv)| serde_json::json!({"pid": pid, "argv": argv, "name": argv[0]}))
+            .collect();
+        serde_json::json!({
+            "shell_pid": 1,
+            "foreground_process_group_id": group,
+            "foreground_processes": processes,
+        })
+    }
+
+    #[test]
+    fn a_pane_whose_job_is_ssh_names_the_host() {
+        let host = |argv: &[&str]| ssh_link(&job(7, &[(7, argv)])).flatten();
+        assert_eq!(host(&["ssh", "studio"]).as_deref(), Some("studio"));
+        assert_eq!(
+            host(&["/usr/bin/ssh", "you@studio"]).as_deref(),
+            Some("studio")
+        );
+        // Options and their values come before the destination, the command
+        // to run there after it.
+        assert_eq!(
+            host(&["ssh", "-p", "2222", "-i", "/keys/id", "you@studio"]).as_deref(),
+            Some("studio")
+        );
+        assert_eq!(
+            host(&[
+                "ssh",
+                "-tt",
+                "-vp2222",
+                "-oBatchMode=yes",
+                "studio",
+                "tmux",
+                "attach"
+            ])
+            .as_deref(),
+            Some("studio")
+        );
+        assert_eq!(
+            host(&["ssh", "-J", "jump", "-Cp", "2222", "studio"]).as_deref(),
+            Some("studio")
+        );
+        assert_eq!(host(&["ssh", "--", "studio"]).as_deref(), Some("studio"));
+        assert_eq!(
+            host(&["ssh", "ssh://you@studio:2222"]).as_deref(),
+            Some("studio")
+        );
+        // Through a jump host the session is on the host the last hop names.
+        assert_eq!(
+            host(&["ssh", "-t", "jump", "ssh", "-p", "2222", "you@studio"]).as_deref(),
+            Some("studio")
+        );
+        assert_eq!(host(&["ssh", "jump", "ssh"]).as_deref(), Some("jump"));
+        assert_eq!(
+            host(&["ssh", "studio", "ls", "ssh"]).as_deref(),
+            Some("studio")
+        );
+        // -M is a switch for ssh and takes a port for autossh.
+        assert_eq!(host(&["ssh", "-M", "studio"]).as_deref(), Some("studio"));
+        assert_eq!(
+            host(&["autossh", "-M", "0", "-t", "studio"]).as_deref(),
+            Some("studio")
+        );
+        // An ssh whose destination can't be read is still an ssh.
+        assert_eq!(host(&["ssh", "-p"]).as_deref(), Some("ssh"));
+        let unnamed = serde_json::json!({
+            "foreground_process_group_id": 7,
+            "foreground_processes": [{"pid": 7, "name": "ssh"}],
+        });
+        assert_eq!(ssh_link(&unnamed), Some(Some("ssh".to_owned())));
+    }
+
+    #[test]
+    fn only_the_leader_of_the_job_makes_a_pane_an_ssh_connection() {
+        // A session on this machine pushing to a git remote: ssh runs under it.
+        let pushing = job(
+            7,
+            &[
+                (7, &["claude"]),
+                (9, &["ssh", "git@forge", "git-receive-pack"]),
+            ],
+        );
+        assert_eq!(ssh_link(&pushing), Some(None));
+        assert_eq!(ssh_link(&job(7, &[(7, &["-zsh"])])), Some(None));
+        assert_eq!(
+            ssh_link(&job(7, &[(7, &["sshfs", "studio:", "/mnt"])])),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_job_herdr_does_not_name_the_leader_of_is_not_a_job_that_is_not_ssh() {
+        // The leader isn't among the processes listed, or herdr said nothing.
+        // Neither says the pane isn't an ssh connection.
+        assert_eq!(ssh_link(&job(7, &[(9, &["ssh", "studio"])])), None);
+        assert_eq!(ssh_link(&job(7, &[])), None);
+        assert_eq!(ssh_link(&serde_json::json!({})), None);
+        assert_eq!(
+            ssh_link(&serde_json::json!({"foreground_process_group_id": null})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_hostname_drops_the_user_the_port_and_the_scheme() {
+        let host = |destination| ssh_hostname(destination);
+        assert_eq!(host("studio").as_deref(), Some("studio"));
+        assert_eq!(host("you@studio").as_deref(), Some("studio"));
+        assert_eq!(host("ssh://studio/").as_deref(), Some("studio"));
+        assert_eq!(host("ssh://you@[fe80::1]:2222").as_deref(), Some("fe80::1"));
+        // Without a scheme a colon belongs to an IPv6 address.
+        assert_eq!(host("fe80::1").as_deref(), Some("fe80::1"));
+        assert_eq!(host("you@"), None);
+        assert_eq!(host(""), None);
     }
 }

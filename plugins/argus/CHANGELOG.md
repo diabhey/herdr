@@ -1,5 +1,12 @@
 # Argus changes
 
+## 0.10.2
+
+- A session you reach with `ssh` from a pane here sits with the machine it runs on, on a level under the server room. Before, it sat on a floor as if it ran in the pane's own folder.
+- Such a session no longer gets the newest transcript in the pane's folder, or that transcript's prompt, checks and spend. They belonged to some other session.
+- Its desk goes by the title the far side set. Its card says which pane reaches it and that its transcript, checks and spend stay on that machine.
+- It plays the building's own done and request sounds. Before, it played those of the floor the pane's folder is on.
+
 ## 0.10.1
 
 - A long report reaches the lead whole. Before, each one was cut to its first 4,000 characters, which lost its findings line.

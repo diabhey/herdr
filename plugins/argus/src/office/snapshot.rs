@@ -173,6 +173,7 @@ fn board(building: &Building) -> Board {
             status: demo.status,
             title: None,
             cwd: Some(demo.folder.into()),
+            ssh: None,
         })
         .collect();
     let labels = Labels {
@@ -427,6 +428,7 @@ fn add_machines(board: &mut Board) {
         status: Status::Working,
         title: None,
         cwd: Some("/demo/work/assets".into()),
+        ssh: None,
     };
     board.ingest_remote("render", Ok((vec![agent], None)), NOW);
     board.ingest_remote("archive", Err("offline".into()), NOW);
