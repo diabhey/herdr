@@ -36,12 +36,38 @@ pub enum State {
     Gone,
 }
 
+/// Why a member whose turn is over has not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stop {
+    /// Its turn ended without the findings line: it asked something, was
+    /// interrupted, or hit an error.
+    NoFindings,
+    /// No transcript can be matched to it.
+    NoTranscript,
+}
+
+impl Stop {
+    /// How long it may sit like that before the office says so. A session
+    /// that just started has no transcript for a moment, so that one waits
+    /// longer.
+    fn patience(self) -> i64 {
+        match self {
+            Stop::NoFindings => 20,
+            Stop::NoTranscript => 60,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Member {
     /// The name of its tab: `access`, `lead`.
     pub role: String,
     /// The pane it runs in, once it has one.
     pub pane: Option<String>,
+    /// The terminal in that pane. herdr gives a closed pane's id to the
+    /// next pane, so the pane alone does not say who sits there.
+    #[serde(default)]
+    pub terminal: Option<String>,
     pub started: i64,
     pub state: State,
     pub report: Option<String>,
@@ -49,6 +75,20 @@ pub struct Member {
     /// looks that missed it. Zero while it is there.
     #[serde(default)]
     pub missing: i64,
+    /// When its turn was first seen over without a report. Zero while it
+    /// works.
+    #[serde(default)]
+    pub stopped: i64,
+    /// Why it has not reported, while its turn is over.
+    #[serde(default)]
+    pub stop: Option<Stop>,
+    /// Whether the office already said that it has stopped.
+    #[serde(default)]
+    pub nudged: bool,
+    /// The size of its transcript when that was last read and held no
+    /// report. An unchanged transcript is not read again.
+    #[serde(default)]
+    pub checked: u64,
 }
 
 impl Member {
@@ -56,10 +96,15 @@ impl Member {
         Member {
             role: role.to_owned(),
             pane: None,
+            terminal: None,
             started: now,
             state: State::Starting,
             report: None,
             missing: 0,
+            stopped: 0,
+            stop: None,
+            nudged: false,
+            checked: 0,
         }
     }
 
@@ -94,20 +139,29 @@ pub struct Run {
     /// Why a member could not be started, to say again if the run ends.
     #[serde(default)]
     pub trouble: Option<String>,
-    /// Whether it was already said that herdr names no transcript for a
-    /// member, so its report can't be read.
+    /// The lead's task, from when the reviewers are done until the lead is
+    /// started. It is on record so that an office taking over starts the
+    /// lead, and so that nobody starts it twice.
     #[serde(default)]
-    pub unnamed: bool,
+    pub pending_lead: Option<String>,
+    /// Whether it was already said that the lead is being held back.
+    #[serde(default)]
+    pub held: bool,
 }
 
 /// What the office sees of a member right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
+    /// herdr didn't answer, which says nothing about who is there.
+    Unknown,
     /// No session in its pane.
     Missing,
-    /// At its desk, not finished.
+    /// At its desk, working or held up by a prompt of its own.
     Busy,
-    /// Its turn is over and this is how it ended.
+    /// Its turn is over without a report. `size` is how big the transcript
+    /// was that showed so; zero when there was none to read.
+    Stopped { size: u64, why: Stop },
+    /// Its turn is over and this is its report.
     Reported(String),
 }
 
@@ -115,8 +169,6 @@ pub enum Seen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Say(String),
-    /// Start the lead with this task.
-    StartLead(String),
     /// Keep the merged report.
     Save(String),
 }
@@ -134,40 +186,49 @@ pub fn count(n: usize) -> String {
     }
 }
 
-/// The counts a report ends with: `3 Important, 5 Nit, 1 Pre-existing`.
+/// Names as a sentence lists them: `access`, `access and deps`,
+/// `access, input and deps`.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
+}
+
+/// The counts a report ends with: `3 Important, 5 Nit, 1 Pre-existing`. The
+/// last such line counts. A heading that only says `Findings:` is not one:
+/// the line has to give a number, or say there are none.
 pub fn findings(report: &str) -> Option<String> {
+    const MARK: &str = "findings:";
+    let dress = |c: char| matches!(c, '*' | '`' | '_');
     report.lines().rev().find_map(|line| {
         let line = line
             .trim()
-            .trim_matches(|c| c == '*' || c == '`' || c == '_');
-        let rest = line.strip_prefix("Findings:").or_else(|| {
-            line.to_ascii_lowercase()
-                .starts_with("findings:")
-                .then(|| &line["findings:".len()..])
-        })?;
-        let rest = rest
+            .trim_start_matches(['#', '>', '-', ' '])
+            .trim_matches(dress);
+        let head = line.get(..MARK.len())?;
+        if !head.eq_ignore_ascii_case(MARK) {
+            return None;
+        }
+        let rest = line[MARK.len()..]
             .trim()
-            .trim_matches(|c| c == '*' || c == '`' || c == '_')
+            .trim_matches(dress)
             .trim_end_matches('.')
             .trim();
-        (!rest.is_empty()).then(|| rest.to_owned())
+        let lower = rest.to_ascii_lowercase();
+        let says = rest.chars().any(|c| c.is_ascii_digit())
+            || lower.starts_with("none")
+            || lower.starts_with("no ");
+        says.then(|| rest.to_owned())
     })
 }
 
-/// Whether a reply is a report and not a question back to you: it ends with
-/// its findings, or at least asks nothing in its last lines.
-pub fn is_report(reply: &str) -> bool {
-    if findings(reply).is_some() {
-        return true;
-    }
-    let closing: Vec<&str> = reply
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .rev()
-        .take(3)
-        .collect();
-    !closing.is_empty() && !closing.iter().any(|line| line.contains('?'))
+/// Whether what a member said holds its report. Only the findings line
+/// says so: a turn can also end on a question, an interruption or an error,
+/// and none of those is a report to hand on.
+pub fn is_report(said: &str) -> bool {
+    findings(said).is_some()
 }
 
 /// A report short enough to hand on. A long one keeps its end: that is
@@ -220,7 +281,8 @@ impl Run {
             phase: Phase::Reviewing,
             at: now,
             trouble: None,
-            unnamed: false,
+            pending_lead: None,
+            held: false,
         }
     }
 
@@ -250,12 +312,72 @@ impl Run {
         }
     }
 
-    /// The member in `pane`, to record what the office learns about it.
-    pub fn member_mut(&mut self, role: &str) -> Option<&mut Member> {
+    fn member_mut(&mut self, role: &str) -> Option<&mut Member> {
         if role == "lead" {
             return self.lead.as_mut();
         }
         self.reviewers.iter_mut().find(|member| member.role == role)
+    }
+
+    /// A member's session was started: record where it sits. One that was
+    /// given up on for never arriving is taken back, as long as the review
+    /// still waits for members like it.
+    pub fn seated(&mut self, role: &str, pane: String, terminal: Option<String>, now: i64) {
+        let wanted = match role {
+            "lead" => self.phase == Phase::Merging,
+            _ => self.phase == Phase::Reviewing,
+        };
+        if let Some(member) = self.member_mut(role) {
+            let never_arrived = member.pane.is_none();
+            member.pane = Some(pane);
+            member.terminal = terminal;
+            member.started = now;
+            if member.state == State::Gone && never_arrived && wanted {
+                member.state = State::Starting;
+            }
+        }
+        self.next_in_line(now);
+    }
+
+    /// A member could not be started.
+    pub fn failed(&mut self, role: &str, why: String, now: i64) {
+        if let Some(member) = self.member_mut(role) {
+            member.state = State::Gone;
+        }
+        self.trouble = Some(why);
+        self.next_in_line(now);
+    }
+
+    /// Reviewers are started one after another, so the ones still to come
+    /// get their time to arrive from now, not from when the run began.
+    fn next_in_line(&mut self, now: i64) {
+        for member in &mut self.reviewers {
+            if member.pane.is_none() && member.state == State::Starting {
+                member.started = now;
+            }
+        }
+    }
+
+    /// Whether the lead is due and not yet started.
+    pub fn lead_waits(&self) -> bool {
+        self.phase == Phase::Merging && self.pending_lead.is_some()
+    }
+
+    /// The lead can't be started just now. Its time to arrive only starts
+    /// when it is. True the first time, so it is said once.
+    pub fn hold_lead(&mut self) -> bool {
+        !std::mem::replace(&mut self.held, true)
+    }
+
+    /// The lead's task, to start it with. Given out once.
+    pub fn take_lead(&mut self, now: i64) -> Option<String> {
+        if !self.lead_waits() {
+            return None;
+        }
+        if let Some(lead) = &mut self.lead {
+            lead.started = now;
+        }
+        self.pending_lead.take()
     }
 
     /// The lead's task: what to do with the reports, then the reports.
@@ -280,27 +402,54 @@ impl Run {
 
     /// Look at one member that is still out and record what shows. A member
     /// without a pane is still being started: there is nothing to look at,
-    /// only a limit on how long that may take.
-    fn observe(member: &mut Member, now: i64, see: &mut dyn FnMut(&Member) -> Seen) {
+    /// only a limit on how long that may take. Returns why it has sat
+    /// stopped for too long, the first time that is so.
+    fn observe(
+        member: &mut Member,
+        now: i64,
+        see: &mut dyn FnMut(&Member) -> Seen,
+    ) -> Option<Stop> {
         if member.settled() {
-            return;
+            return None;
         }
         let late = now - member.started > ARRIVAL_SECONDS;
         if member.pane.is_none() {
             if late {
                 member.state = State::Gone;
             }
-            return;
+            return None;
         }
         match see(member) {
+            // Nothing can be said: not being answered is not the same as
+            // the member being gone. Whatever was missing before the
+            // silence gets its full time again after it.
+            Seen::Unknown => member.missing = 0,
             Seen::Reported(reply) => {
                 member.missing = 0;
+                member.stopped = 0;
+                member.stop = None;
                 member.report = Some(clip(&reply));
                 member.state = State::Reported;
             }
             Seen::Busy => {
                 member.missing = 0;
+                member.stopped = 0;
+                member.stop = None;
+                member.nudged = false;
                 member.state = State::AtWork;
+            }
+            Seen::Stopped { size, why } => {
+                member.missing = 0;
+                member.state = State::AtWork;
+                member.checked = size;
+                member.stop = Some(why);
+                if member.stopped == 0 {
+                    member.stopped = now;
+                }
+                if !member.nudged && now - member.stopped >= why.patience() {
+                    member.nudged = true;
+                    return Some(why);
+                }
             }
             // Gone when it never arrived, or when it had been at its desk
             // and has now been missing for a while.
@@ -317,6 +466,23 @@ impl Run {
                 }
             }
         }
+        None
+    }
+
+    /// What to say about a member that has sat stopped without a report.
+    fn stalled(roles: &[String], why: Stop, otherwise: &str) -> String {
+        let who = listed(roles);
+        match (why, roles.len()) {
+            (Stop::NoFindings, 1) => format!(
+                "{who} has stopped without its findings. Select it and press m to answer it, or close its tab to {otherwise}."
+            ),
+            (Stop::NoFindings, _) => format!(
+                "{who} have stopped without their findings. Select one and press m to answer it, or close its tab to {otherwise}."
+            ),
+            (Stop::NoTranscript, _) => format!(
+                "{who} has stopped, but the office can't tell which transcript is its own, so its report can't be read. Check herdr's Claude integration for that account: herdr integration status."
+            ),
+        }
     }
 
     /// Look at every member that is still out, and say what follows. `see`
@@ -328,11 +494,17 @@ impl Run {
             Phase::Reviewing => {
                 let mut newly_reported = false;
                 let mut left = Vec::new();
+                let mut stalled = false;
+                let mut blind = Vec::new();
                 for member in &mut self.reviewers {
                     if member.settled() {
                         continue;
                     }
-                    Self::observe(member, now, see);
+                    match Self::observe(member, now, see) {
+                        Some(Stop::NoFindings) => stalled = true,
+                        Some(Stop::NoTranscript) => blind.push(member.role.clone()),
+                        None => {}
+                    }
                     newly_reported |= member.state == State::Reported;
                     if member.state == State::Gone {
                         left.push(member.role.clone());
@@ -353,10 +525,33 @@ impl Run {
                     // Who left is said by name; who is done is counted.
                     let mut said = Vec::new();
                     if !left.is_empty() {
-                        said.push(format!("{} left without a report.", left.join(" and ")));
+                        said.push(format!("{} left without a report.", listed(&left)));
                     }
                     if newly_reported {
                         said.push(format!("{reported} of {total} reviewers done."));
+                    }
+                    // One line names everyone who is waiting, so the second
+                    // to stop doesn't push the first off the screen.
+                    if stalled {
+                        let waiting: Vec<String> = self
+                            .reviewers
+                            .iter_mut()
+                            .filter(|member| {
+                                !member.settled() && member.stop == Some(Stop::NoFindings)
+                            })
+                            .map(|member| {
+                                member.nudged = true;
+                                member.role.clone()
+                            })
+                            .collect();
+                        said.push(Self::stalled(
+                            &waiting,
+                            Stop::NoFindings,
+                            "go on without it",
+                        ));
+                    }
+                    for role in blind {
+                        said.push(Self::stalled(&[role], Stop::NoTranscript, ""));
                     }
                     if !said.is_empty() {
                         effects.push(Effect::Say(format!("{name}: {}", said.join(" "))));
@@ -370,7 +565,7 @@ impl Run {
                 } else {
                     self.phase = Phase::Merging;
                     self.lead = Some(Member::new("lead", now));
-                    effects.push(Effect::StartLead(self.lead_task()));
+                    self.pending_lead = Some(self.lead_task());
                     effects.push(Effect::Say(if reported == total {
                         format!(
                             "{name}: all {} done. The lead is merging their reports.",
@@ -384,11 +579,21 @@ impl Run {
                 }
             }
             Phase::Merging => {
+                // Until the office has started the lead, there is nobody to
+                // look at and no clock running.
+                if self.pending_lead.is_some() {
+                    return effects;
+                }
                 let Some(lead) = &mut self.lead else {
                     self.phase = Phase::Ended;
                     return effects;
                 };
-                Self::observe(lead, now, see);
+                if let Some(why) = Self::observe(lead, now, see) {
+                    effects.push(Effect::Say(format!(
+                        "{name}: {}",
+                        Self::stalled(&["lead".into()], why, "end the review")
+                    )));
+                }
                 match lead.state {
                     State::Reported => {
                         let report = lead.report.take().unwrap_or_default();
@@ -433,6 +638,20 @@ fn path(state_dir: &Path) -> PathBuf {
     state_dir.join("reviews.json")
 }
 
+/// Write a file that only its owner can read: a review's findings are not
+/// for everyone who has an account on the machine.
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
+}
+
 /// The runs on record: those at work, and the last few that are over.
 pub fn load(state_dir: &Path) -> Vec<Run> {
     std::fs::read_to_string(path(state_dir))
@@ -458,7 +677,7 @@ pub fn save(state_dir: &Path, runs: &[Run]) {
     let path = path(state_dir);
     let tmp = path.with_extension("json.tmp");
     if let Ok(text) = serde_json::to_string(&kept)
-        && std::fs::write(&tmp, text).is_ok()
+        && write_private(&tmp, &text).is_ok()
     {
         let _ = std::fs::rename(tmp, path);
     }
@@ -509,11 +728,29 @@ mod tests {
         )
     }
 
+    /// Every reviewer has its pane, as after the three launches came back.
     fn seated(run: &mut Run) {
-        for (n, member) in run.reviewers.iter_mut().enumerate() {
-            member.pane = Some(format!("w1:p{}", n + 2));
+        for n in 0..run.reviewers.len() {
+            let role = run.reviewers[n].role.clone();
+            run.seated(
+                &role,
+                format!("w1:p{}", n + 2),
+                Some(format!("term-{n}")),
+                1_000,
+            );
         }
     }
+
+    fn reported(role: &str) -> Seen {
+        Seen::Reported(format!(
+            "{role} report\nFindings: 1 Important, 0 Nit, 0 Pre-existing."
+        ))
+    }
+
+    const STOPPED: Seen = Seen::Stopped {
+        size: 900,
+        why: Stop::NoFindings,
+    };
 
     #[test]
     fn a_run_names_itself_after_the_folder_and_starts_with_every_reviewer_out() {
@@ -534,14 +771,14 @@ mod tests {
     fn the_lead_starts_when_every_reviewer_has_reported_and_gets_their_reports() {
         let mut run = run();
         seated(&mut run);
-        // All at work: nothing to say.
+        assert_eq!(run.reviewers[1].terminal.as_deref(), Some("term-1"));
+        // All at work: nothing to say, and no lead yet.
         assert!(run.step(1_010, &mut |_| Seen::Busy).is_empty());
+        assert_eq!(run.take_lead(1_010), None);
         // Two finish: the office says so, once.
         let mut see = |member: &Member| match member.role.as_str() {
             "deps" => Seen::Busy,
-            role => Seen::Reported(format!(
-                "{role} report\nFindings: 1 Important, 0 Nit, 0 Pre-existing."
-            )),
+            role => reported(role),
         };
         assert_eq!(
             run.step(1_020, &mut see),
@@ -554,18 +791,20 @@ mod tests {
             run.progress().as_deref(),
             Some("security review of storefront 2/3")
         );
-        // The third finishes: the lead is started with all three reports.
-        let effects = run.step(1_030, &mut |member| {
-            Seen::Reported(format!("{} report", member.role))
-        });
-        assert_eq!(run.phase, Phase::Merging);
-        let [Effect::StartLead(task), Effect::Say(said)] = &effects[..] else {
-            panic!("{effects:?}");
-        };
+        // The third finishes: the lead is due, with all three reports.
         assert_eq!(
-            said,
-            "Security review of storefront: all three done. The lead is merging their reports."
+            run.step(1_030, &mut |member| reported(&member.role)),
+            [Effect::Say(
+                "Security review of storefront: all three done. The lead is merging their reports."
+                    .into()
+            )]
         );
+        assert_eq!(run.phase, Phase::Merging);
+        assert!(run.lead_waits());
+        // Until it is started, nothing is looked at and no time runs out.
+        assert!(run.step(1_500, &mut |_| Seen::Missing).is_empty());
+        assert_eq!(run.phase, Phase::Merging);
+        let task = run.take_lead(1_500).expect("the lead's task");
         assert!(
             task.starts_with(&format!(
                 "{}\n\nWhat was reviewed: review the sign-in flow\n",
@@ -579,21 +818,21 @@ mod tests {
                 "{task}"
             );
         }
+        // It is given out once: nobody starts a second lead.
+        assert_eq!(run.take_lead(1_501), None);
+        assert!(!run.lead_waits());
         assert_eq!(
             run.progress().as_deref(),
             Some("security review of storefront: merging")
         );
         // The lead has no pane yet, so nothing it seems to say counts.
-        assert!(
-            run.step(1_031, &mut |_| Seen::Reported("early".into()))
-                .is_empty()
-        );
+        assert!(run.step(1_502, &mut |_| reported("early")).is_empty());
         assert_eq!(run.phase, Phase::Merging);
         // Seated, it reports: the run is ready and the report is kept.
-        run.member_mut("lead").expect("lead").pane = Some("w1:p9".into());
+        run.seated("lead", "w1:p9".into(), Some("term-9".into()), 1_505);
         let report = "Merged.\n\n**Findings: 3 Important, 5 Nit, 1 Pre-existing.**";
         assert_eq!(
-            run.step(1_040, &mut |_| Seen::Reported(report.into())),
+            run.step(1_510, &mut |_| Seen::Reported(report.into())),
             [
                 Effect::Say(
                     "Security review of storefront is ready: 3 Important, 5 Nit, 1 Pre-existing. Read it at the lead's desk."
@@ -605,7 +844,117 @@ mod tests {
         assert_eq!(run.phase, Phase::Ready);
         assert!(!run.active());
         assert_eq!(run.progress(), None);
-        assert!(run.step(1_050, &mut |_| Seen::Missing).is_empty());
+        // The record lets go of the reports: the file and the transcripts have them.
+        assert!(run.reviewers.iter().all(|member| member.report.is_none()));
+        assert!(run.step(1_520, &mut |_| Seen::Missing).is_empty());
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_findings_is_not_a_report_and_is_said_once() {
+        let mut run = run();
+        seated(&mut run);
+        run.step(1_010, &mut |_| Seen::Busy);
+        // One reviewer's turn is over without the findings line: it asked
+        // something, or was interrupted. It is not counted as done.
+        let mut see = |member: &Member| match member.role.as_str() {
+            "deps" => STOPPED,
+            _ => Seen::Busy,
+        };
+        assert!(run.step(1_020, &mut see).is_empty());
+        assert!(run.step(1_039, &mut see).is_empty());
+        assert_eq!(
+            run.step(1_040, &mut see),
+            [Effect::Say(
+                "Security review of storefront: deps has stopped without its findings. Select it and press m to answer it, or close its tab to go on without it."
+                    .into()
+            )]
+        );
+        let deps = &run.reviewers[2];
+        assert_eq!(deps.state, State::AtWork);
+        assert_eq!(deps.checked, 900, "the transcript that was read");
+        // Said once, however long it sits there.
+        assert!(run.step(1_100, &mut see).is_empty());
+        assert_eq!(
+            run.progress().as_deref(),
+            Some("security review of storefront 0/3")
+        );
+        // Answered, it works again; stopping again is said again.
+        run.step(1_110, &mut |_| Seen::Busy);
+        assert!(run.step(1_120, &mut see).is_empty());
+        assert_eq!(run.step(1_140, &mut see).len(), 1);
+        // A second one stops while the first still waits: one line names
+        // both, and neither is said again.
+        run.step(1_150, &mut |_| Seen::Busy);
+        let mut both = |member: &Member| match member.role.as_str() {
+            "input" => Seen::Busy,
+            _ => STOPPED,
+        };
+        assert!(
+            run.step(1_160, &mut |member| match member.role.as_str() {
+                "deps" => STOPPED,
+                _ => Seen::Busy,
+            })
+            .is_empty()
+        );
+        assert!(run.step(1_170, &mut both).is_empty());
+        assert_eq!(
+            run.step(1_180, &mut both),
+            [Effect::Say(
+                "Security review of storefront: access and deps have stopped without their findings. Select one and press m to answer it, or close its tab to go on without it."
+                    .into()
+            )]
+        );
+        assert!(run.step(1_195, &mut both).is_empty());
+        run.step(1_198, &mut |_| Seen::Busy);
+        // A session with no transcript to its name is given longer, and
+        // told apart.
+        let mut blind = |member: &Member| match member.role.as_str() {
+            "access" => Seen::Stopped {
+                size: 0,
+                why: Stop::NoTranscript,
+            },
+            _ => Seen::Busy,
+        };
+        assert!(run.step(1_200, &mut blind).is_empty());
+        assert!(run.step(1_259, &mut blind).is_empty());
+        let said = run.step(1_260, &mut blind);
+        let [Effect::Say(said)] = &said[..] else {
+            panic!("{said:?}");
+        };
+        assert!(
+            said.starts_with(
+                "Security review of storefront: access has stopped, but the office can't tell which transcript is its own"
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn herdr_not_answering_says_nothing_about_who_is_gone() {
+        let mut run = run();
+        seated(&mut run);
+        run.step(1_010, &mut |_| Seen::Busy);
+        // A minute of silence from the server changes nothing.
+        for now in 1_011..1_071 {
+            assert!(run.step(now, &mut |_| Seen::Unknown).is_empty());
+        }
+        assert!(
+            run.reviewers
+                .iter()
+                .all(|member| member.state == State::AtWork && member.missing == 0)
+        );
+        assert_eq!(run.phase, Phase::Reviewing);
+        // A member that was missing before the silence gets its full time
+        // again after it.
+        assert!(run.step(1_080, &mut |_| Seen::Missing).is_empty());
+        assert!(run.step(1_085, &mut |_| Seen::Unknown).is_empty());
+        assert!(run.step(1_086, &mut |_| Seen::Missing).is_empty());
+        assert!(run.step(1_095, &mut |_| Seen::Missing).is_empty());
+        assert!(
+            run.reviewers
+                .iter()
+                .all(|member| member.state == State::AtWork && member.missing == 1_086)
+        );
     }
 
     #[test]
@@ -617,7 +966,7 @@ mod tests {
         // not enough to give up on it.
         let mut see = |member: &Member| match member.role.as_str() {
             "input" => Seen::Missing,
-            role => Seen::Reported(format!("{role} report")),
+            role => reported(role),
         };
         assert_eq!(
             run.step(1_020, &mut see),
@@ -626,20 +975,24 @@ mod tests {
             )]
         );
         assert!(run.step(1_025, &mut see).is_empty());
-        let effects = run.step(1_020 + GONE_SECONDS, &mut see);
-        let [Effect::StartLead(task), Effect::Say(said)] = &effects[..] else {
-            panic!("{effects:?}");
-        };
         assert_eq!(
-            said,
-            "Security review of storefront: 2 of 3 reviewers reported. The lead is merging."
+            run.progress().as_deref(),
+            Some("security review of storefront 2/3")
         );
+        assert_eq!(
+            run.step(1_020 + GONE_SECONDS, &mut see),
+            [Effect::Say(
+                "Security review of storefront: 2 of 3 reviewers reported. The lead is merging."
+                    .into()
+            )]
+        );
+        let task = run.take_lead(1_031).expect("the lead's task");
         assert!(
             task.contains("--- input left without a report ---"),
             "{task}"
         );
         // The lead's pane closes before it reports.
-        run.member_mut("lead").expect("lead").pane = Some("w1:p9".into());
+        run.seated("lead", "w1:p9".into(), None, 1_032);
         run.step(1_040, &mut |_| Seen::Busy);
         assert!(run.step(1_050, &mut |_| Seen::Missing).is_empty());
         // It shows up again: the count starts over.
@@ -666,6 +1019,7 @@ mod tests {
             )]
         );
         assert_eq!(empty.phase, Phase::Ended);
+        assert_eq!(empty.take_lead(1_040), None, "no lead for an ended run");
     }
 
     #[test]
@@ -684,10 +1038,9 @@ mod tests {
                 "Security review of storefront: input left without a report.".into()
             )]
         );
-        // Another reports in the same look as the last one leaves the count.
         assert_eq!(
             run.step(1_030, &mut |member| match member.role.as_str() {
-                "access" => Seen::Reported("access report".into()),
+                "access" => reported("access"),
                 _ => Seen::Busy,
             }),
             [Effect::Say(
@@ -698,12 +1051,15 @@ mod tests {
 
     #[test]
     fn a_run_that_ends_because_nothing_could_start_says_why() {
-        // No reviewer ever got a pane, and the office recorded the reason.
+        // No reviewer could be started, and the office recorded the reason.
         let mut run = run();
-        for member in &mut run.reviewers {
-            member.state = State::Gone;
+        for role in ["access", "input", "deps"] {
+            run.failed(
+                role,
+                format!("Could not start {role}. No such program."),
+                1_002,
+            );
         }
-        run.trouble = Some("Could not start deps. No such program.".into());
         assert_eq!(
             run.step(1_005, &mut |_| Seen::Busy),
             [Effect::Say(
@@ -714,10 +1070,9 @@ mod tests {
         // The reviewers reported, but the lead never got a pane.
         let mut run = super::tests::run();
         seated(&mut run);
-        run.step(1_010, &mut |member| {
-            Seen::Reported(format!("{} report", member.role))
-        });
+        run.step(1_010, &mut |member| reported(&member.role));
         assert_eq!(run.phase, Phase::Merging);
+        assert!(run.take_lead(1_010).is_some());
         assert!(
             run.step(1_020, &mut |_| Seen::Busy).is_empty(),
             "it is given time"
@@ -732,42 +1087,110 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_has_not_arrived_is_given_time_before_it_counts_as_gone() {
+    fn the_lead_is_held_without_its_time_running_out_and_said_once() {
         let mut run = run();
         seated(&mut run);
-        // Not at its desk yet: still starting.
-        assert!(run.step(1_030, &mut |_| Seen::Missing).is_empty());
+        run.step(1_010, &mut |member| reported(&member.role));
+        assert!(run.lead_waits());
+        // Something holds it back for five minutes, such as a building
+        // file that doesn't load.
+        assert!(run.hold_lead(), "said the first time");
+        let held = run.clone();
+        for now in 1_012..1_312 {
+            assert!(!run.hold_lead());
+            assert!(run.step(now, &mut |_| Seen::Missing).is_empty());
+        }
+        assert_eq!(run, held, "nothing to write down while it waits");
+        assert_eq!(run.phase, Phase::Merging);
+        // Free again, it is started with the same task, and has its full
+        // time to arrive.
+        let task = run.take_lead(1_312).expect("still on record");
+        assert!(task.contains("--- Report from access ---"), "{task}");
         assert!(
-            run.reviewers
-                .iter()
-                .all(|member| member.state == State::Starting)
+            run.step(1_312 + ARRIVAL_SECONDS, &mut |_| Seen::Busy)
+                .is_empty()
         );
-        // Long past the time it should have shown up.
-        run.step(1_000 + ARRIVAL_SECONDS + 1, &mut |_| Seen::Missing);
-        assert!(
-            run.reviewers
-                .iter()
-                .all(|member| member.state == State::Gone)
-        );
-        assert_eq!(run.phase, Phase::Ended);
+        assert_eq!(run.phase, Phase::Merging);
     }
 
     #[test]
-    fn a_report_is_told_from_a_question_and_its_counts_are_read_off_the_end() {
+    fn a_member_that_has_not_arrived_is_given_time_and_taken_back_if_it_comes_late() {
+        let mut run = run();
+        // Reviewers start one after another. The first is in; the others
+        // get their time from now.
+        run.seated("access", "w1:p2".into(), None, 1_080);
+        assert!(run.step(1_081, &mut |_| Seen::Busy).is_empty());
+        assert!(
+            run.step(1_080 + ARRIVAL_SECONDS, &mut |_| Seen::Busy)
+                .is_empty()
+        );
+        assert_eq!(run.reviewers[1].state, State::Starting);
+        // Long past the time the next one should have shown up.
+        assert_eq!(
+            run.step(1_081 + ARRIVAL_SECONDS, &mut |_| Seen::Busy),
+            [Effect::Say(
+                "Security review of storefront: input and deps left without a report.".into()
+            )]
+        );
+        assert_eq!(run.reviewers[1].state, State::Gone);
+        // It comes after all: the review still waits for reviewers, so it
+        // is taken back.
+        run.seated("input", "w1:p3".into(), Some("term-3".into()), 1_200);
+        assert_eq!(run.reviewers[1].state, State::Starting);
+        assert_eq!(
+            run.progress().as_deref(),
+            Some("security review of storefront 1/3")
+        );
+        // Seated but not yet seen at its desk: it is still starting.
+        assert!(run.step(1_230, &mut |_| Seen::Missing).is_empty());
+        assert_eq!(run.reviewers[1].state, State::Starting);
+        // One that comes after the review has moved on is not.
+        let mut moved = super::tests::run();
+        moved.seated("access", "w1:p2".into(), None, 1_001);
+        moved.step(1_002 + ARRIVAL_SECONDS, &mut |member| {
+            reported(&member.role)
+        });
+        assert_eq!(moved.phase, Phase::Merging);
+        moved.seated("input", "w1:p3".into(), None, 1_300);
+        assert_eq!(moved.reviewers[1].state, State::Gone);
+    }
+
+    #[test]
+    fn only_the_findings_line_makes_a_report_and_its_counts_are_read_off_the_end() {
         assert_eq!(
             findings("Report\nFindings: 2 Important, 1 Nit, 0 Pre-existing.").as_deref(),
             Some("2 Important, 1 Nit, 0 Pre-existing")
         );
         assert_eq!(findings("x\n**findings: none**\n").as_deref(), Some("none"));
-        assert_eq!(findings("No count here."), None);
+        assert_eq!(
+            findings("## Findings: 1 Important\nmore text after it").as_deref(),
+            Some("1 Important")
+        );
+        // The last one counts.
+        assert_eq!(
+            findings("Findings: 9 Important\nlater\nFindings: 1 Nit.").as_deref(),
+            Some("1 Nit")
+        );
+        // A heading, or the word in a sentence, is not the line.
         assert_eq!(findings("Findings:"), None);
+        assert_eq!(findings("Findings: see below"), None);
+        assert_eq!(findings("My findings: 3 problems"), None);
+        assert_eq!(findings("No count here."), None);
+        assert_eq!(
+            findings("é"),
+            None,
+            "short lines with wide letters are fine"
+        );
         assert!(is_report(
             "All good.\nFindings: 0 Important, 0 Nit, 0 Pre-existing."
         ));
-        assert!(is_report("I looked at three files.\nNothing to fix."));
+        // Turns that end some other way are not reports, question mark or not.
+        assert!(!is_report("I'll start by reading the routes."));
+        assert!(!is_report("API Error: 529 Overloaded"));
+        assert!(!is_report("I looked at three files.\nNothing to fix."));
         assert!(!is_report("Which folder holds the sign-in code?"));
         assert!(!is_report(""));
-        // A long report is cut, and says so.
+        // A long report keeps its end, where the findings are.
         let long = format!("{}\nFindings: 1 Important.", "x".repeat(REPORT_CHARS + 50));
         let clipped = clip(&long);
         assert!(clipped.starts_with("[The start of this report was cut for length.]\n"));
@@ -775,12 +1198,14 @@ mod tests {
             clipped.ends_with("Findings: 1 Important."),
             "the end is what is kept"
         );
+        assert!(is_report(&clipped));
         assert_eq!(count(3), "three");
         assert_eq!(count(12), "12");
     }
 
     #[test]
-    fn runs_are_kept_on_disk_and_old_finished_ones_are_dropped() {
+    fn runs_are_kept_on_disk_privately_and_old_finished_ones_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("argus-reviews-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -795,6 +1220,11 @@ mod tests {
             .collect();
         runs.push(run());
         save(&dir, &runs);
+        let mode = std::fs::metadata(dir.join("reviews.json"))
+            .expect("saved")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "only the owner reads it");
         let loaded = load(&dir);
         assert_eq!(loaded.len(), 21, "twenty finished and the one at work");
         assert_eq!(loaded[0].id, "old5");
@@ -806,18 +1236,39 @@ mod tests {
         );
         // A second and third review that day don't replace the first.
         std::fs::create_dir_all(path.parent().expect("folder")).expect("mkdir");
-        std::fs::write(&path, "first").expect("write");
+        write_private(&path, "first").expect("write");
         let second = report_path(&dir, &runs[0], "2026-12-13");
         assert!(
             second.ends_with("reviews/2026-12-13-storefront-security-review-2.md"),
             "{second:?}"
         );
-        std::fs::write(&second, "second").expect("write");
+        write_private(&second, "second").expect("write");
         let third = report_path(&dir, &runs[0], "2026-12-13");
         assert!(
             third.ends_with("reviews/2026-12-13-storefront-security-review-3.md"),
             "{third:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_record_written_by_the_first_release_still_loads() {
+        // 0.10.0 had `unnamed` and none of the later fields.
+        let old = r#"[{"id":"r0","team":"security-review","title":"Security review",
+            "subject":"storefront","folder":"/work/storefront","floor":"work",
+            "harness":"claude","task":"the sign-in flow","merge":"Merge these.",
+            "socket":"/run/a.sock",
+            "reviewers":[{"role":"access","pane":"w2:p1","started":1000,"state":"AtWork",
+                          "report":null,"missing":0}],
+            "lead":null,"phase":"Reviewing","at":1000,"trouble":null,"unnamed":true}]"#;
+        let runs: Vec<Run> = serde_json::from_str(old).expect("loads");
+        let member = &runs[0].reviewers[0];
+        assert_eq!(member.terminal, None);
+        assert_eq!(
+            (member.stopped, member.stop, member.nudged, member.checked),
+            (0, None, false, 0)
+        );
+        assert_eq!(runs[0].pending_lead, None);
+        assert!(!runs[0].held);
     }
 }

@@ -95,6 +95,8 @@ fn save_started(state_dir: &Path, started: &HashMap<String, Started>) {
 struct Begun {
     pane_id: String,
     tab_id: String,
+    /// The terminal herdr made for it, when herdr said.
+    terminal_id: Option<String>,
     started: Started,
     /// What to say: the harness and the folder.
     label: String,
@@ -209,6 +211,7 @@ fn begin_with(
     Ok(Begun {
         pane_id: opened.pane_id,
         tab_id: opened.tab_id,
+        terminal_id: opened.terminal_id,
         started: Started {
             floor: floor.id.clone(),
             harness: harness.id.clone(),

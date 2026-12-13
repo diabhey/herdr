@@ -1,5 +1,16 @@
 # Argus changes
 
+## 0.10.1
+
+- A long report reaches the lead whole. Before, each one was cut to its first 4,000 characters, which lost its findings line.
+- Only what ends with a findings line counts as a report. A reviewer that was interrupted or hit an error is no longer counted as done, and the office says when a reviewer or the lead has stopped without reporting.
+- What a reviewer said before you answered its question stays part of its report.
+- A herdr server that stops answering for a while no longer ends a review. A closed tab whose pane id herdr gives to a new session is not mistaken for the reviewer.
+- A lead that is due while the building file doesn't load waits until it does.
+- The popup refuses a review team while the dialog is still open, so the task you typed is kept.
+- Saved reports and the review record are readable only by you.
+- The list shows how a long reply ends. Before, a reply over 4,000 characters was shown by a line from its middle.
+
 ## 0.10.0
 
 - Start a security review by a team from the launcher: pick Security review team in the Persona field and say what to review. Three read-only reviewers look at access, input and dependencies, each at its own desk.

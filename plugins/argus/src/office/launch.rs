@@ -75,6 +75,9 @@ pub struct Launcher {
     persona: usize,
     /// How many reviewers each of the building's teams has.
     reviewers: Vec<usize>,
+    /// Whether this office can run a review: the popup can't, since it is
+    /// the office tab that starts the lead.
+    pub runs_reviews: bool,
     task: String,
     field: Field,
     trouble: Option<String>,
@@ -202,6 +205,7 @@ impl Launcher {
                 .iter()
                 .map(|team| team.reviewers.len())
                 .collect(),
+            runs_reviews: true,
             task: String::new(),
             field: Field::Folder,
             trouble: None,
@@ -286,6 +290,15 @@ impl Launcher {
         }
         let pick = self.personas[self.persona].0;
         if matches!(pick, Pick::Team(_)) {
+            // Said here, while what was typed is still in the dialog.
+            if !self.runs_reviews {
+                self.field = Field::Persona;
+                self.trouble = Some(
+                    "Start a review team from the office tab, not the popup: the office tab is what starts the lead."
+                        .into(),
+                );
+                return Step::Stay;
+            }
             // A review needs a subject, and reports the lead can be handed.
             if self.task.trim().is_empty() {
                 self.field = Field::Task;
@@ -810,6 +823,26 @@ id = "codex"
         assert_eq!(request.team, Some(0));
         assert_eq!(request.persona, None);
         assert_eq!(request.task, "the sign-in flow");
+        // The popup can't run a review. It says so with the dialog still
+        // open, so what was typed is not lost.
+        let list = folders(&building, 0, &[], &[]);
+        let mut popup = Launcher::new(&building, 0, list, None).expect("opens");
+        popup.runs_reviews = false;
+        popup.key(key(KeyCode::Tab));
+        popup.key(key(KeyCode::Tab));
+        popup.key(key(KeyCode::Up));
+        popup.key(key(KeyCode::Tab));
+        popup.paste("the sign-in flow");
+        assert_eq!(popup.key(key(KeyCode::Enter)), Step::Stay);
+        assert!(
+            popup
+                .trouble
+                .as_deref()
+                .is_some_and(|trouble| trouble.contains("from the office tab")),
+            "{:?}",
+            popup.trouble
+        );
+        assert_eq!(popup.task, "the sign-in flow");
         // A persona still starts one session, with no team.
         let mut dialog = Launcher::new(
             &building,

@@ -456,6 +456,17 @@ impl SessionsView {
     }
 }
 
+/// What the office can say about a desk when asked who sits there.
+#[derive(Debug)]
+pub enum Desk<'a> {
+    /// herdr didn't answer, which says nothing about who is there.
+    Unknown,
+    /// No session there, or another one than was asked about.
+    Empty,
+    /// A session, and its transcript when herdr names it.
+    There(Status, Option<&'a Session>),
+}
+
 pub struct Board {
     feed: Feed,
     /// Socket of the server this board watches; live sessions belong to it.
@@ -1326,16 +1337,37 @@ impl Board {
         )
     }
 
-    /// A session at its desk on this machine, by pane: what it is doing, and
-    /// its transcript when herdr says which one it writes. A transcript
-    /// guessed from the folder would not do: a team shares one folder.
-    pub fn at_desk(&self, pane_id: &str) -> Option<(Status, Option<&Session>)> {
+    /// Who is at a desk on this machine, by pane: what the session there is
+    /// doing, and its transcript when herdr says which one it writes. A
+    /// transcript guessed from the folder would not do: a team shares one
+    /// folder. `terminal` is the terminal that was started there: a later
+    /// session that was given the same pane id is somebody else, and the
+    /// desk counts as empty.
+    pub fn at_desk(&self, pane_id: &str, terminal: Option<&str>) -> Desk<'_> {
+        // No answer from herdr is not an empty desk.
+        if self.feed.agents.is_none() {
+            return Desk::Unknown;
+        }
+        self.session_at(pane_id, terminal)
+            .map_or(Desk::Empty, |(status, session)| {
+                Desk::There(status, session)
+            })
+    }
+
+    fn session_at(
+        &self,
+        pane_id: &str,
+        terminal: Option<&str>,
+    ) -> Option<(Status, Option<&Session>)> {
         let lane = self
             .lanes
             .iter()
             .find(|lane| lane.session == self.session && lane.pane_id == pane_id)?;
         let status = lane.live?;
         let agent = self.agent_of(lane)?;
+        if terminal.is_some_and(|terminal| agent.target.terminal_id != terminal) {
+            return None;
+        }
         let session = provider_of(agent).and_then(|provider| {
             let id = agent
                 .target

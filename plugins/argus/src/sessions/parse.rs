@@ -24,6 +24,8 @@ pub struct Parser {
     last_at: Option<i64>,
     /// A title the user set wins over the generated ones that follow it.
     custom_title: bool,
+    /// Keep what the session said whole. Everything else is still cut.
+    whole_replies: bool,
 }
 
 impl Parser {
@@ -34,7 +36,15 @@ impl Parser {
             tools: HashMap::new(),
             last_at: None,
             custom_title: false,
+            whole_replies: false,
         }
+    }
+
+    /// Keep replies at their full length. A view shows the start of a long
+    /// text; whoever needs how a reply ends, or all of it, asks for this.
+    pub fn whole_replies(mut self) -> Self {
+        self.whole_replies = true;
+        self
     }
 
     pub fn line(&mut self, line: &str, meta: &mut Meta, out: &mut Vec<Event>) {
@@ -49,7 +59,11 @@ impl Parser {
     }
 
     fn push(&self, out: &mut Vec<Event>, at: Option<i64>, kind: Kind, label: &str, text: String) {
-        let text = keep(text.trim());
+        let text = if self.whole_replies && kind == Kind::Reply {
+            text.trim().to_owned()
+        } else {
+            keep(text.trim())
+        };
         if text.is_empty() && kind != Kind::Tool {
             return;
         }

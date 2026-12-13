@@ -1584,6 +1584,12 @@ fn a_session_asking_for_a_choice_takes_keys_until_it_carries_on() {
 fn a_desk_is_read_by_pane_with_the_transcript_herdr_names_and_no_other() {
     let mut board = board();
     let now = 100_000;
+    let there = |desk: Desk| match desk {
+        Desk::There(status, session) => (status, session.map(|session| session.id.clone())),
+        other => panic!("{other:?}"),
+    };
+    // Before herdr has answered at all, nothing can be said.
+    assert!(matches!(board.at_desk("c1", None), Desk::Unknown));
     // Two Claude sessions in one folder: only the reported id tells them apart.
     board.ingest(
         agents(vec![
@@ -1596,22 +1602,31 @@ fn a_desk_is_read_by_pane_with_the_transcript_herdr_names_and_no_other() {
         session(Provider::Claude, "c1", "/w", now - 10),
         session(Provider::Claude, "c2", "/w", now - 5),
     ]);
-    let (status, session) = board.at_desk("c1").expect("at its desk");
-    assert_eq!(status, Status::Done);
-    assert_eq!(session.map(|session| session.id.as_str()), Some("c1"));
-    let (status, session) = board.at_desk("c2").expect("at its desk");
-    assert_eq!(status, Status::Working);
-    assert_eq!(session.map(|session| session.id.as_str()), Some("c2"));
-    assert!(board.at_desk("nobody").is_none());
+    assert_eq!(
+        there(board.at_desk("c1", None)),
+        (Status::Done, Some("c1".to_owned()))
+    );
+    assert_eq!(
+        there(board.at_desk("c2", Some("term-c2"))),
+        (Status::Working, Some("c2".to_owned()))
+    );
+    assert!(matches!(board.at_desk("nobody", None), Desk::Empty));
+    // The pane id was given to another terminal since: that is not the
+    // session that was started there.
+    assert!(matches!(board.at_desk("c2", Some("term-old")), Desk::Empty));
     // A session herdr gives no id for has no transcript to trust, even
     // though one in the same folder is on record.
     let mut unnamed = claude("c3", Status::Idle, "/w");
     unnamed.target.agent_session = None;
     board.ingest(agents(vec![unnamed]), now + 1);
-    let (status, session) = board.at_desk("c3").expect("at its desk");
-    assert_eq!(status, Status::Idle);
-    assert!(session.is_none());
-    assert!(board.at_desk("c1").is_none(), "its pane closed");
+    assert_eq!(there(board.at_desk("c3", None)), (Status::Idle, None));
+    assert!(
+        matches!(board.at_desk("c1", None), Desk::Empty),
+        "its pane closed"
+    );
+    // herdr stops answering: that is not everybody leaving.
+    board.ingest(Feed::default(), now + 2);
+    assert!(matches!(board.at_desk("c3", None), Desk::Unknown));
     // A team at work is said in the header.
     board.set_reviews(vec!["security review of storefront 2/3".into()]);
     let drawn = render(&mut board, 140, 20);

@@ -240,6 +240,9 @@ pub fn pane(pane_id: &str) -> anyhow::Result<Pane> {
 pub struct Opened {
     pub pane_id: String,
     pub tab_id: String,
+    /// The terminal in the pane. Unlike a pane id, herdr never gives the
+    /// same one out twice.
+    pub terminal_id: Option<String>,
 }
 
 fn opened(value: &serde_json::Value) -> anyhow::Result<Opened> {
@@ -252,6 +255,9 @@ fn opened(value: &serde_json::Value) -> anyhow::Result<Opened> {
     Ok(Opened {
         pane_id: text(["root_pane", "pane_id"])?,
         tab_id: text(["tab", "tab_id"])?,
+        terminal_id: value["result"]["root_pane"]["terminal_id"]
+            .as_str()
+            .map(str::to_owned),
     })
 }
 

@@ -173,7 +173,8 @@ fn summarise(
     // Long tool output can bury the last prompt, so look further back until
     // one turns up. The title only needs the first, nearest window.
     for (step, window) in PROMPT_WINDOWS.into_iter().enumerate() {
-        let mut parser = Parser::new(provider, None);
+        // Whole replies: how a long one ends is past where a view cuts it.
+        let mut parser = Parser::new(provider, None).whole_replies();
         let mut meta = Meta::default();
         // The widest window read is the one that reaches the last ask, so its
         // evidence is the one that counts.
@@ -259,44 +260,30 @@ fn cursor_folder(project: &str) -> String {
         .unwrap_or_else(|| format!("/{}", project.replace('-', "/")))
 }
 
-/// How far back to look for the end of a session's last turn.
-const REPLY_WINDOWS: [u64; 3] = [256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024];
+/// How far back to read for what a session said.
+const SAID_TAIL: u64 = 2 * 1024 * 1024;
 
-/// Everything the session itself said since it was last asked something:
-/// its report, when the session is a reviewer. None while it has said
-/// nothing, and once it is asked something more.
-pub fn final_reply(provider: Provider, path: &Path) -> Option<String> {
+/// Everything the session itself said, at full length, as far back as the
+/// end of its transcript reaches: its report, when the session is a
+/// reviewer. What it was asked in between is left out, so a report stays
+/// whole when you answer a question or ask for something more. None when it
+/// has said nothing.
+pub fn said(provider: Provider, path: &Path) -> Option<String> {
     let len = std::fs::metadata(path).map_or(0, |meta| meta.len());
-    let widest = REPLY_WINDOWS[REPLY_WINDOWS.len() - 1];
-    for window in REPLY_WINDOWS {
-        let mut parser = Parser::new(provider, None);
-        let mut meta = Meta::default();
-        let mut asked = false;
-        let mut said: Vec<String> = Vec::new();
-        for line in lines(path, len.saturating_sub(window), window) {
-            let mut events = Vec::new();
-            parser.line(&line, &mut meta, &mut events);
-            for event in events {
-                match event.kind {
-                    Kind::Prompt => {
-                        asked = true;
-                        said.clear();
-                    }
-                    Kind::Reply if event.actor.is_none() && !event.text.trim().is_empty() => {
-                        said.push(event.text.trim().to_owned());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // The window should reach back to the ask, or the reply may be cut.
-        // The widest one is as far as this looks: the end of a turn that
-        // long is still worth having.
-        if asked || window >= len || window == widest {
-            return (!said.is_empty()).then(|| said.join("\n\n"));
-        }
+    let mut parser = Parser::new(provider, None).whole_replies();
+    let mut meta = Meta::default();
+    let mut said: Vec<String> = Vec::new();
+    for line in lines(path, len.saturating_sub(SAID_TAIL), SAID_TAIL) {
+        let mut events = Vec::new();
+        parser.line(&line, &mut meta, &mut events);
+        said.extend(
+            events
+                .into_iter()
+                .filter(|event| event.kind == Kind::Reply && event.actor.is_none())
+                .map(|event| event.text),
+        );
     }
-    None
+    (!said.is_empty()).then(|| said.join("\n\n"))
 }
 
 /// The whole lines inside `[start, start + max)`. A start mid-line skips to
@@ -410,8 +397,8 @@ mod tests {
     }
 
     #[test]
-    fn a_report_is_everything_a_session_said_since_it_was_last_asked() {
-        let path = std::env::temp_dir().join(format!("argus-final-{}.jsonl", std::process::id()));
+    fn what_a_session_said_is_read_whole_and_across_what_it_was_asked() {
+        let path = std::env::temp_dir().join(format!("argus-said-{}.jsonl", std::process::id()));
         let user = |text: &str| {
             format!("{{\"type\":\"user\",\"cwd\":\"/w\",\"message\":{{\"content\":{text:?}}}}}\n")
         };
@@ -422,26 +409,51 @@ mod tests {
         };
         // Asked, and nothing said yet.
         std::fs::write(&path, user("review the sign-in flow")).expect("write");
-        assert_eq!(final_reply(Provider::Claude, &path), None);
-        // Two replies in the same turn are one report, in order.
+        assert_eq!(said(Provider::Claude, &path), None);
+        // Two replies in the same turn come back in order.
         let turn = [
             user("review the sign-in flow"),
             assistant("I read the routes first."),
-            assistant("The link stays valid. auth/magic.ts:58\nFindings: 1 Important, 0 Nit, 0 Pre-existing."),
+            assistant("The link stays valid. auth/magic.ts:58\nWhich mail service sends it?"),
         ]
         .concat();
         std::fs::write(&path, &turn).expect("write");
         assert_eq!(
-            final_reply(Provider::Claude, &path).as_deref(),
+            said(Provider::Claude, &path).as_deref(),
             Some(
-                "I read the routes first.\n\nThe link stays valid. auth/magic.ts:58\nFindings: 1 Important, 0 Nit, 0 Pre-existing."
+                "I read the routes first.\n\nThe link stays valid. auth/magic.ts:58\nWhich mail service sends it?"
             )
         );
-        // Asked again: what it said before is no longer its last word.
-        std::fs::write(&path, format!("{turn}{}", user("and the mail template?"))).expect("write");
-        assert_eq!(final_reply(Provider::Claude, &path), None);
+        // Answered, it goes on: what it said before the answer is still
+        // part of its report, and the answer itself is not.
+        let report = format!(
+            "{}\nFindings: 1 Important, 0 Nit, 0 Pre-existing.",
+            "The token is logged in clear. auth/magic.ts:71\n".repeat(200)
+        );
+        assert!(report.len() > 8_000, "longer than a view keeps");
+        std::fs::write(
+            &path,
+            format!("{turn}{}{}", user("the in-house one"), assistant(&report)),
+        )
+        .expect("write");
+        let all = said(Provider::Claude, &path).expect("it said something");
+        assert!(all.starts_with("I read the routes first.\n\n"), "{all}");
+        assert!(!all.contains("the in-house one"));
+        // The long reply is whole: its last line is where the findings are.
+        assert!(
+            all.ends_with("Findings: 1 Important, 0 Nit, 0 Pre-existing."),
+            "{}",
+            &all[all.len() - 80..]
+        );
+        assert_eq!(all.matches("The token is logged in clear.").count(), 200);
+        // The list reads how a long reply ends from its real end too.
+        let session = summarise(Provider::Claude, &path, String::new(), 0, &[]);
+        assert_eq!(
+            crate::sessions::question(session.last_reply.as_deref().unwrap_or_default()),
+            "Findings: 1 Important, 0 Nit, 0 Pre-existing."
+        );
         let _ = std::fs::remove_file(&path);
-        assert_eq!(final_reply(Provider::Claude, &path), None);
+        assert_eq!(said(Provider::Claude, &path), None);
     }
 
     #[test]

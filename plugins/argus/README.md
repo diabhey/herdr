@@ -325,15 +325,17 @@ Pick **Security review team** in the launcher's Persona field, say what to revie
 | `deps` | Dependencies and their versions, configuration and defaults, cryptography, and the build and deploy files |
 
 1. The three reviewers start together. Each is a session at its own desk, in a tab named after its part.
-2. A reviewer ends its report with a count, such as `Findings: 2 Important, 1 Nit, 0 Pre-existing.` The line that counts sessions also counts the reviewers that are done: `security review of storefront 2/3`.
+2. A reviewer ends its report with a count, such as `Findings: 2 Important, 1 Nit, 0 Pre-existing.` Only that line makes what it said a report. The line that counts sessions also counts the reviewers that are done: `security review of storefront 2/3`.
 3. When every reviewer has reported, the office starts a fourth session in a tab named `lead` and hands it the reports. The lead merges them into one report and adds no findings of its own.
-4. The office says when the review is ready and how many findings it has. Read the report at the lead's desk. Argus also saves it under `reviews/` in the plugin's state folder, one file per review.
+4. The office says when the review is ready and how many findings it has. Read the report at the lead's desk. Argus also saves it under `reviews/` in the plugin's state folder, one file per review, readable only by you.
 
 One review is four sessions on your subscription. All four start in Claude's plan mode and are told not to edit files.
 
-A reviewer that ends its turn on a question has not reported. It shows as waiting, like any session, and you answer it with `m`. A reviewer whose tab you close is left out: the lead starts once the others have reported, and is told who left. If no reviewer reports, the review ends without a lead.
+A reviewer whose turn ends without the findings line has not reported. It asked you something, was interrupted, or hit an error. It shows as waiting, like any session, and after twenty seconds the office says which one it is. Answer it with `m`: what it said before your answer stays part of its report. A reviewer whose tab you close is left out: the lead starts once the others have reported, and is told who left. If no reviewer reports, the review ends without a lead. The same goes for the lead: no findings line, no finished review.
 
-The office tab runs the review, so start one there and not in the popup. A review in progress carries on when the office restarts. It ends with a herdr restart, because that ends its sessions.
+The lead is handed everything a reviewer said, whole. A report longer than 12,000 characters keeps its end, where the findings are.
+
+The office tab runs the review, so start one there and not in the popup. A review in progress carries on when the office restarts, and waits when herdr stops answering. A herdr restart ends its sessions: reviewers that had not reported by then are left out. A lead that is due while the building file doesn't load waits until it does.
 
 The team needs Claude Code because herdr's Claude integration says which transcript each session writes. The four sessions share one folder, so nothing else tells their reports apart. If a reviewer has stopped and the office can't read its report, the office says so. Check the integration with `herdr integration status`.
 

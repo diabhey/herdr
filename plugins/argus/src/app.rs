@@ -662,7 +662,10 @@ impl App {
         let folders = office::launch::folders(&self.board.building, floor, &live, &recent);
         let prefer = self.board.selected_kind();
         match Launcher::new(&self.board.building, floor, folders, prefer.as_deref()) {
-            Ok(launcher) => self.launcher = Some(launcher),
+            Ok(mut launcher) => {
+                launcher.runs_reviews = self.pin.is_some();
+                self.launcher = Some(launcher);
+            }
             Err(why) => self.board.notice = Some(why),
         }
     }
@@ -791,10 +794,12 @@ impl App {
             .position(|harness| harness.id == run.harness);
         let (Some(team), Some(floor), Some(harness)) = (team, floor, harness) else {
             // The next look ends the run and says this.
-            if let Some(lead) = run.member_mut("lead") {
-                lead.state = reviews::State::Gone;
-            }
-            run.trouble = Some("Its team, floor or harness left the building file.".into());
+            run.failed(
+                "lead",
+                "Its team, floor or harness left the building file.".into(),
+                now(),
+            );
+            reviews::save(&self.state_dir, &self.reviews);
             return;
         };
         let (folder, id) = (PathBuf::from(&run.folder), id.to_owned());
@@ -829,10 +834,18 @@ impl App {
         };
         let path = reviews::report_path(&self.state_dir, run, &sessions::local_day(at).0);
         let text = format!("# {}\n\n{}\n\n{report}\n", run.name(), run.task);
+        // Findings are for the owner's eyes: the folder and the file both.
+        let folder = |dir: &Path| {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+        };
         let written = path
             .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, text));
+            .map_or(Ok(()), folder)
+            .and_then(|()| reviews::write_private(&path, &text));
         if let Err(error) = written {
             self.board.notice = Some(format!(
                 "{} is ready, but its report could not be saved. {error}",
@@ -852,7 +865,11 @@ impl App {
             self.reviews = reviews::load(&self.state_dir);
         }
         if self.pin.is_some() {
+            // A building file that doesn't load stops new sessions, and a
+            // lead is one: it waits, with its task on record.
+            let held = self.board.building_trouble.is_some();
             let mut todo = Vec::new();
+            let mut leads = Vec::new();
             let mut changed = false;
             for run in &mut self.reviews {
                 if !run.active() || run.socket != self.socket {
@@ -861,31 +878,34 @@ impl App {
                 let before = run.clone();
                 let board = &self.board;
                 let mut effects = run.step(at, &mut |member| see(board, member));
-                if run.active()
-                    && !run.unnamed
-                    && effects.is_empty()
-                    && let Some(role) = unnamed(board, run, at)
-                {
-                    run.unnamed = true;
-                    effects.push(reviews::Effect::Say(format!(
-                        "{}: {role} has stopped, but the office can't tell which transcript is its own, so its report can't be read. Check herdr's Claude integration for that account: herdr integration status.",
-                        run.name()
-                    )));
+                if run.lead_waits() {
+                    if !held {
+                        leads.extend(run.take_lead(at).map(|task| (run.id.clone(), task)));
+                    } else if run.hold_lead() {
+                        effects.push(reviews::Effect::Say(format!(
+                            "{}: the reviewers are done. The lead starts when the building file loads again.",
+                            run.name()
+                        )));
+                    }
                 }
                 changed |= *run != before;
                 todo.push((run.id.clone(), effects));
+            }
+            // On record before anything starts: a lead that is being
+            // started is never due a second time.
+            if changed {
+                reviews::save(&self.state_dir, &self.reviews);
+            }
+            for (id, task) in leads {
+                self.start_lead(&id, task);
             }
             for (id, effects) in todo {
                 for effect in effects {
                     match effect {
                         reviews::Effect::Say(text) => self.board.notice = Some(text),
-                        reviews::Effect::StartLead(task) => self.start_lead(&id, task),
                         reviews::Effect::Save(report) => self.keep_report(&id, &report, at),
                     }
                 }
-            }
-            if changed {
-                reviews::save(&self.state_dir, &self.reviews);
             }
         }
         self.board.set_reviews(
@@ -1298,10 +1318,7 @@ impl App {
                                 .insert(gate::key(&self.socket, &begun.pane_id), begun.started);
                             save_started(&self.state_dir, &self.started);
                             self.board.set_started(self.started.clone());
-                            if let Some(member) = review.member_mut(&role) {
-                                member.pane = Some(begun.pane_id);
-                                member.started = now();
-                            }
+                            review.seated(&role, begun.pane_id, begun.terminal_id, now());
                             // The last reviewer is in: say the team is at work.
                             let seated = review.reviewers.iter().all(|member| {
                                 member.pane.is_some() || member.state == reviews::State::Gone
@@ -1314,12 +1331,9 @@ impl App {
                             }
                         }
                         Err(why) => {
-                            if let Some(member) = review.member_mut(&role) {
-                                member.state = reviews::State::Gone;
-                            }
                             let said = format!("Could not start {role}. {why}");
                             self.board.notice = Some(format!("{name}: {said}"));
-                            review.trouble = Some(said);
+                            review.failed(&role, said, now());
                         }
                     }
                     reviews::save(&self.state_dir, &self.reviews);
@@ -1355,54 +1369,44 @@ impl App {
     }
 }
 
-/// What the office sees of a review team's member: gone, still at it, or
-/// done with a report. A turn that ended on a question is not a report: the
-/// session shows as waiting, and you can answer it.
+/// What the office sees of a review team's member. Its turn being over is
+/// not enough to call it done: only a report with its findings line is. A
+/// turn that ended on a question, an interruption or an error leaves the
+/// session waiting at its desk, where you can answer it.
 fn see(board: &Board, member: &reviews::Member) -> reviews::Seen {
+    use board::Desk;
     use board::model::Status;
-    let Some((status, session)) = member.pane.as_deref().and_then(|pane| board.at_desk(pane))
-    else {
-        return reviews::Seen::Missing;
+    use reviews::{Seen, Stop};
+    let Some(pane) = member.pane.as_deref() else {
+        return Seen::Missing;
     };
-    // How its last reply ends is on record already, so a session that is
-    // waiting on an answer costs nothing to look at. The whole reply is
-    // read once, when it ends like a report.
-    if matches!(status, Status::Done | Status::Idle)
-        && let Some(session) = session
-        && session
-            .last_reply
-            .as_deref()
-            .is_some_and(reviews::is_report)
-        && let Some(reply) = sessions::catalog::final_reply(session.provider, &session.path)
-        && reviews::is_report(&reply)
-    {
-        return reviews::Seen::Reported(reply);
+    let (status, session) = match board.at_desk(pane, member.terminal.as_deref()) {
+        Desk::Unknown => return Seen::Unknown,
+        Desk::Empty => return Seen::Missing,
+        Desk::There(status, session) => (status, session),
+    };
+    if !matches!(status, Status::Done | Status::Idle) {
+        return Seen::Busy;
     }
-    reviews::Seen::Busy
-}
-
-/// How long a member may sit finished with no transcript to its name before
-/// the office says its report can't be read.
-const UNNAMED_SECONDS: i64 = 45;
-
-/// A member that has stopped working while herdr names no transcript for
-/// it: its report can't be told from another session's in the same folder.
-fn unnamed(board: &Board, run: &reviews::Run, at: i64) -> Option<String> {
-    use board::model::Status;
-    run.reviewers
-        .iter()
-        .chain(&run.lead)
-        .filter(|member| at - member.started > UNNAMED_SECONDS)
-        .find(|member| {
-            matches!(
-                member.pane.as_deref().and_then(|pane| board.at_desk(pane)),
-                Some((Status::Done | Status::Idle, None))
-            ) && matches!(
-                member.state,
-                reviews::State::Starting | reviews::State::AtWork
-            )
-        })
-        .map(|member| member.role.clone())
+    let Some(session) = session else {
+        return Seen::Stopped {
+            size: 0,
+            why: Stop::NoTranscript,
+        };
+    };
+    let stopped = Seen::Stopped {
+        size: session.size,
+        why: Stop::NoFindings,
+    };
+    // A transcript that held no report and hasn't grown still holds none,
+    // so a session that waits on an answer is read once, not every second.
+    if session.size == member.checked {
+        return stopped;
+    }
+    match sessions::catalog::said(session.provider, &session.path) {
+        Some(said) if reviews::is_report(&said) => Seen::Reported(said),
+        _ => stopped,
+    }
 }
 
 /// The pane and tab the office key was last pressed in, written by
