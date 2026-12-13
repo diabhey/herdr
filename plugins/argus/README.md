@@ -318,15 +318,14 @@ Review is the one job where several sessions beat one. A reader who did not writ
 
 Pick **Security review team** in the launcher's Persona field, say what to review in Task, and press `Enter`. The harness has to be Claude Code.
 
-1. Three reviewers start. Each is a session at its own desk, in a tab named after its part.
+| Reviewer | Looks at |
+| --- | --- |
+| `access` | Sign-in, sessions, permissions and tokens, and how secrets and personal data are stored, logged and sent |
+| `input` | What untrusted input can reach: queries, commands, paths, templates, redirects and parsing |
+| `deps` | Dependencies and their versions, configuration and defaults, cryptography, and the build and deploy files |
 
-   | Reviewer | Looks at |
-   | --- | --- |
-   | `access` | Sign-in, sessions, permissions and tokens, and how secrets and personal data are stored, logged and sent |
-   | `input` | What untrusted input can reach: queries, commands, paths, templates, redirects and parsing |
-   | `deps` | Dependencies and their versions, configuration and defaults, cryptography, and the build and deploy files |
-
-2. A reviewer ends its report with a count, such as `Findings: 2 Important, 1 Nit, 0 Pre-existing.` The line above the session list counts the reviewers that are done: `security review of storefront 2/3`.
+1. The three reviewers start together. Each is a session at its own desk, in a tab named after its part.
+2. A reviewer ends its report with a count, such as `Findings: 2 Important, 1 Nit, 0 Pre-existing.` The line that counts sessions also counts the reviewers that are done: `security review of storefront 2/3`.
 3. When every reviewer has reported, the office starts a fourth session in a tab named `lead` and hands it the reports. The lead merges them into one report and adds no findings of its own.
 4. The office says when the review is ready and how many findings it has. Read the report at the lead's desk. Argus also saves it under `reviews/` in the plugin's state folder, one file per review.
 
