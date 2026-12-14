@@ -213,9 +213,11 @@ Every floor is a strip, the ground floor lowest. The floors share the height the
 
 Shirts follow the harness: Claude orange, Codex green, Cursor blue, Gemini purple, Copilot violet, opencode amber. Desks keep their order by pane, so nobody moves when their status changes. Click a desk to select its session and click it again to inspect it.
 
-Use the arrows to go straight to a desk or take the lift. To walk at your own pace, hide the list and hold `Shift` with the arrows. Walk along the aisle in front of the desks. On a floor with several rows, the passage at the right connects them. The highlight follows the desk you approach. Press `Enter` to inspect it.
+Each arrow key moves the way it points. `←` and `→` go to the desk on that side. `↑` and `↓` go to the desk in the row above or below, and from the top or bottom row to the next floor, where you arrive in the column you left. A row shorter than the one you left ends at its last desk. `→` past a row's last desk is the lift, and from the lift `↑` and `↓` ride to the lift on the next floor. Your character walks to wherever the selection goes. Press `Enter` to inspect the session there.
 
-The stairs sit beside the lift when space permits. Press `<` to go down or `>` to go up. In a short pane, go down past the server room to bring one remote level into view. Return to a local floor before starting a new session.
+To walk at your own pace, hold `Shift` with the arrows. Walk along the aisle in front of the desks. On a floor with several rows, the gap beside each desk and the passage at the right connect them. The highlight follows the desk you approach.
+
+The stairs sit beside the lift when space permits. Press `<` to go down or `>` to go up, from any row. In a short pane, go down past the server room to bring one remote level into view. Return to a local floor before starting a new session.
 
 `z` opens the selected floor to fill the screen. Each desk then has room under it for what the session was asked and what each of its agents is for. An agent that is writing right now is lit. `Esc` goes back to the whole building.
 
@@ -250,11 +252,12 @@ A session you reach with `ssh` from a pane here runs on that host, so it sits wi
 
 | Key | Does |
 | --- | --- |
-| `Shift` + arrows | Walk freely with the list hidden. Approach a desk to select its session |
-| `<` / `>` | Take the stairs down or up with the list hidden |
-| `←` `→` | Walk along the floor, desk to desk. Past the last desk is the lift |
-| `↑` `↓` / `[` `]` | Take the lift to the floor above or below. Under the ground floor it stops at the server room, where `Enter` goes in, and then at each remote machine's level |
-| `j` `k` / wheel | Select the next floor or session in list order. With the list open the arrows do this too |
+| `←` `→` | The desk on that side. Past a row's last desk is the lift. In the server room they walk its aisle |
+| `↑` `↓` | The desk in the row above or below. From the top or bottom row, the floor above or below. Under the ground floor is the server room, where `Enter` goes in, and then each remote machine's level |
+| `[` `]` | The floor below or above, from any row |
+| `<` / `>` | The same by the stairs |
+| `Shift` + arrows | Walk freely. Approach a desk to select its session |
+| `j` `k` / wheel | Select the next floor or session in list order. In a pane too narrow for the building, `↑` and `↓` do this too |
 | `z` | Open the floor, or go back to the building |
 | `i` / `Enter` / click a selected row | Inspect: go to the session's terminal |
 | `m` | Message the session from the office: type an answer, or press an option when it shows a choice |

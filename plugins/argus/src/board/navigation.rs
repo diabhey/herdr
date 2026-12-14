@@ -79,44 +79,98 @@ impl Board {
         panes
     }
 
-    /// Walk along the floor: to the next desk (`+1`) or the one before
-    /// (`-1`). Past the last desk is the lift, where the floor is selected.
-    pub(super) fn walk(&mut self, step: isize) {
-        let floor = self.selected_level();
-        // Nothing to walk to in the server room.
-        if floor == Level::ServerRoom {
-            return;
-        }
-        let desks = self.desks_on(floor);
+    /// Where the selection stands on its level: the level's desks, and
+    /// which of them is selected. None of them at the lift.
+    fn whereabouts(&self) -> (Level, Vec<String>, Option<usize>) {
+        let level = self.selected_level();
+        let desks = self.desks_on(level);
         let at = self
             .selected_pane()
             .and_then(|pane| desks.iter().position(|desk| desk == pane));
-        let next = match (at, step > 0) {
-            (Some(index), true) => (index + 1 < desks.len()).then_some(index + 1),
-            (Some(index), false) => Some(index.saturating_sub(1)),
-            (None, true) => None,
-            (None, false) => desks.len().checked_sub(1),
+        (level, desks, at)
+    }
+
+    /// One arrow press in the building: to the desk on that side, or to the
+    /// row above or below. Past a row's right end is the lift, and past the
+    /// top or bottom row is the next floor. A short row ends at its last
+    /// desk, as a short line does in an editor.
+    pub fn step(&mut self, way: Way) {
+        let Some(seating) = self.seating.clone() else {
+            return;
+        };
+        let (level, desks, at) = self.whereabouts();
+        let row = |index: usize| seating.row(level, index);
+        let last = desks.len().saturating_sub(1);
+        let next = match (way, at) {
+            (Way::Right, Some(index)) => {
+                (index < last && row(index + 1) == row(index)).then_some(index + 1)
+            }
+            // The lift is against the right wall.
+            (Way::Right, None) => return,
+            (Way::Left, Some(index)) => {
+                Some(index - usize::from(index > 0 && row(index - 1) == row(index)))
+            }
+            // Stepping out of the lift, the nearest desk ends the top row.
+            (Way::Left, None) => desks.len().min(seating.per_row).checked_sub(1),
+            (Way::Up, Some(index)) if row(index) > 0 => {
+                Some(seating.cell(level, index) - seating.per_row)
+            }
+            (Way::Down, Some(index)) if row(index) < row(last) => {
+                Some((seating.cell(level, index) + seating.per_row).min(seating.cell(level, last)))
+            }
+            (Way::Up | Way::Down, _) => return self.change_level(way == Way::Up),
         };
         match next {
             Some(index) => {
                 self.select_pane(&desks[index]);
             }
-            None => self.stand_on(floor, None),
+            None => self.stand_on(level, None),
         }
     }
 
-    pub(super) fn floor_step(&mut self, step: isize) {
-        let next = self.selected_level().adjacent(
-            step > 0,
-            self.building.floors.len(),
-            self.machine_levels.len(),
-        );
+    /// To the level above or below. You arrive in the column you left, in
+    /// the row nearest where you came from, or at the lift when you left
+    /// from the lift. Without a building on screen it is the level itself.
+    pub fn change_level(&mut self, up: bool) {
+        let (level, here, at) = self.whereabouts();
+        let next = level.adjacent(up, self.building.floors.len(), self.machine_levels.len());
+        if next == level {
+            return;
+        }
         if self.zoom.is_some() {
             self.set_zoom(match next {
                 Level::Floor(index) => Some(index),
                 _ => None,
             });
         }
-        self.stand_on(next, matches!(next, Level::Machine(_)).then_some(0));
+        let desks = self.desks_on(next).len();
+        let column = self
+            .seating
+            .as_ref()
+            .zip(at)
+            .map(|(seating, index)| seating.column(level, index))
+            // A level without desks has no column of its own.
+            .or(self.column.filter(|_| here.is_empty()))
+            // A machine's level is only its sessions: start at the first.
+            .or(matches!(next, Level::Machine(_)).then_some(0));
+        let desk = match (&self.seating, column) {
+            (Some(seating), Some(column)) if desks > 0 => {
+                let last = seating.cell(next, desks - 1);
+                let row = if up { seating.row(next, desks - 1) } else { 0 };
+                Some((row * seating.per_row + column).min(last))
+            }
+            (_, column) => column.filter(|_| desks > 0),
+        };
+        self.stand_on(next, desk);
+        self.column = column;
     }
+}
+
+/// The way an arrow key points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Way {
+    Left,
+    Right,
+    Up,
+    Down,
 }

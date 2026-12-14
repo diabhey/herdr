@@ -111,6 +111,7 @@ pub fn draw_office(
             Layout::vertical([Constraint::Min(0), Constraint::Length(board::STRIP_ROWS)])
                 .areas(area);
         draw_building(frame, picture, office, board, room, made, now);
+        board.seat(office.seating());
         board.draw_strip(frame, strip);
         board.draw_talk(frame, area);
         return;
@@ -135,26 +136,26 @@ pub fn draw_office(
     .areas(area);
     if picture > 0 {
         draw_building(frame, left, office, board, room, made, now);
+    } else {
+        office.hide();
     }
+    board.seat(office.seating());
     board.draw(frame, right);
     board.draw_talk(frame, area);
 }
 
+/// The keys that move you by foot while the building is on screen: the
+/// stairs, a free walk with Shift held, and the server room's aisle, which
+/// has no desks to step between. The board takes the other arrows.
 pub(super) fn move_visitor(office: &mut Office, board: &mut Board, key: KeyEvent) -> bool {
-    if board.busy() || board.shows_list() {
+    if board.busy() || office.seating().is_none() {
         return false;
     }
     if matches!(key.code, KeyCode::Char('<' | '>')) {
         office.take_stairs();
-        board.key(if key.code == KeyCode::Char('>') {
-            KeyCode::Up
-        } else {
-            KeyCode::Down
-        });
+        board.notice = None;
+        board.change_level(key.code == KeyCode::Char('>'));
         return true;
-    }
-    if !key.modifiers.contains(KeyModifiers::SHIFT) {
-        return false;
     }
     let (dx, dy) = match key.code {
         KeyCode::Left => (-1, 0),
@@ -163,7 +164,21 @@ pub(super) fn move_visitor(office: &mut Office, board: &mut Board, key: KeyEvent
         KeyCode::Up => (0, -1),
         _ => return false,
     };
-    if let Some((level, desk)) = office.nudge(dx, dy) {
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let aisle = dy == 0 && board.selected_level() == office::Level::ServerRoom;
+    if !aisle && !shift {
+        return false;
+    }
+    // On the way down to the server room there is no aisle to walk yet.
+    if !shift && office.whereabouts() != Some(office::Level::ServerRoom) {
+        return true;
+    }
+    // The server room has no desk to approach: what is selected there, the
+    // room or a knock at its door, stays selected.
+    let room = office::Level::ServerRoom;
+    if let Some((level, desk)) = office.nudge(dx, dy)
+        && (level != room || board.selected_level() != room)
+    {
         board.notice = None;
         board.stand_on(level, desk);
     }

@@ -1,5 +1,15 @@
 # Argus changes
 
+## 0.11.0
+
+- Each arrow key moves the way it points. `←` and `→` go to the desk on that side, and `→` past a row's last desk is the lift. `↑` and `↓` go to the desk in the row above or below. From the top or bottom row they go to the next floor, where you arrive in the column you left.
+- The arrows do the same with the list open beside the building. Before, `←` and `→` changed floor there and `↑` and `↓` followed the list's order. `j` and `k` move through the list.
+- `←` at a row's first desk stays there. Before, it went to the end of the row above.
+- You walk straight up or down the gap beside a desk to change rows. Before, you went round by the passage at the right wall.
+- `←` and `→` walk the server room's aisle.
+- `Shift` with the arrows walks freely with the list open too.
+- `↑` on the top floor keeps your desk selected. Before, it sent you to the lift.
+
 ## 0.10.2
 
 - A session you reach with `ssh` from a pane here sits with the machine it runs on, on a level under the server room. Before, it sat on a floor as if it ran in the pane's own folder.

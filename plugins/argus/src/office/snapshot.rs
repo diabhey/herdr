@@ -476,10 +476,10 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
             add_machines(&mut board);
             board.select_floor(0);
             if matches!(view, Some("basement" | "underground")) {
-                board.key(KeyCode::Down);
+                board.change_level(false);
             }
             if view == Some("underground") {
-                board.key(KeyCode::Down);
+                board.change_level(false);
             }
         }
         Some("lift" | "stairs" | "walking") => {
@@ -664,11 +664,119 @@ mod tests {
         assert!(crate::app::move_visitor(&mut office, &mut board, key));
         board.tick(NOW + 2);
         assert_eq!(board.selected_pane(), Some("w5:p1"));
+        // The list beside the building doesn't stop the walk. A text field does.
         board.key(KeyCode::Char('l'));
-        assert!(!crate::app::move_visitor(&mut office, &mut board, key));
-        board.key(KeyCode::Char('l'));
+        draw(&mut office, &mut board);
+        assert!(crate::app::move_visitor(&mut office, &mut board, key));
         board.key(KeyCode::Char('L'));
         assert!(!crate::app::move_visitor(&mut office, &mut board, key));
+    }
+
+    #[test]
+    fn the_arrows_follow_the_desks_as_they_are_drawn() {
+        use crate::office::Level;
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        let building = building().unwrap();
+        let mut board = board(&building);
+        let mut office = Office::default();
+        let racks = racks();
+        let room = crate::app::ServerRoom {
+            racks: &racks,
+            trouble: None,
+            context: "demo",
+        };
+        // Beside the list the building seats two to a row, so each floor's
+        // three sessions sit two over one.
+        let mut terminal = Terminal::new(TestBackend::new(170, 80)).unwrap();
+        let mut draw = |office: &mut Office, board: &mut Board| {
+            terminal
+                .draw(|frame| {
+                    crate::app::draw_office(frame, frame.area(), office, board, &room, "", NOW)
+                })
+                .unwrap();
+        };
+        board.key(KeyCode::Char('l'));
+        board.select_pane("w1:p1");
+        draw(&mut office, &mut board);
+        assert_eq!(office.seating().map(|seating| seating.per_row), Some(2));
+        let mut press = |office: &mut Office, board: &mut Board, code: KeyCode| {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            if !crate::app::move_visitor(office, board, key) {
+                board.key(code);
+            }
+            draw(office, board);
+            board.selected_pane().map(str::to_owned)
+        };
+        for (code, expected) in [
+            (KeyCode::Right, Some("w2:p1")),
+            (KeyCode::Down, Some("w3:p1")),
+            (KeyCode::Left, Some("w3:p1")),
+            (KeyCode::Up, Some("w1:p1")),
+            // The floor above, entered from below: its bottom row.
+            (KeyCode::Up, Some("w6:p1")),
+            (KeyCode::Up, Some("w4:p1")),
+            (KeyCode::Right, Some("w5:p1")),
+            (KeyCode::Right, None),
+            (KeyCode::Down, None),
+            (KeyCode::Down, None),
+        ] {
+            assert_eq!(
+                press(&mut office, &mut board, code).as_deref(),
+                expected,
+                "{code:?}"
+            );
+        }
+        // The server room has no desks: left and right walk its aisle.
+        assert_eq!(board.selected_level(), Level::ServerRoom);
+        // On the way down the key waits: it doesn't pull the selection back.
+        press(&mut office, &mut board, KeyCode::Right);
+        assert_eq!(board.selected_level(), Level::ServerRoom);
+        for _ in 0..200 {
+            office.tick();
+        }
+        assert_eq!(office.whereabouts(), Some(Level::ServerRoom));
+        let before = office.nav.avatar.expect("you are in the server room").feet;
+        press(&mut office, &mut board, KeyCode::Right);
+        let after = office.nav.avatar.expect("still there").feet;
+        assert!(after.0 > before.0, "{before:?} {after:?}");
+        assert_eq!(board.selected_level(), Level::ServerRoom);
+        press(&mut office, &mut board, KeyCode::Up);
+        assert!(board.floor_is_selected(0));
+    }
+
+    #[test]
+    fn a_floor_out_of_view_still_says_how_many_desks_it_has() {
+        use crate::office::Level;
+        let building = building().unwrap();
+        let mut board = board(&building);
+        let mut office = Office::default();
+        let racks = racks();
+        let room = crate::app::ServerRoom {
+            racks: &racks,
+            trouble: None,
+            context: "demo",
+        };
+        // A pane this short shows one floor at a time.
+        let mut terminal = Terminal::new(TestBackend::new(100, 21)).unwrap();
+        board.select_pane("w1:p1");
+        terminal
+            .draw(|frame| {
+                crate::app::draw_office(
+                    frame,
+                    frame.area(),
+                    &mut office,
+                    &mut board,
+                    &room,
+                    "",
+                    NOW,
+                )
+            })
+            .unwrap();
+        let seating = office.seating().expect("the building is drawn");
+        for level in [Level::Floor(0), Level::Floor(1)] {
+            let fits = seating.capacity.iter().find(|(drawn, _)| *drawn == level);
+            assert_eq!(fits, Some(&(level, seating.per_row)), "{seating:?}");
+        }
     }
 
     #[test]

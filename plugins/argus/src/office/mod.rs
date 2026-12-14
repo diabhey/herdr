@@ -16,7 +16,7 @@ pub mod launch;
 mod level;
 mod navigation;
 mod paint;
-pub use level::Level;
+pub use level::{Level, Seating};
 use navigation::{Navigation, Space};
 pub mod server_room;
 pub mod session;
@@ -94,6 +94,9 @@ pub struct Office {
     area: Rect,
     hits: Vec<(Rect, Hit)>,
     nav: Navigation,
+    /// How the building drawn last seats its sessions. None while no
+    /// building is on screen.
+    seating: Option<Seating>,
     clock: Option<(u32, u32, u32)>,
 }
 
@@ -163,6 +166,22 @@ impl Office {
         self.nav.stairs = true;
     }
 
+    /// The level you are standing on, which trails the selection while you
+    /// walk or ride to it.
+    pub fn whereabouts(&self) -> Option<Level> {
+        self.nav.avatar.map(|person| person.space.level)
+    }
+
+    /// How the building on screen seats its sessions.
+    pub fn seating(&self) -> Option<&Seating> {
+        self.seating.as_ref()
+    }
+
+    /// The building is off screen: the arrows have nothing to move in.
+    pub fn hide(&mut self) {
+        self.seating = None;
+    }
+
     pub fn contains(&self, column: u16, row: u16) -> bool {
         self.area.contains(Position::new(column, row))
     }
@@ -188,6 +207,7 @@ impl Office {
         let reset = self.area.width != area.width || self.shown != scene.zoom;
         self.area = area;
         self.hits.clear();
+        self.seating = None;
         if area.width < floor::MIN_WIDTH as u16 || area.height < 4 {
             return View::default();
         }
@@ -355,6 +375,40 @@ impl Office {
                 can_start: false,
             });
         }
+        // Every level's desks, drawn or not: an arrow can leave for a floor
+        // that is scrolled out of view. An opened floor grows to fit its
+        // sessions, so there only the drawn one has a limit to record.
+        let mut capacity: Vec<(Level, usize)> = view
+            .decks
+            .iter()
+            .map(|deck| (deck.level, deck.geometry.plan.capacity()))
+            .collect();
+        if zoom.is_none() {
+            // A machine's level out of view gets the pane to itself, less the
+            // server room when the pane has room for both.
+            let alone = area.height
+                - if area.height >= basement::ROWS + STRIP_ROWS {
+                    basement::ROWS
+                } else {
+                    0
+                };
+            let hidden = (0..floors)
+                .map(|index| (Level::Floor(index), height(index)))
+                .chain(
+                    (0..scene.under.len())
+                        .map(|index| (Level::Machine(index), i32::from(alone.max(STRIP_ROWS)))),
+                )
+                .filter(|(level, _)| view.decks.iter().all(|deck| deck.level != *level))
+                .map(|(level, rows)| (level, Plan::fit(width, rows * 2).capacity()));
+            capacity.extend(hidden);
+        }
+        self.seating = Some(Seating {
+            per_row: view.decks.first().map_or_else(
+                || Plan::fit(width, i32::from(STRIP_ROWS) * 2).per_row,
+                |deck| deck.geometry.plan.per_row,
+            ),
+            capacity,
+        });
         for deck in &view.decks {
             let plan = deck.geometry.plan;
             let seats = paint::seats(&plan, deck.sessions.len(), deck.can_start);

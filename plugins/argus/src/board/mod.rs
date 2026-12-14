@@ -8,6 +8,7 @@ pub mod host;
 pub mod journal;
 pub mod model;
 mod navigation;
+use navigation::Way;
 pub mod summary;
 pub mod trace;
 mod view;
@@ -16,8 +17,8 @@ pub use view::STRIP_ROWS;
 use crate::boardroom::report::Summary;
 use crate::building::Building;
 use crate::gate::{self, Standing};
-use crate::office::Level;
 use crate::office::session::{Door, Occupant, Status as DeskStatus};
+use crate::office::{Level, Seating};
 use crate::sessions::team::Team;
 use crate::sessions::{self, Provider, Session};
 use host::{Agent, AgentTarget, Labels, Machine};
@@ -554,6 +555,13 @@ pub struct Board {
     /// Show the session list beside the building. Off by default: the
     /// building is the list.
     show_list: bool,
+    /// How the building on screen seats the sessions. None while it is off
+    /// screen: the arrows then move through the list.
+    seating: Option<Seating>,
+    /// The column you left your last desk in, kept while you pass through
+    /// levels without desks, so down to the server room and up again ends
+    /// where it began.
+    column: Option<usize>,
     /// Transcripts on disk, newest first.
     catalog: Vec<Session>,
     /// Review teams at work, as the header says them.
@@ -597,6 +605,8 @@ impl Board {
             sessions: SessionsView::Hidden,
             show_keys: false,
             show_list: false,
+            seating: None,
+            column: None,
             catalog: Vec::new(),
             reviews: Vec::new(),
             trace: Trace::default(),
@@ -1183,6 +1193,14 @@ impl Board {
         self.show_list || self.shows_transcripts() || matches!(self.pending, Some(Pending::Choose))
     }
 
+    /// Told each frame how the building on screen seats the sessions, or
+    /// None when it is off screen.
+    pub fn seat(&mut self, seating: Option<&Seating>) {
+        if self.seating.as_ref() != seating {
+            self.seating = seating.cloned();
+        }
+    }
+
     /// The board under a building that fills the office.
     pub fn draw_strip(&mut self, frame: &mut Frame, area: Rect) {
         view::draw_strip(self, frame, area);
@@ -1607,6 +1625,7 @@ impl Board {
     }
 
     fn select(&mut self, selected: Selected) {
+        self.column = None;
         self.selected = Some(selected);
         self.pinned = true;
         let wanted = self.wanted_session();
@@ -1818,19 +1837,20 @@ impl Board {
             // Esc steps back: out of a floor first, then out of the office.
             KeyCode::Esc if self.zoom.is_some() => self.set_zoom(None),
             KeyCode::Char('q') | KeyCode::Esc => return Outcome::Quit,
-            // With the building filling the office the arrows walk it: along
-            // the floor from desk to desk, and by lift to the next floor. With
-            // the list open they move through the list as `j` and `k` do.
-            KeyCode::Up if !self.shows_list() => self.floor_step(1),
-            KeyCode::Down if !self.shows_list() => self.floor_step(-1),
-            KeyCode::Right if !self.shows_list() => self.walk(1),
-            KeyCode::Left if !self.shows_list() => self.walk(-1),
+            // While the building is on screen each arrow moves the way it
+            // points, with or without the list beside it. `j` and `k` move
+            // through the list, and so do up and down when there is no
+            // building to move in.
+            KeyCode::Up if self.seating.is_some() => self.step(Way::Up),
+            KeyCode::Down if self.seating.is_some() => self.step(Way::Down),
+            KeyCode::Right => self.step(Way::Right),
+            KeyCode::Left => self.step(Way::Left),
             KeyCode::Up | KeyCode::Char('k') => self.select_offset(-1),
             KeyCode::Down | KeyCode::Char('j') => self.select_offset(1),
             KeyCode::Home | KeyCode::Char('g') => self.select_offset(isize::MIN / 2),
             KeyCode::End | KeyCode::Char('G') => self.select_offset(isize::MAX / 2),
-            KeyCode::Right | KeyCode::Char(']') => self.floor_step(1),
-            KeyCode::Left | KeyCode::Char('[') => self.floor_step(-1),
+            KeyCode::Char(']') => self.change_level(true),
+            KeyCode::Char('[') => self.change_level(false),
             KeyCode::Tab | KeyCode::Char('w') => self.next_waiting(),
             KeyCode::Char('z') => {
                 let zoom = match self.selected_level() {

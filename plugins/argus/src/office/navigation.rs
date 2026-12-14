@@ -36,8 +36,9 @@ impl Space {
         }
     }
 
-    // Feet stay in the foreground aisle, the gaps between desks, or the
-    // side passage. Each step is checked, even on a repeated key.
+    // Feet stay in the aisle in front of each row, the gap beside each desk,
+    // which runs from the top row to the bottom one, or the side passage.
+    // Each step is checked, even on a repeated key.
     fn walkable(self, (x, y): Point) -> bool {
         if !(2..=self.width - 3).contains(&x) {
             return false;
@@ -53,9 +54,6 @@ impl Space {
         let offset = (y - plan.wall) % plan.pod_h;
         if x == self.width - 3 || offset == 13 {
             return true;
-        }
-        if !(8..13).contains(&offset) {
-            return false;
         }
         // Keep clear of the chair, desk and the group of agents.
         let pod = plan.pod(row as usize * plan.per_row + plan.column(x));
@@ -192,17 +190,17 @@ impl Navigation {
             target.destination(desk)
         };
         let (x, y) = person.feet;
-        // Walk along an aisle to the side passage before changing rows.
-        let passage = person.space.width - 3;
+        // To change rows, walk along the aisle to the gap the destination is
+        // in, then straight up or down it.
         let waypoint = match person.space.plan {
             Some(plan) if y != ty => {
                 let aisle = plan.wall + ((y - plan.wall) / plan.pod_h) * plan.pod_h + 13;
-                if x == passage {
+                if x == tx {
                     (x, ty)
                 } else if y != aisle {
                     (x, aisle)
                 } else {
-                    (passage, y)
+                    (tx, y)
                 }
             }
             _ => (tx, ty),
@@ -261,20 +259,38 @@ mod tests {
     }
 
     #[test]
-    fn auto_walk_uses_the_side_passage_and_stays_out_of_furniture() {
+    fn auto_walk_changes_rows_by_the_gap_beside_the_desk_and_stays_out_of_furniture() {
         let space = floor(0);
+        let per_row = space.plan.unwrap().per_row;
+        assert!((2..6).contains(&per_row), "the floor has rows to change");
         let mut nav = Navigation::default();
         nav.aim(space, Some(0), false);
-        nav.aim(space, Some(5), false);
-        let mut crossed = false;
-        for _ in 0..100 {
-            nav.tick();
-            let feet = nav.avatar.unwrap().feet;
-            assert!(space.walkable(feet), "{feet:?}");
-            crossed |= feet.0 == space.width - 3;
-        }
-        assert!(crossed);
-        assert_eq!(nav.avatar.unwrap().feet, space.destination(Some(5)));
+        let walk = |nav: &mut Navigation, desk: Option<usize>| {
+            nav.aim(space, desk, false);
+            let mut path = vec![nav.avatar.unwrap().feet];
+            for _ in 0..100 {
+                nav.tick();
+                let feet = nav.avatar.unwrap().feet;
+                assert!(space.walkable(feet), "{feet:?}");
+                path.push(feet);
+            }
+            assert_eq!(nav.avatar.unwrap().feet, space.destination(desk));
+            path
+        };
+        // The desk below: straight down, never sideways.
+        let below = walk(&mut nav, Some(per_row));
+        assert!(below.iter().all(|feet| feet.0 == below[0].0), "{below:?}");
+        // The far desk in the row above: along the aisle, then up its gap,
+        // without going out to the side passage.
+        let across = walk(&mut nav, Some(per_row - 1));
+        assert!(
+            across.iter().all(|feet| feet.0 < space.width - 3),
+            "{across:?}"
+        );
+        // The lift from a lower row, and back.
+        walk(&mut nav, Some(per_row));
+        walk(&mut nav, None);
+        walk(&mut nav, Some(per_row + 1));
     }
 
     #[test]

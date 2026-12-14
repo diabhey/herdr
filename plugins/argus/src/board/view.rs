@@ -1406,9 +1406,10 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     }
     let available = area.right().saturating_sub(x);
     let hints = [
-        "Shift+arrows walk · < > stairs · [ ] lift · tab waiting · y/x door · L load · c closed · D server room · ? less ",
-        "Shift+arrows walk · < > stairs · [ ] lift ",
-        "Shift+arrows walk ",
+        "arrows move · j k list · Shift+arrows walk · < > stairs · [ ] lift · tab waiting · y/x door · L load · c closed · D server room · ? less ",
+        "arrows move · j k list · Shift+arrows walk · < > stairs · [ ] lift ",
+        "arrows move · j k list · Shift+arrows walk ",
+        "arrows move · j k list ",
     ];
     if let Some(hint) = hints
         .into_iter()

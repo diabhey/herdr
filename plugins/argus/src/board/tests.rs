@@ -1601,46 +1601,167 @@ fn ending_a_session_can_delete_its_transcript_too() {
     assert!(board.pending.is_none());
 }
 
+/// A building on screen with `per_row` desks side by side on every level.
+fn seated(board: &mut Board, per_row: usize, capacity: Vec<(Level, usize)>) {
+    board.seat(Some(&Seating { per_row, capacity }));
+}
+
 #[test]
-fn the_arrows_walk_a_floor_desk_by_desk_and_take_the_lift_between_floors() {
+fn each_arrow_moves_the_way_it_points() {
     let mut board = Board::new(true, SESSION.into(), two_floors());
     board.ingest(
         agents(vec![
             claude("a", Status::Working, "/code/x"),
             claude("b", Status::Idle, "/code/y"),
+            claude("c", Status::Idle, "/code/x"),
+            claude("d", Status::Idle, "/code/y"),
+            claude("e", Status::Idle, "/code/x"),
+            claude("p", Status::Idle, "/work/z"),
+            claude("q", Status::Idle, "/work/z"),
+        ]),
+        1000,
+    );
+    // The ground floor seats three to a row: a b c over d e. Upstairs: p q.
+    seated(&mut board, 3, vec![]);
+    let at = |board: &Board| board.selected_pane().map(str::to_owned);
+    let press = |board: &mut Board, keys: &[KeyCode]| {
+        for key in keys {
+            board.key(*key);
+        }
+        at(board)
+    };
+    board.select_pane("a");
+    assert_eq!(press(&mut board, &[KeyCode::Right]).as_deref(), Some("b"));
+    assert_eq!(press(&mut board, &[KeyCode::Down]).as_deref(), Some("e"));
+    assert_eq!(press(&mut board, &[KeyCode::Left]).as_deref(), Some("d"));
+    // The left wall: you stay, and never wrap to the row above.
+    assert_eq!(press(&mut board, &[KeyCode::Left]).as_deref(), Some("d"));
+    assert_eq!(press(&mut board, &[KeyCode::Up]).as_deref(), Some("a"));
+    // A short row ends at its last desk.
+    board.select_pane("c");
+    assert_eq!(press(&mut board, &[KeyCode::Down]).as_deref(), Some("e"));
+    // Past a row's right end is the lift: the floor itself is selected.
+    assert_eq!(press(&mut board, &[KeyCode::Right]), None);
+    assert!(board.floor_is_selected(0));
+    assert_eq!(press(&mut board, &[KeyCode::Right]), None, "the right wall");
+    // Out of the lift the nearest desk ends the top row.
+    assert_eq!(press(&mut board, &[KeyCode::Left]).as_deref(), Some("c"));
+    // Up from the top row is the floor above, in the column you left.
+    board.select_pane("b");
+    assert_eq!(press(&mut board, &[KeyCode::Up]).as_deref(), Some("q"));
+    // Nothing is above the top floor: you stay at your desk.
+    assert_eq!(press(&mut board, &[KeyCode::Up]).as_deref(), Some("q"));
+    // Down from the bottom row is the floor below, arriving in its top row.
+    assert_eq!(press(&mut board, &[KeyCode::Down]).as_deref(), Some("b"));
+    // Up from a lower row arrives in the bottom row of the floor above.
+    board.select_pane("e");
+    assert_eq!(
+        press(&mut board, &[KeyCode::Up, KeyCode::Up]).as_deref(),
+        Some("q")
+    );
+    board.select_pane("p");
+    assert_eq!(press(&mut board, &[KeyCode::Down]).as_deref(), Some("a"));
+    // From the lift you ride to the lift.
+    assert_eq!(
+        press(
+            &mut board,
+            &[KeyCode::Right, KeyCode::Right, KeyCode::Right]
+        ),
+        None
+    );
+    assert_eq!(press(&mut board, &[KeyCode::Up]), None);
+    assert!(board.floor_is_selected(1));
+    // The stairs keys change floor from any row, and keep the column too.
+    board.select_pane("b");
+    board.change_level(true);
+    assert_eq!(at(&board).as_deref(), Some("q"));
+    board.select_pane("e");
+    board.key(KeyCode::Char(']'));
+    assert_eq!(at(&board).as_deref(), Some("q"));
+    // Down to the server room and up again ends where it began, at a desk
+    // or at the lift.
+    board.select_pane("e");
+    assert_eq!(press(&mut board, &[KeyCode::Down]), None);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
+    assert_eq!(press(&mut board, &[KeyCode::Up]).as_deref(), Some("e"));
+    press(&mut board, &[KeyCode::Right, KeyCode::Down]);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
+    assert_eq!(press(&mut board, &[KeyCode::Up]), None);
+    assert!(board.floor_is_selected(0));
+}
+
+#[test]
+fn the_arrows_move_in_the_building_with_the_list_open_and_in_the_list_without_one() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.ingest(
+        agents(vec![
+            claude("a", Status::Idle, "/code/x"),
+            claude("b", Status::Working, "/code/y"),
             claude("c", Status::Idle, "/work/z"),
         ]),
         1000,
     );
+    seated(&mut board, 3, vec![]);
+    board.key(KeyCode::Char('l'));
+    // The list puts the working session first. The arrows go by the desks.
     board.select_pane("a");
     board.key(KeyCode::Right);
     assert_eq!(board.selected_pane(), Some("b"));
-    // Past the last desk is the lift: the floor itself is selected.
-    board.key(KeyCode::Right);
-    assert_eq!(board.selected_pane(), None);
-    assert!(board.floor_is_selected(0));
     board.key(KeyCode::Left);
-    assert_eq!(board.selected_pane(), Some("b"));
-    board.key(KeyCode::Left);
-    board.key(KeyCode::Left);
-    assert_eq!(
-        board.selected_pane(),
-        Some("a"),
-        "the first desk is the end"
-    );
-    // Up and down ride the lift; stepping off, you walk to the nearest desk.
+    assert_eq!(board.selected_pane(), Some("a"));
     board.key(KeyCode::Up);
+    assert_eq!(board.selected_pane(), Some("c"));
+    // `j` and `k` are the list's keys.
+    board.select_pane("b");
+    board.key(KeyCode::Char('j'));
+    assert_eq!(board.selected_pane(), Some("a"));
+    // A pane too narrow for the building is all list: up and down move
+    // through it, and left and right have nowhere to go.
+    board.seat(None);
+    board.select_pane("b");
+    board.key(KeyCode::Down);
+    assert_eq!(board.selected_pane(), Some("a"));
+    board.key(KeyCode::Right);
+    board.key(KeyCode::Left);
+    assert_eq!(board.selected_pane(), Some("a"));
+    // The lift keys still change floor there, to the floor itself.
+    board.key(KeyCode::Char(']'));
     assert!(board.floor_is_selected(1));
+    assert_eq!(board.selected_pane(), None);
+}
+
+#[test]
+fn sessions_past_the_last_desk_are_stepped_through_at_that_desk() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let names = ["a", "b", "c", "d", "e", "f"];
+    board.ingest(
+        agents(
+            names
+                .iter()
+                .map(|name| claude(name, Status::Idle, "/code/x"))
+                .collect(),
+        ),
+        1000,
+    );
+    // Two rows of two: a b over c and a desk that stands for d, e and f.
+    seated(&mut board, 2, vec![(Level::Floor(0), 4)]);
+    board.select_pane("c");
+    for expected in ["d", "e", "f"] {
+        board.key(KeyCode::Right);
+        assert_eq!(board.selected_pane(), Some(expected));
+    }
+    board.key(KeyCode::Up);
+    assert_eq!(board.selected_pane(), Some("b"));
+    board.key(KeyCode::Down);
+    assert_eq!(board.selected_pane(), Some("d"));
     board.key(KeyCode::Left);
     assert_eq!(board.selected_pane(), Some("c"));
-    board.key(KeyCode::Down);
-    assert!(board.floor_is_selected(0));
-    // With the list open the arrows move through the list instead.
-    board.select_pane("a");
-    board.key(KeyCode::Char('l'));
-    board.key(KeyCode::Down);
-    assert_ne!(board.selected_pane(), Some("a"));
-    assert!(!board.floor_is_selected(0));
+    board.select_pane("f");
+    board.key(KeyCode::Right);
+    assert!(
+        board.floor_is_selected(0),
+        "past the last of them is the lift"
+    );
 }
 
 #[test]
@@ -1659,6 +1780,7 @@ fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
     let mut remote = agent("w9:p1", Status::Idle);
     remote.target.machine = Some("m1".into());
     board.ingest_remote("m1", Ok((vec![remote.clone()], None)), 1000);
+    seated(&mut board, 4, vec![]);
     board.select_pane("w1:p1");
     // Down from the ground floor is the server room. Enter goes in.
     board.key(KeyCode::Down);
@@ -1684,8 +1806,9 @@ fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
     );
     board.key(KeyCode::Up);
     assert_eq!(board.selected_level(), Level::ServerRoom);
+    // Back up, to the desk you left.
     board.key(KeyCode::Up);
-    assert!(board.floor_is_selected(0));
+    assert_eq!(board.selected_pane(), Some("w1:p1"));
 }
 
 #[test]

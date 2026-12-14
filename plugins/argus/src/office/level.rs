@@ -22,3 +22,34 @@ impl Level {
         }
     }
 }
+
+/// How the building on screen seats its sessions: what the arrow keys need to
+/// move by position.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Seating {
+    /// Desks side by side in one row. The same on every level.
+    pub per_row: usize,
+    /// Desks that fit on each level that is drawn. Sessions past that share
+    /// the last desk.
+    pub capacity: Vec<(Level, usize)>,
+}
+
+impl Seating {
+    /// The desk a level's n-th session is drawn at, counted row by row.
+    pub fn cell(&self, level: Level, index: usize) -> usize {
+        let fits = self
+            .capacity
+            .iter()
+            .find(|(drawn, _)| *drawn == level)
+            .map_or(usize::MAX, |(_, fits)| *fits);
+        index.min(fits.saturating_sub(1))
+    }
+
+    pub fn row(&self, level: Level, index: usize) -> usize {
+        self.cell(level, index) / self.per_row.max(1)
+    }
+
+    pub fn column(&self, level: Level, index: usize) -> usize {
+        self.cell(level, index) % self.per_row.max(1)
+    }
+}
