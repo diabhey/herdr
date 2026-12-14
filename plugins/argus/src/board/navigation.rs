@@ -11,16 +11,60 @@ impl Board {
         }
     }
 
-    /// The levels under the server room, top down: what each is called and
-    /// whether its sessions are current.
-    pub fn underground_levels(&self) -> Vec<(String, bool)> {
+    /// The levels under the server room, top down.
+    pub fn underground_levels(&self) -> Vec<Under> {
         self.machine_levels
             .keys()
             .map(|key| {
-                let stale = self.remotes.get(key).is_some_and(Remote::stale);
-                (self.machine_label(key), !stale)
+                let remote = self.remotes.get(key);
+                Under {
+                    name: self.machine_label(key),
+                    current: !remote.is_some_and(Remote::stale),
+                    saved: remote.is_some(),
+                    unreachable: remote.is_some_and(|remote| remote.error.is_some()),
+                }
             })
             .collect()
+    }
+
+    /// A terminal on the machine whose level this is. Only a saved machine
+    /// says how it is reached: a host seen in a pane's `ssh` is a name, with
+    /// the user and the port it took left out.
+    pub fn terminal_on(&mut self, key: &str) -> Outcome {
+        match self.remotes.get(key) {
+            Some(remote) => Outcome::Terminal {
+                machine: remote.label.clone(),
+                destination: remote.target.clone(),
+            },
+            None => {
+                self.notice = Some(format!(
+                    "{} isn't a saved machine. Save it with `herdr machine add` to open terminals on it.",
+                    self.machine_label(key)
+                ));
+                Outcome::Stay
+            }
+        }
+    }
+
+    /// Whether the selection is on a saved machine's level, where `n` opens
+    /// a terminal.
+    pub fn on_saved_machine(&self) -> bool {
+        match self.selected_level() {
+            Level::Machine(index) => self
+                .machine_levels
+                .keys()
+                .nth(index)
+                .is_some_and(|key| self.remotes.contains_key(key)),
+            _ => false,
+        }
+    }
+
+    /// The same for the level at `index`, counted from the server room down.
+    pub fn terminal_at(&mut self, index: usize) -> Outcome {
+        match self.machine_levels.keys().nth(index).cloned() {
+            Some(key) => self.terminal_on(&key),
+            None => Outcome::Stay,
+        }
     }
 
     pub(super) fn level_of(&self, lane: &Lane) -> Option<Level> {
@@ -151,8 +195,9 @@ impl Board {
             .map(|(seating, index)| seating.column(level, index))
             // A level without desks has no column of its own.
             .or(self.column.filter(|_| here.is_empty()))
-            // A machine's level is only its sessions: start at the first.
-            .or(matches!(next, Level::Machine(_)).then_some(0));
+            // On a machine's level with sessions, start at the first. One
+            // with nothing running has only its lift, and no column to keep.
+            .or((matches!(next, Level::Machine(_)) && desks > 0).then_some(0));
         let desk = match (&self.seating, column) {
             (Some(seating), Some(column)) if desks > 0 => {
                 let last = seating.cell(next, desks - 1);

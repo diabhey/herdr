@@ -198,7 +198,7 @@ If the file doesn't parse, the office says so and keeps running on the building 
 
 The building fills the screen, drawn in half-block pixels, two to a terminal cell. It descends from [Agent Office](https://github.com/sdirkse/herdr-agent-office) by Stefan Dirkse (MIT, see `src/office/LICENSE-agent-office`). Three lines under it say how many sessions there are and who is waiting, show the selected session as one row, and hold prompts and key hints. `l` puts the session list beside the building, and `h` does too when it opens transcripts.
 
-Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. A machine that has sessions also gets a level of its own under the server room, marked `U1`, `U2` and so on, with a desk for each of its sessions. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in rose, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
+Every floor is a strip, the ground floor lowest. The floors share the height there is. The server room is the basement under them and stays in view whatever you select. Your saved remote machines stand at its far end, each a cabinet with its name, how many sessions run there, and a red light when it stops answering. The Server room screen lists them on its first line. Each saved machine also has a level of its own under the server room, marked `U1`, `U2` and so on, with a desk for each of its sessions and a free desk marked `+ ssh terminal`. Walk down to it and press `Enter` at the lift, or `n` from anywhere on the level, to open `ssh` to that machine in a new tab. A level with nothing running is drawn with the building only when the pane has rows left over after the floors and the board room. Otherwise the server room says how many levels are hidden, and the level takes the pane when you walk down to it. The board room sits on top when the pane is tall enough for it and for every floor. Its wall screen has a bar for each of the last 14 days, today's in rose, and the bar pulses while a session is working. Click the room or press `b` for the Board room screen.
 
 | You see | It means |
 | --- | --- |
@@ -217,7 +217,7 @@ Each arrow key moves the way it points. `←` and `→` go to the desk on that s
 
 To walk at your own pace, hold `Shift` with the arrows. Walk along the aisle in front of the desks. On a floor with several rows, the gap beside each desk and the passage at the right connect them. The highlight follows the desk you approach.
 
-The stairs sit beside the lift when space permits. Press `<` to go down or `>` to go up, from any row. In a short pane, go down past the server room to bring one remote level into view. Return to a local floor before starting a new session.
+The stairs sit beside the lift when space permits. Press `<` to go down or `>` to go up, from any row. In a short pane, go down past the server room to bring one remote level into view. Return to a local floor before starting a new session. On a machine's level `n` opens a terminal there.
 
 `z` opens the selected floor to fill the screen. Each desk then has room under it for what the session was asked and what each of its agents is for. An agent that is writing right now is lit. `Esc` goes back to the whole building.
 
@@ -240,7 +240,7 @@ Each row is the name under the desk, then, dimmed, the last thing you asked the 
 
 Under the list is the selection in more detail. For a session that is its folder, harness and account, what it was asked, how its last reply ended, the checks it ran, what it spent today and over the last 365 days, where it stands at the door, and every agent it started with what the agent is for. For a floor it is the floor's folders, harnesses and door rule.
 
-Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks.
+Sessions on your saved SSH machines get a section per machine, but only while the machine has sessions. Add one with `herdr machine add <ssh-host>` and argus picks it up within ten seconds. A machine that stops answering keeps its last known sessions and its section says `unreachable, last known`. Use the lift below the server room to visit their desks. A machine with nothing running keeps its level, so you can open a terminal on it and start something.
 
 A session you reach with `ssh` from a pane here runs on that host, so it sits with that host and not on a floor. Argus asks herdr what each session's pane is running, when the session shows up and every three seconds after. While that is `ssh` or `autossh`, the desk is on the level of the saved machine with that host or label, or on a level of the host's own when no saved machine matches. In the list it is in that machine's section, or under `<host> · over ssh` for a host that isn't saved. Through a jump host, as in `ssh -t jump ssh studio`, the last host counts.
 
@@ -259,9 +259,9 @@ A session you reach with `ssh` from a pane here runs on that host, so it sits wi
 | `Shift` + arrows | Walk freely. Approach a desk to select its session |
 | `j` `k` / wheel | Select the next floor or session in list order. In a pane too narrow for the building, `↑` and `↓` do this too |
 | `z` | Open the floor, or go back to the building |
-| `i` / `Enter` / click a selected row | Inspect: go to the session's terminal |
+| `i` / `Enter` / click a selected row | Inspect: go to the session's terminal. A session in a saved machine's herdr opens in a new tab. At the lift on a saved machine's level, an `ssh` terminal on it |
 | `m` | Message the session from the office: type an answer, or press an option when it shows a choice |
-| `n` | New session on this floor |
+| `n` | New session on this floor. On a saved machine's level, an `ssh` terminal on that machine in a new tab |
 | `Tab` / `w` | Next session waiting on you |
 | `y` `x` | Let the session into the server room, or refuse it. `x` also takes back an answer |
 | `p` | Suspend the session with Ctrl+Z |
@@ -288,7 +288,7 @@ You don't have to open a session's terminal to answer it. Select the session and
 - **It asked in words.** A box shows how its last reply ended, and the line under the building takes your answer. `Enter` sends it to the session as if you had typed it there. `Esc` drops it.
 - **It shows a choice,** such as an approval with numbered options. The box shows the question as it is on the session's screen, and your next key goes straight to it: a digit or a letter, `Enter`, `Tab` or the arrows. `Esc` leaves without sending anything. The box closes when the session carries on.
 
-The same key messages a session that is working or idle, so you can steer one without leaving the building. Messages go to panes on this machine, and that includes a session you reach over `ssh` from one. For a session in a saved machine's own herdr, `Enter` attaches to its terminal.
+The same key messages a session that is working or idle, so you can steer one without leaving the building. Messages go to panes on this machine, and that includes a session you reach over `ssh` from one. For a session in a saved machine's own herdr, `Enter` opens its terminal in a new tab.
 
 Argus reads what a session said from its transcript and what a choice says from the bottom of its screen. It sends your answer through herdr and types nothing else.
 
@@ -465,7 +465,9 @@ argus digest 6a0879ae       # a session's digest, by id or its first characters
 
 Press `R` at the top level to check Docker on enabled SSH machines. The header shows running and total container counts from that check. The controls below still act on the local Docker context.
 
-To work on a remote session, select its underground desk and press `Enter`. Argus checks the session identity and runs a direct terminal attachment via SSH. To return, press `Ctrl+B` twice, then `q`. The first `Ctrl+B` belongs to your own herdr, and the second reaches the remote terminal. A single `Ctrl+B` then `q` detaches your own herdr window instead, and running `herdr` brings it back with the remote terminal still open in the office pane. This needs noninteractive SSH authentication and `herdr` on the remote path. It leaves the main Herdr client on its current machine.
+Click a machine on that line to open `ssh` to it in a new tab. From the office, walk down to the machine's level and press `Enter` at the lift, or `n`. The tab opens in the office's own space and is named after the machine. It is an ordinary tab, so `ssh` asks for a password there when it needs one, and you close it like any other. A host you only reach from a pane's `ssh`, without saving it, has a level but no terminal to open, because its name doesn't say which user or port reaches it. Save it with `herdr machine add`.
+
+To work on a remote session, select its underground desk and press `Enter`. Argus checks the session identity and opens a new tab that attaches to its terminal over SSH, so the office stays where it is. Switch away or close the tab as you would any other. To detach and keep the tab, press `Ctrl+B` twice, then `q`. The first `Ctrl+B` belongs to your own herdr, and the second reaches the remote terminal. This needs `herdr` on the remote path. Argus types the `ssh` line into the new tab's shell, so it opens nothing when the machine's target, its session or the terminal's id has characters other than letters, digits and `._:@-`. A target may also have `[]/%`.
 
 The screen is the Docker workspace, and its Live map is the server room at full size: a rack for every container in the map's scope, grouped by Compose project. A running container's lights blink green, faster the more CPU it uses, with a blue flicker for activity. A paused one glows amber, a restarting one flashes amber, and a stopped one shows a single red light. Under each rack are the container's name, its CPU or state, and the port it serves when something is connected to it. A handful of containers in a big pane get the room drawn twice as large. Click a rack to select that container. The wheel scrolls a room taller than the pane, and `v` swaps the room for the text list of endpoints.
 

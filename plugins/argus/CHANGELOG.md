@@ -1,5 +1,16 @@
 # Argus changes
 
+## 0.12.0
+
+- Every saved machine has a level under the server room, whether or not anything runs there. Before, a machine with no sessions had only a cabinet, and nothing you could do with it.
+- On a saved machine's level, `Enter` at the lift or `n` from anywhere opens `ssh` to that machine in a new tab. The level has a free desk marked `+ ssh terminal`, and a click on it does the same.
+- `Enter` on a remote session's desk opens its terminal in a new tab. Before, it took over the office pane, and getting back took `Ctrl+B` twice and `q`.
+- On the Server room screen, a click on a machine in the first line opens a terminal on it.
+- A level with nothing running takes only the rows the floors and the board room leave over. In a shorter pane the server room says how many levels are hidden, and one takes the pane when you walk down to it.
+- An unreachable machine with no known sessions says `unreachable` on its level.
+- Going up from a machine's level with nothing running returns you to the lift you came down in.
+- A click where the building was, while only the list is showing, no longer lands on the building.
+
 ## 0.11.0
 
 - Each arrow key moves the way it points. `←` and `→` go to the desk on that side, and `→` past a row's last desk is the lift. `↑` and `↓` go to the desk in the row above or below. From the top or bottom row they go to the next floor, where you arrive in the column you left.

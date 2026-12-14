@@ -701,6 +701,126 @@ fn machine(id: &str, label: &str, target: &str) -> Machine {
     }
 }
 
+/// The levels under the server room: each one's name and whether its
+/// sessions are current.
+fn levels(board: &Board) -> Vec<(String, bool)> {
+    board
+        .underground_levels()
+        .into_iter()
+        .map(|under| (under.name, under.current))
+        .collect()
+}
+
+#[test]
+fn a_saved_machine_has_a_level_where_its_terminal_opens() {
+    let mut board = board();
+    board.set_machines(vec![machine("m1", "studio", "you@studio.local")], 1000);
+    // Nothing runs there, and its herdr hasn't answered yet. It still has a
+    // level to walk down to.
+    let under = board.underground_levels();
+    assert_eq!(under.len(), 1);
+    assert!(under[0].saved && under[0].current && !under[0].unreachable);
+    assert!(board.desks_on(Level::Machine(0)).is_empty());
+    // The list has no section for a machine with nothing running.
+    assert_eq!(board.entries(), [Entry::Floor(0)]);
+
+    board.select_floor(0);
+    board.change_level(false);
+    assert_eq!(board.selected_level(), Level::ServerRoom);
+    board.change_level(false);
+    assert_eq!(board.selected, Some(Selected::Machine("m1".into())));
+    // A refresh leaves you standing there.
+    board.tick(1001);
+    assert_eq!(board.selected_level(), Level::Machine(0));
+
+    // The footer says what Enter does here, once.
+    let footer = render(&mut board, 160, 12);
+    assert!(footer.contains("⏎ ssh terminal"), "{footer}");
+    assert!(!footer.contains("n ssh terminal"), "{footer}");
+    assert!(!footer.contains("n new session"), "{footer}");
+
+    // Enter and `n` both open a terminal on it, as it was saved.
+    let terminal = Outcome::Terminal {
+        machine: "studio".into(),
+        destination: "you@studio.local".into(),
+    };
+    assert_eq!(board.key(KeyCode::Enter), terminal);
+    assert_eq!(board.key(KeyCode::Char('n')), terminal);
+    assert_eq!(board.terminal_at(0), terminal);
+    assert_eq!(board.terminal_at(1), Outcome::Stay);
+
+    // A herdr that stops answering is said so. The level and its key stay:
+    // ssh may still get there.
+    board.ingest_remote("m1", Err("ssh: timeout".into()), 1010);
+    let under = board.underground_levels();
+    assert!(under[0].unreachable && under[0].current);
+    assert_eq!(board.key(KeyCode::Char('n')), terminal);
+
+    // With a session there, `n` still opens a terminal from its desk.
+    let mut remote = agent("w1:p1", Status::Idle);
+    remote.target.machine = Some("m1".into());
+    board.ingest_remote("m1", Ok((vec![remote], Some(labels()))), 1020);
+    board.stand_on(Level::Machine(0), Some(0));
+    assert!(board.selected_agent().is_some());
+    assert_eq!(board.key(KeyCode::Char('n')), terminal);
+    let footer = render(&mut board, 160, 12);
+    assert!(footer.contains("⏎ open in a new tab"), "{footer}");
+    assert!(footer.contains("n ssh terminal"), "{footer}");
+
+    // Dropped from the saved machines, it loses the level.
+    board.set_machines(Vec::new(), 1030);
+    assert!(board.underground_levels().is_empty());
+    assert_eq!(board.selected_level(), Level::Floor(0));
+}
+
+#[test]
+fn the_lift_takes_you_back_up_from_a_machine_with_nothing_running() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 1000);
+    board.set_machines(vec![machine("m1", "studio", "studio.local")], 1000);
+    // From the ground floor's lift, down past the server room and back.
+    board.select_floor(0);
+    board.change_level(false);
+    board.change_level(false);
+    assert_eq!(board.selected, Some(Selected::Machine("m1".into())));
+    board.change_level(true);
+    board.change_level(true);
+    // Still at the lift: there was no desk down there to give you a column.
+    assert_eq!(board.selected, Some(Selected::Floor(0)));
+    assert_eq!(board.selected_pane(), None);
+}
+
+#[test]
+fn a_host_that_is_not_saved_has_no_terminal_to_open() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![over_ssh("w1:p1", Status::Idle, "workbox", "/code")]),
+        1000,
+    );
+    let under = board.underground_levels();
+    assert!(!under[0].saved);
+    // Its name alone doesn't say which user or port reaches it, so the
+    // footer offers no terminal there.
+    board.stand_on(Level::Machine(0), None);
+    let footer = render(&mut board, 160, 12);
+    assert!(!footer.contains("ssh terminal"), "{footer}");
+    assert!(!footer.contains("n new session"), "{footer}");
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
+    assert_eq!(board.terminal_at(0), Outcome::Stay);
+    assert!(
+        board
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("isn't a saved machine")),
+        "{:?}",
+        board.notice
+    );
+    // On the server room `n` says where it does something.
+    board.stand_on(Level::ServerRoom, None);
+    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Stay);
+    assert!(board.notice.is_some());
+}
+
 /// A Codex session reached through a pane here that runs `ssh <host>`. The
 /// pane's own folder is `cwd`.
 fn over_ssh(pane: &str, status: Status, host: &str, cwd: &str) -> Agent {
@@ -756,7 +876,7 @@ fn a_session_over_ssh_sits_with_its_machine_and_borrows_nothing_from_the_pane() 
     // on, under the server room, and that machine's cabinet counts it.
     assert_eq!(lane.floor, None);
     assert_eq!(lane.under.as_deref(), Some("m1"));
-    assert_eq!(board.underground_levels(), [("Studio".to_owned(), true)]);
+    assert_eq!(levels(&board), [("Studio".to_owned(), true)]);
     let index = board
         .lanes
         .iter()
@@ -840,7 +960,7 @@ fn a_host_that_is_no_saved_machine_gets_a_level_of_its_own() {
     );
 
     assert_eq!(board.lanes[0].under.as_deref(), Some("ssh:workbox"));
-    assert_eq!(board.underground_levels(), [("workbox".to_owned(), true)]);
+    assert_eq!(levels(&board), [("workbox".to_owned(), true)]);
     assert_eq!(
         board.entries(),
         [
@@ -893,7 +1013,7 @@ fn sessions_over_ssh_share_the_level_of_the_saved_machine_they_are_on() {
     // The spare's herdr doesn't answer, which says nothing about a session
     // that ssh reaches.
     assert_eq!(
-        board.underground_levels(),
+        levels(&board),
         [
             ("laptop".to_owned(), true),
             ("spare".to_owned(), true),
@@ -915,7 +1035,7 @@ fn sessions_over_ssh_share_the_level_of_the_saved_machine_they_are_on() {
     // When the laptop's herdr stops answering, its own session is the last
     // one known, and the level says so.
     board.ingest_remote("m1", Err("ssh: timeout".into()), 1010);
-    assert_eq!(board.underground_levels()[0], ("laptop".to_owned(), false));
+    assert_eq!(levels(&board)[0], ("laptop".to_owned(), false));
     assert!(
         board
             .entries()
@@ -959,7 +1079,7 @@ fn hosts_typed_in_different_case_share_one_level() {
         ]),
         1000,
     );
-    assert_eq!(board.underground_levels(), [("workbox".to_owned(), true)]);
+    assert_eq!(levels(&board), [("workbox".to_owned(), true)]);
     assert_eq!(board.desks_on(Level::Machine(0)).len(), 2);
 }
 
@@ -1018,8 +1138,8 @@ fn saved_machines_with_sessions_get_a_section_and_route_actions_there() {
     board.ingest_remote("m1", Ok((vec![remote.clone()], Some(labels()))), 1000);
     board.ingest_remote("m2", Err("refused".into()), 1000);
 
-    // The idle machine has no sessions, so it gets no section. A session on
-    // another machine is on no floor of this building.
+    // The idle machine has no sessions, so it gets no section, though it has
+    // a level. A session on another machine is on no floor of this building.
     let remote_lane = board
         .lanes
         .iter()
@@ -1044,7 +1164,10 @@ fn saved_machines_with_sessions_get_a_section_and_route_actions_there() {
         .find(|seat| seat.level == Level::Machine(0))
         .expect("the remote session");
     assert_eq!(below.pane_id, board.lanes[remote_lane].id);
-    assert_eq!(board.underground_levels(), [("laptop".to_owned(), true)]);
+    assert_eq!(
+        levels(&board),
+        [("laptop".to_owned(), true), ("idle-box".to_owned(), true)]
+    );
     // The blocked remote session is the most urgent; acting on it carries the
     // machine so herdr routes the call there.
     assert_eq!(
@@ -1812,17 +1935,9 @@ fn the_lift_goes_down_to_the_server_room_and_to_each_machines_level() {
 }
 
 #[test]
-fn a_free_walker_stays_on_the_remote_after_refresh_and_cannot_launch_locally() {
+fn a_free_walker_stays_on_the_remote_after_refresh_and_starts_nothing_here() {
     let mut board = board();
-    board.set_machines(
-        vec![Machine {
-            id: "m1".into(),
-            label: "render".into(),
-            enabled: true,
-            ..Machine::default()
-        }],
-        1000,
-    );
+    board.set_machines(vec![machine("m1", "render", "render.local")], 1000);
     let mut remote = agent("w1:p1", Status::Working);
     remote.target.machine = Some("m1".into());
     board.ingest_remote("m1", Ok((vec![remote], None)), 1000);
@@ -1830,7 +1945,14 @@ fn a_free_walker_stays_on_the_remote_after_refresh_and_cannot_launch_locally() {
     board.tick(1001);
     assert_eq!(board.selected_level(), Level::Machine(0));
     assert_eq!(board.selected_pane(), None);
-    assert_eq!(board.key(KeyCode::Char('n')), Outcome::Stay);
+    // `n` down here is a terminal on that machine, never a session on a floor.
+    assert_eq!(
+        board.key(KeyCode::Char('n')),
+        Outcome::Terminal {
+            machine: "render".into(),
+            destination: "render.local".into()
+        }
+    );
     board.stand_on(Level::Machine(0), Some(0));
     board.tick(1002);
     assert!(board.selected_pane().is_some());

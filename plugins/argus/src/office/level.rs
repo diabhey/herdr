@@ -7,6 +7,18 @@ pub enum Level {
     Machine(usize),
 }
 
+/// A level under the server room: one machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Under {
+    pub name: String,
+    /// Its sessions are what it says now, not the last ones known.
+    pub current: bool,
+    /// A saved machine: a terminal can be opened on it from here.
+    pub saved: bool,
+    /// A saved machine whose herdr didn't answer the last time it was asked.
+    pub unreachable: bool,
+}
+
 impl Level {
     pub fn adjacent(self, up: bool, floors: usize, machines: usize) -> Self {
         match (self, up) {

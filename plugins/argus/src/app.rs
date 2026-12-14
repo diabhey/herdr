@@ -6,6 +6,9 @@ const OFFICE_FRAME: Duration = Duration::from_millis(90);
 /// that clears them missed the pane closing.
 const ORPHAN_SECONDS: i64 = 120;
 
+/// How the notice starts when a machine's terminal didn't open.
+const NOT_OPENED: &str = "Could not open a terminal";
+
 /// What the office shows of the server room.
 pub struct ServerRoom<'a> {
     pub racks: &'a [docker::Rack],
@@ -13,14 +16,20 @@ pub struct ServerRoom<'a> {
     pub context: &'a str,
 }
 
-/// The saved remote machines on one line: a light, the name, what it is doing.
-fn machines_line(hosts: &[office::basement::Host]) -> Line<'static> {
+/// The saved remote machines on one line: a light, the name, what it is
+/// doing. Each one's columns come back with its key, since a click on a
+/// machine opens a terminal on it.
+fn machines_line(hosts: &[office::basement::Host]) -> (Line<'static>, Vec<(u16, u16, String)>) {
     let mut spans = vec![Span::styled(
         " remote machines  ",
         Style::new().fg(theme::SUBDUED),
     )];
+    let mut spots = Vec::new();
     for host in hosts {
         let (note, _) = host.note();
+        let from = Line::from(spans.clone()).width() as u16;
+        let width = Line::raw(format!("● {} {note}", host.name)).width() as u16;
+        spots.push((from, width, host.key.clone()));
         let light = match host.reachable {
             Some(true) if host.waiting > 0 => theme::WARN,
             Some(true) => theme::ACCENT,
@@ -41,7 +50,7 @@ fn machines_line(hosts: &[office::basement::Host]) -> Line<'static> {
             }),
         ));
     }
-    Line::from(spans)
+    (Line::from(spans), spots)
 }
 
 /// The building picture, from what the board knows.
@@ -204,6 +213,10 @@ struct App {
     /// The board entrypoint closes once you inspect a session.
     popup: bool,
     tabs: Vec<(Rect, Screen)>,
+    /// Where each saved machine is on the Server room screen's first line.
+    machine_spots: Vec<(Rect, String)>,
+    /// What came of the last click on one, when it didn't open.
+    strip_note: Option<String>,
     /// Asks the reader thread for a transcript, and what it was last asked.
     trace_requests: Sender<Option<Session>>,
     trace_path: Option<PathBuf>,
@@ -341,17 +354,29 @@ impl App {
                     Constraint::Min(0),
                 ])
                 .areas(body);
+                self.machine_spots.clear();
                 if !hosts.is_empty() {
-                    let mut line = String::from(" R check remote Docker  ");
+                    let mut line = String::from(
+                        " click a machine for a terminal on it  R check remote Docker  ",
+                    );
                     for machine in &self.machines {
                         if let Some(counts) = self.containers.get(&machine.id) {
                             line.push_str(&format!("{} {counts}  ", machine.label));
                         }
                     }
-                    frame.render_widget(
-                        Paragraph::new(vec![machines_line(&hosts), Line::raw(line)]),
-                        machines,
-                    );
+                    // Last, so a long reason pushes nothing else off the line.
+                    if let Some(note) = &self.strip_note {
+                        line.push_str(note);
+                    }
+                    let (names, spots) = machines_line(&hosts);
+                    self.machine_spots = spots
+                        .into_iter()
+                        .map(|(from, width, key)| {
+                            let spot = Rect::new(machines.x + from, machines.y, width, 1);
+                            (spot.intersection(machines), key)
+                        })
+                        .collect();
+                    frame.render_widget(Paragraph::new(vec![names, Line::raw(line)]), machines);
                 }
                 self.workspace.draw(frame, docker);
             }
@@ -488,9 +513,11 @@ impl App {
                 if self.board.choosing().is_some() && self.question_due.is_none() {
                     self.question_due = Some(Instant::now());
                 }
-                self.apply(term, outcome)
+                self.apply(outcome)
             }
             Screen::Docker => {
+                // What the last click came to has been read by now.
+                self.strip_note = None;
                 if key.code == KeyCode::Char('R')
                     && self.workspace.at_top()
                     && !self.workspace.editing()
@@ -614,7 +641,7 @@ impl App {
                         return Ok(false);
                     }
                     return match self.office.hit(column, row) {
-                        Some(hit) if down => self.click_office(term, hit),
+                        Some(hit) if down => self.click_office(hit),
                         _ => Ok(false),
                     };
                 }
@@ -624,7 +651,30 @@ impl App {
                     self.board.wheel(column, row, wheel);
                     Outcome::Stay
                 };
-                self.apply(term, outcome)
+                self.apply(outcome)
+            }
+            Screen::Docker
+                if down
+                    && !self.workspace.editing()
+                    && let Some((_, key)) = self
+                        .machine_spots
+                        .iter()
+                        .find(|(spot, _)| spot.contains(Position::new(column, row)))
+                        .cloned() =>
+            {
+                // The office's notice isn't on this screen, so what went
+                // wrong is said on the line that was clicked, and the office
+                // keeps the notice it had.
+                let held = self.board.notice.take();
+                let outcome = self.board.terminal_on(&key);
+                let closing = self.apply(outcome)?;
+                self.strip_note = self
+                    .board
+                    .notice
+                    .take()
+                    .filter(|notice| notice.starts_with(NOT_OPENED));
+                self.board.notice = held;
+                Ok(closing)
             }
             Screen::Docker if down && self.workspace.docker.room_click(column, row) => Ok(false),
             Screen::Docker => {
@@ -642,17 +692,21 @@ impl App {
 
     /// A click in the building: a desk selects its session and a second click
     /// inspects it; a floor selects and a second click opens it.
-    fn click_office(&mut self, term: &mut Tui, hit: Hit) -> anyhow::Result<bool> {
+    fn click_office(&mut self, hit: Hit) -> anyhow::Result<bool> {
         match hit {
             // A second click is Enter: inspect it, here or on its machine.
             Hit::Session(pane) if self.board.selected_pane() == Some(pane.as_str()) => {
                 let outcome = self.board.key(KeyCode::Enter);
-                return self.apply(term, outcome);
+                return self.apply(outcome);
             }
             Hit::Session(pane) => {
                 self.board.select_pane(&pane);
             }
             Hit::NewSession(floor) => self.open_launcher(floor),
+            Hit::Terminal(level) => {
+                let outcome = self.board.terminal_at(level);
+                return self.apply(outcome);
+            }
             Hit::Floor(floor) if self.board.floor_is_selected(floor) => {
                 let zoom = (self.board.zoom() != Some(floor)).then_some(floor);
                 self.board.set_zoom(zoom);
@@ -1135,7 +1189,7 @@ impl App {
         }
     }
 
-    fn apply(&mut self, term: &mut Tui, outcome: Outcome) -> anyhow::Result<bool> {
+    fn apply(&mut self, outcome: Outcome) -> anyhow::Result<bool> {
         let board = &mut self.board;
         match outcome {
             Outcome::Stay => {}
@@ -1147,11 +1201,22 @@ impl App {
                         board.notice = Some("Machine no longer available.".into());
                         return Ok(false);
                     };
-                    let result = suspend(term, || machine.attach(&target))?;
-                    board.notice = Some(match result {
-                        Ok(()) => format!("Detached from {}.", machine.label),
-                        Err(error) => format!("Could not attach to {}. {error:#}", machine.label),
-                    });
+                    // Its terminal gets a tab of its own, so the office stays
+                    // where it is and the tab closes like any other.
+                    let opened = machine
+                        .attach_line(&target)
+                        .and_then(|line| herdr::open_tab(&machine.label, &line));
+                    match opened {
+                        Ok(_) if self.popup => return Ok(true),
+                        Ok(_) => {
+                            board.notice =
+                                Some(format!("Opened it in a new tab, {}.", machine.label));
+                        }
+                        Err(error) => {
+                            board.notice =
+                                Some(format!("Could not open it on {}. {error:#}", machine.label));
+                        }
+                    }
                 } else {
                     match herdr::focus(&target) {
                         Ok(()) if self.popup => return Ok(true),
@@ -1213,6 +1278,20 @@ impl App {
                 });
             }
             Outcome::Docker => self.screen = Screen::Docker,
+            Outcome::Terminal {
+                machine,
+                destination,
+            } => {
+                let opened =
+                    herdr::ssh_line(&destination).and_then(|line| herdr::open_tab(&machine, &line));
+                match opened {
+                    Ok(_) if self.popup => return Ok(true),
+                    Ok(_) => board.notice = Some(format!("Opened a terminal on {machine}.")),
+                    Err(error) => {
+                        board.notice = Some(format!("{NOT_OPENED} on {machine}. {error:#}"));
+                    }
+                }
+            }
             Outcome::Launch(floor) => self.open_launcher(floor),
             Outcome::Door(answer) => {
                 let now = now();
@@ -1616,6 +1695,8 @@ pub(super) fn run(
         pin,
         popup,
         tabs: Vec::new(),
+        machine_spots: Vec::new(),
+        strip_note: None,
         trace_requests: spawn_trace_reader(sender.clone()),
         trace_path: None,
         updates: sender.clone(),
@@ -1837,5 +1918,35 @@ mod tests {
             "this process is not another office"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_machine_on_the_server_room_line_is_where_its_name_is() {
+        let host = |key: &str, name: &str, sessions| office::basement::Host {
+            key: key.into(),
+            name: name.into(),
+            reachable: Some(true),
+            sessions,
+            ..Default::default()
+        };
+        let (line, spots) = machines_line(&[host("m1", "studio", 0), host("m2", "render", 2)]);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        let keys: Vec<&str> = spots.iter().map(|(_, _, key)| key.as_str()).collect();
+        assert_eq!(keys, ["m1", "m2"]);
+        // A click lands on a machine anywhere from its light to its note.
+        let shown: Vec<String> = spots
+            .iter()
+            .map(|(from, width, _)| {
+                text.chars()
+                    .skip(usize::from(*from))
+                    .take(usize::from(*width))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(shown, ["● studio no sessions", "● render 2 sessions"]);
     }
 }

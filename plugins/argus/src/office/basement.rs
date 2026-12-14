@@ -43,6 +43,8 @@ const RACKS_X: i32 = 10;
 /// A saved remote machine, as the server room shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Host {
+    /// The saved machine's id.
+    pub key: String,
     pub name: String,
     /// None: not asked yet. Some(false): it didn't answer the last time.
     pub reachable: Option<bool>,
@@ -415,7 +417,7 @@ mod tests {
                 reachable: Some(true),
                 sessions: 3,
                 working: 1,
-                waiting: 0,
+                ..Host::default()
             },
             Host {
                 name: "old-laptop".into(),

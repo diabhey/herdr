@@ -479,6 +479,8 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
                 board.change_level(false);
             }
             if view == Some("underground") {
+                // Past the machine with nothing running, to the one at work.
+                board.change_level(false);
                 board.change_level(false);
             }
         }
@@ -813,9 +815,9 @@ mod tests {
                 "building" => " B  Server room ",
                 "desk" | "walking" | "stairs" | "lift" | "basement" => " Rae ",
                 "brands" => "example.com   acme.io",
-                "underground" => " U1  render ",
+                "underground" => " U2  render ",
                 "cabinets" => "unreachable",
-                "short" => "1 underground hidden",
+                "short" => "2 underground hidden",
                 "list" => "storefront",
                 "floor" => " 1  Work ",
                 "launcher" => "New session · 1 Work",

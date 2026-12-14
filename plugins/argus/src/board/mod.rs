@@ -18,7 +18,7 @@ use crate::boardroom::report::Summary;
 use crate::building::Building;
 use crate::gate::{self, Standing};
 use crate::office::session::{Door, Occupant, Status as DeskStatus};
-use crate::office::{Level, Seating};
+use crate::office::{Level, Seating, Under};
 use crate::sessions::team::Team;
 use crate::sessions::{self, Provider, Session};
 use host::{Agent, AgentTarget, Labels, Machine};
@@ -404,6 +404,13 @@ pub enum Outcome {
     /// Close the session's pane, and move its transcript to the Trash when given.
     Delete(AgentTarget, Option<Box<Session>>),
     Docker,
+    /// Open a terminal on a saved machine, in a tab of its own.
+    Terminal {
+        /// What the machine is called.
+        machine: String,
+        /// What `ssh` is given to reach it.
+        destination: String,
+    },
     /// Save this markdown digest; the name is a file stem.
     Digest {
         name: String,
@@ -796,6 +803,7 @@ impl Board {
                         + linked.iter().filter(|live| **live == status).count()
                 };
                 crate::office::basement::Host {
+                    key: id.clone(),
                     name: remote.label.clone(),
                     reachable: match (&remote.error, &remote.agents) {
                         (Some(_), _) => Some(false),
@@ -898,13 +906,15 @@ impl Board {
                 }
             }
         }
-        // A level under the server room for each machine with a live
-        // session, in the order of their keys, so a level's number is its
-        // place in the map.
+        // A level under the server room for each saved machine, and for any
+        // other host with a live session, in the order of their keys, so a
+        // level's number is its place in the map. A saved machine with
+        // nothing running keeps its level: that is where its terminals open.
         let occupied: BTreeSet<&str> = lanes
             .iter()
             .filter(|lane| lane.live.is_some())
             .filter_map(|lane| lane.under.as_deref())
+            .chain(self.remotes.keys().map(String::as_str))
             .collect();
         self.machine_levels = occupied
             .into_iter()
@@ -1022,7 +1032,7 @@ impl Board {
             entries.push(Entry::Section("at the server-room door".into()));
             entries.extend(strays.into_iter().map(|(index, _)| Entry::Knock(index)));
         }
-        // A machine with nothing running has no level and stays out of the way.
+        // A machine with nothing running has a level and no section here.
         for key in self.machine_levels.keys() {
             let lanes: Vec<Entry> = self
                 .lanes
@@ -1685,6 +1695,10 @@ impl Board {
                 self.notice = Some("y lets it into the server room, x refuses.".into());
             }
             Some(Selected::ServerRoom) => return Outcome::Docker,
+            Some(Selected::Machine(id)) => {
+                let id = id.clone();
+                return self.terminal_on(&id);
+            }
             _ => {}
         }
         Outcome::Stay
@@ -1860,13 +1874,18 @@ impl Board {
                 self.set_zoom(zoom);
             }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('i') => return self.open(),
-            KeyCode::Char('n') => {
-                let Level::Floor(floor) = self.selected_level() else {
-                    self.notice = Some("Choose a local floor to start a session.".into());
-                    return Outcome::Stay;
-                };
-                return Outcome::Launch(floor);
-            }
+            // A floor starts a session. A machine's level opens a terminal
+            // there, which is where a session on it starts.
+            KeyCode::Char('n') => match self.selected_level() {
+                Level::Floor(floor) => return Outcome::Launch(floor),
+                Level::Machine(index) => return self.terminal_at(index),
+                Level::ServerRoom => {
+                    self.notice = Some(
+                        "Choose a floor to start a session, or a machine's level for a terminal on it."
+                            .into(),
+                    );
+                }
+            },
             KeyCode::Char('y') => return self.answer(true),
             KeyCode::Char('x') => return self.answer(false),
             KeyCode::Char('D') => return Outcome::Docker,

@@ -444,18 +444,70 @@ pub fn tag(pane_id: &str, tokens: &[(&str, &str)]) {
     let _ = run(None, &args);
 }
 
-/// Direct attach needs a TTY. The saved-machine JSON API handles identity
-/// checks, but cannot transport an interactive terminal.
+/// Whether `ssh` can take this as its destination: one word, and not an
+/// option.
+fn destination_ok(destination: &str) -> bool {
+    !destination.is_empty()
+        && !destination.starts_with('-')
+        && !destination
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Whether a word can be typed into a pane's shell. `pane run` types its
+/// line, and a shell takes a control character as a key press whatever
+/// quotes are around it: Ctrl-C drops the line and a return submits what
+/// comes after. Another machine's herdr says what its terminals are called,
+/// so only plain names are typed: letters, digits, `._:@-` and what `more`
+/// adds. That also leaves out the backslash, which fish reads inside quotes.
+fn typed_ok(word: &str, more: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:@-".contains(c) || more.contains(c))
+}
+
+/// What a destination may have besides: an address in brackets, or a URI.
+const IN_A_DESTINATION: &str = "[]/%";
+
+/// The line that opens a shell on `destination`, to run in a pane's shell.
+pub fn ssh_line(destination: &str) -> anyhow::Result<String> {
+    use crate::building::launch::sh_quote;
+    anyhow::ensure!(
+        typed_ok(destination, IN_A_DESTINATION),
+        "Its SSH target has characters that can't be typed into a shell"
+    );
+    Ok(format!("ssh -- {}", sh_quote(destination)))
+}
+
+/// A new tab beside the office with `command` running in its shell, brought
+/// to the screen. Outside herdr's panes it goes to the workspace in focus.
+pub fn open_tab(label: &str, command: &str) -> anyhow::Result<Opened> {
+    let workspace = std::env::var("HERDR_PANE_ID")
+        .ok()
+        .and_then(|id| pane(&id).ok())
+        .map(|pane| pane.workspace_id);
+    let home = dirs::home_dir().map(|home| home.to_string_lossy().into_owned());
+    // One word with its value, so a label that starts with a dash stays a label.
+    let label = format!("--label={label}");
+    let mut args = vec!["tab", "create", &label, "--focus"];
+    if let Some(workspace) = &workspace {
+        args.extend(["--workspace", workspace]);
+    }
+    if let Some(home) = &home {
+        args.extend(["--cwd", home]);
+    }
+    let made = opened(&call(None, &args)?)?;
+    run_in(&made.pane_id, command)?;
+    Ok(made)
+}
+
 impl Machine {
-    fn ssh(&self, interactive: bool) -> anyhow::Result<Command> {
+    /// Without a terminal: for a command whose output is read here.
+    fn ssh(&self) -> anyhow::Result<Command> {
         anyhow::ensure!(
-            self.enabled
-                && !self.target.is_empty()
-                && !self.target.starts_with('-')
-                && !self
-                    .target
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace()),
+            self.enabled && destination_ok(&self.target),
             "Invalid or disabled SSH target"
         );
         let mut ssh = Command::new("ssh");
@@ -464,42 +516,56 @@ impl Machine {
             "-oConnectTimeout=6",
             "-oServerAliveInterval=10",
             "-oServerAliveCountMax=2",
-            if interactive { "-t" } else { "-T" },
+            "-T",
             "--",
             &self.target,
         ]);
         Ok(ssh)
     }
 
-    fn attach_command(&self, terminal: &str) -> anyhow::Result<Command> {
+    /// The line that attaches a pane's shell to one of this machine's
+    /// terminals. The saved-machine JSON API checks identity, but cannot
+    /// carry an interactive terminal, so ssh does. The pane is a terminal of
+    /// its own, where ssh may ask for a password.
+    fn attach_text(&self, terminal: &str) -> anyhow::Result<String> {
         use crate::building::launch::sh_quote;
+        anyhow::ensure!(
+            self.enabled && typed_ok(&self.target, IN_A_DESTINATION),
+            "Invalid or disabled SSH target"
+        );
         anyhow::ensure!(
             !self.session.is_empty() && !terminal.is_empty(),
             "Missing remote session or terminal"
         );
-        let mut ssh = self.ssh(true)?;
-        ssh.arg(format!(
+        // The terminal's id is the far side's word. It is typed here.
+        anyhow::ensure!(
+            typed_ok(&self.session, "") && typed_ok(terminal, ""),
+            "Its session or terminal has a name that can't be typed into a shell"
+        );
+        let there = format!(
             "herdr --session {} terminal attach {}",
             sh_quote(&self.session),
             sh_quote(terminal)
-        ));
-        Ok(ssh)
+        );
+        Ok(format!(
+            "ssh -t -oServerAliveInterval=10 -oServerAliveCountMax=2 -- {} {}",
+            sh_quote(&self.target),
+            sh_quote(&there)
+        ))
     }
 
-    pub fn attach(&self, target: &AgentTarget) -> anyhow::Result<()> {
+    /// `attach_text` for a session, once it is still the one that was picked.
+    pub fn attach_line(&self, target: &AgentTarget) -> anyhow::Result<String> {
         anyhow::ensure!(
             target.machine.as_deref() == Some(&self.id),
             "Machine changed"
         );
         check_target(target)?;
-        let status = self.attach_command(&target.terminal_id)?.status()?;
-        anyhow::ensure!(status.success(), "Remote attach exited with {status}");
-        Ok(())
+        self.attach_text(&target.terminal_id)
     }
-
     pub fn docker_counts(&self) -> anyhow::Result<String> {
         let mut child = self
-            .ssh(false)?
+            .ssh()?
             .arg("docker ps -a --format '{{.State}}'")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -557,24 +623,66 @@ some earlier output
 
 #[cfg(test)]
 #[test]
-fn attach_uses_saved_profile_and_terminal_without_takeover() {
+fn a_remote_terminal_opens_from_a_line_a_pane_can_run() {
     let mut machine = Machine {
-        target: "devbox".into(),
+        target: "you@devbox".into(),
         session: "work".into(),
         enabled: true,
         ..Default::default()
     };
-    let ssh = machine.attach_command("term-2").expect("command");
-    let args: Vec<_> = ssh.get_args().collect();
-    assert!(args.ends_with(&[
-        "--".as_ref(),
-        "devbox".as_ref(),
-        "herdr --session 'work' terminal attach 'term-2'".as_ref()
-    ]));
-    machine.target = "-oBad".into();
-    assert!(machine.attach_command("term-2").is_err());
+    // The far side's command is one word to this side's shell.
+    assert_eq!(
+        machine.attach_text("term-2").expect("line"),
+        concat!(
+            "ssh -t -oServerAliveInterval=10 -oServerAliveCountMax=2 -- 'you@devbox' ",
+            r"'herdr --session '\''work'\'' terminal attach '\''term-2'\'''"
+        )
+    );
+    assert_eq!(ssh_line("you@devbox").expect("line"), "ssh -- 'you@devbox'");
+    // The ids herdr gives out, and the addresses ssh takes, are typed as is.
+    assert!(machine.attach_text("term_66280b13dcb721").is_ok());
+    for fine in [
+        "ssh://you@[fe80::1%en0]:2222/",
+        "10.0.0.7",
+        "you@dev-box.local",
+    ] {
+        assert!(ssh_line(fine).is_ok(), "{fine:?}");
+    }
+    // Nothing that ssh would read as an option, or the shell as more words.
+    for bad in [
+        "-oProxyCommand=x",
+        "dev box",
+        "",
+        "dev\nbox",
+        "dev';x",
+        "dev\\",
+    ] {
+        machine.target = bad.into();
+        assert!(machine.attach_text("term-2").is_err(), "{bad:?}");
+        assert!(ssh_line(bad).is_err(), "{bad:?}");
+    }
+    machine.target = "devbox".into();
+    assert!(machine.attach_text("").is_err());
+    // A shell that is typed into takes Ctrl-C and a return as key presses,
+    // quoted or not, so a terminal or session named with them is refused.
+    for bad in [
+        "t\u{3}touch x\r",
+        "term\r",
+        "term\u{1b}[201~",
+        "term 2",
+        "term'2",
+        "term\\",
+        "$(x)",
+        "-t",
+    ] {
+        assert!(machine.attach_text(bad).is_err(), "terminal {bad:?}");
+        machine.session = bad.into();
+        assert!(machine.attach_text("term-2").is_err(), "session {bad:?}");
+        machine.session = "work".into();
+    }
+    machine.enabled = false;
+    assert!(machine.attach_text("term-2").is_err());
 }
-
 pub fn focus(target: &AgentTarget) -> anyhow::Result<()> {
     call(
         target.machine.as_deref(),

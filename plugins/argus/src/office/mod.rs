@@ -16,7 +16,7 @@ pub mod launch;
 mod level;
 mod navigation;
 mod paint;
-pub use level::{Level, Seating};
+pub use level::{Level, Seating, Under};
 use navigation::{Navigation, Space};
 pub mod server_room;
 pub mod session;
@@ -47,9 +47,9 @@ pub struct Scene<'a> {
     pub racks: &'a [Rack],
     /// Saved remote machines, for the far end of the server room.
     pub hosts: &'a [basement::Host],
-    /// Machines with sessions: each is a level under the server room, with
-    /// its name and whether it answered the last time.
-    pub under: &'a [(String, bool)],
+    /// The machines, saved or reached over ssh: each is a level under the
+    /// server room.
+    pub under: &'a [Under],
     /// Why Docker can't be read, when it can't.
     pub docker_trouble: Option<&'a str>,
     pub docker_context: &'a str,
@@ -70,6 +70,8 @@ pub enum Hit {
     Session(String),
     /// The empty desk on a floor.
     NewSession(usize),
+    /// The empty desk on a machine's level, counted from the server room down.
+    Terminal(usize),
     Floor(usize),
     Basement,
     Boardroom,
@@ -177,9 +179,12 @@ impl Office {
         self.seating.as_ref()
     }
 
-    /// The building is off screen: the arrows have nothing to move in.
+    /// The building is off screen: the arrows have nothing to move in, and
+    /// a click where it was is not a click on it.
     pub fn hide(&mut self) {
         self.seating = None;
+        self.hits.clear();
+        self.area = Rect::default();
     }
 
     pub fn contains(&self, column: u16, row: u16) -> bool {
@@ -226,23 +231,62 @@ impl Office {
                 0
             };
         let spare = area.height.saturating_sub(basement_rows + minimum);
-        let machines = if zoom.is_none()
-            && basement_rows > 0
-            && scene.under.len() <= (spare / STRIP_ROWS) as usize
-        {
-            scene.under.len()
+        // Levels with sessions come first, all of them or none: they take
+        // rows as long as the floors keep their least.
+        let occupied: Vec<usize> = (0..scene.under.len())
+            .filter(|index| {
+                let level = Level::Machine(*index);
+                scene.sessions.iter().any(|session| session.level == level)
+            })
+            .collect();
+        let underground =
+            zoom.is_none() && basement_rows > 0 && occupied.len() <= (spare / STRIP_ROWS) as usize;
+        let mut drawn = if underground {
+            occupied.clone()
         } else {
-            0
+            Vec::new()
         };
-        // Short panes follow the visitor underground, one machine at a time.
+        if underground {
+            // A level with nothing running is only somewhere to go. It gets
+            // rows the building has left over: never the board room's, and
+            // never a row of desks a floor needs for its sessions.
+            let per_row = Plan::fit(area.width as i32, i32::from(STRIP_ROWS) * 2).per_row;
+            let desk_rows = (0..floors)
+                .map(|index| {
+                    let level = Level::Floor(index);
+                    let sessions = scene.sessions.iter().filter(|s| s.level == level);
+                    // And the free desk a session starts at.
+                    (sessions.count() + 1).div_ceil(per_row)
+                })
+                .max()
+                .unwrap_or(1);
+            let floor_rows = (floor::FULL_WALL + desk_rows as i32 * floor::POD_H + 1) / 2;
+            let taken = i32::from(basement_rows + boardroom::STRIP_ROWS)
+                + (drawn.len() as i32) * i32::from(STRIP_ROWS)
+                + floor_rows * floors.max(1) as i32;
+            let room_for = (i32::from(area.height) - taken).max(0) / i32::from(STRIP_ROWS);
+            drawn.extend(
+                (0..scene.under.len())
+                    .filter(|index| !occupied.contains(index))
+                    .take(room_for as usize),
+            );
+            drawn.sort_unstable();
+        }
+        // A level the building has no rows for gets the pane when you walk
+        // down to it, one machine at a time.
         let single = match selected {
-            Level::Machine(index) if machines == 0 && index < scene.under.len() => Some(index),
+            Level::Machine(index) if !drawn.contains(&index) && index < scene.under.len() => {
+                Some(index)
+            }
             _ => None,
         };
+        if let Some(index) = single {
+            drawn = vec![index];
+        }
         let under_rows = if single.is_some() {
             area.height - basement_rows
         } else {
-            machines as u16 * STRIP_ROWS
+            drawn.len() as u16 * STRIP_ROWS
         };
         let top_rows = if zoom.is_none()
             && basement_rows > 0
@@ -264,10 +308,7 @@ impl Office {
             basement: below,
             decks: Vec::new(),
             clock: self.clock.unwrap_or_else(time::local_clock),
-            hidden_machines: scene
-                .under
-                .len()
-                .saturating_sub(machines + usize::from(single.is_some())),
+            hidden_machines: scene.under.len().saturating_sub(drawn.len()),
         };
         if !below.is_empty() {
             self.hits.push((below, Hit::Basement));
@@ -351,8 +392,8 @@ impl Office {
                 can_start,
             });
         }
-        for row in 0..machines + usize::from(single.is_some()) {
-            let level = Level::Machine(single.unwrap_or(row));
+        for (row, index) in drawn.iter().copied().enumerate() {
+            let level = Level::Machine(index);
             let target = if single.is_some() {
                 deep
             } else {
@@ -372,7 +413,8 @@ impl Office {
                     plan,
                     skip: 0,
                 },
-                can_start: false,
+                // A saved machine keeps a desk free: a terminal opens on it.
+                can_start: scene.under.get(index).is_some_and(|under| under.saved),
             });
         }
         // Every level's desks, drawn or not: an arrow can leave for a floor
@@ -477,7 +519,7 @@ impl Office {
         let clock = view.clock;
         for deck in &view.decks {
             let Drawn { plan, target, skip } = deck.geometry;
-            let (sign, name, style, brands, spent, reachable) = match deck.level {
+            let (sign, name, style, brands, spent, under) = match deck.level {
                 Level::Floor(index) => (
                     Building::level(index),
                     scene.building.floors[index].name.as_str(),
@@ -486,24 +528,29 @@ impl Office {
                     scene
                         .books
                         .and_then(|books| books.floors.get(index).copied()),
-                    true,
+                    None,
                 ),
                 Level::Machine(index) => {
-                    let (name, reachable) = &scene.under[index];
+                    let under = &scene.under[index];
                     (
                         format!("U{}", index + 1),
-                        name.as_str(),
+                        under.name.as_str(),
                         index,
                         &[][..],
                         None,
-                        *reachable,
+                        Some(under),
                     )
                 }
                 Level::ServerRoom => continue,
             };
             let mut summary = floor_summary(&deck.sessions, spent);
-            if !reachable {
-                summary.push_str(" · unreachable, last known");
+            match under {
+                Some(under) if !under.current => summary.push_str(" · unreachable, last known"),
+                // Nothing is known to run there, so that is all there is to say.
+                Some(under) if under.unreachable && deck.sessions.is_empty() => {
+                    summary = "unreachable".into();
+                }
+                _ => {}
             }
             let (walker, lift_busy) = self.nav.walker(deck.level, &scene.building.avatar);
             let picture = paint::View {
@@ -516,6 +563,10 @@ impl Office {
                 focused: scene.level == deck.level,
                 summary: &summary,
                 can_start: deck.can_start,
+                start: match deck.level {
+                    Level::Machine(_) => "+ ssh terminal",
+                    _ => "+ new session",
+                },
                 frame: self.frame,
                 now: scene.now,
                 clock,
@@ -598,10 +649,12 @@ impl Office {
         for (index, session) in deck.sessions.iter().take(seats.shown).enumerate() {
             add(index, Hit::Session(session.pane_id.clone()));
         }
-        if let Some(index) = seats.empty
-            && let Level::Floor(floor) = deck.level
-        {
-            add(index, Hit::NewSession(floor));
+        if let Some(index) = seats.empty {
+            match deck.level {
+                Level::Floor(floor) => add(index, Hit::NewSession(floor)),
+                Level::Machine(level) => add(index, Hit::Terminal(level)),
+                Level::ServerRoom => {}
+            }
         }
     }
 }
@@ -839,7 +892,12 @@ id = "codex"
         far.name = "render-farm".into();
         far.level = Level::Machine(0);
         sessions.push(far);
-        let under = [("laptop".to_owned(), true)];
+        let under = [Under {
+            name: "laptop".into(),
+            current: true,
+            saved: true,
+            unreachable: false,
+        }];
         let mut office = Office::default();
         let mut scene = scene(&building, &sessions);
         scene.under = &under;
@@ -908,6 +966,110 @@ id = "codex"
         let drawn = draw(&mut office, &scene, 100, 36);
         assert!(drawn.contains("1 underground hidden"), "{drawn}");
         assert!(drawn.contains(" B  Server room "), "{drawn}");
+    }
+
+    #[test]
+    fn a_machine_with_nothing_running_gets_only_rows_the_building_has_left() {
+        let building = parse(TWO_FLOORS, Path::new("/home/me")).expect("parses");
+        let sessions = sessions();
+        let machine = |name: &str, unreachable| Under {
+            name: name.into(),
+            current: true,
+            saved: true,
+            unreachable,
+        };
+        let under = [machine("studio", false), machine("attic", true)];
+        let mut office = Office::default();
+        let mut scene = scene(&building, &sessions);
+        let rows_of = |drawn: &str, sign: &str| {
+            let top = drawn.lines().position(|line| line.contains(sign));
+            let server = drawn
+                .lines()
+                .position(|line| line.contains(" B  Server room "));
+            top.zip(server).map(|(top, server)| server - top)
+        };
+
+        // In a pane that only just holds the floors and the board room, the
+        // machines take nothing from them: the building is drawn as it is
+        // without any, and says what is under it.
+        let before = draw(&mut office, &scene, 100, 44);
+        scene.under = &under;
+        let after = draw(&mut office, &scene, 100, 44);
+        assert!(
+            before.contains("Board room") && after.contains("Board room"),
+            "{after}"
+        );
+        assert_eq!(rows_of(&after, " 1  Work "), rows_of(&before, " 1  Work "));
+        assert!(after.contains("2 underground hidden"), "{after}");
+        assert!(!after.contains(" U1  studio "), "{after}");
+        assert!(
+            !office
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::Terminal(_)))
+        );
+
+        // Walk down to one and it has the pane, with a free desk that opens
+        // a terminal on it.
+        scene.level = Level::Machine(0);
+        let visiting = draw(&mut office, &scene, 100, 44);
+        assert!(visiting.contains(" U1  studio "), "{visiting}");
+        assert!(visiting.contains("+ ssh terminal"), "{visiting}");
+        assert!(visiting.contains("1 underground hidden"), "{visiting}");
+        let (row, line) = visiting
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("+ ssh terminal"))
+            .expect("drawn");
+        let column = line[..line.find("+ ssh terminal").expect("found")]
+            .chars()
+            .count();
+        assert_eq!(
+            office.hit(column as u16 + 1, row as u16),
+            Some(Hit::Terminal(0))
+        );
+        // The other one's herdr doesn't answer, and its level says so.
+        scene.level = Level::Machine(1);
+        let visiting = draw(&mut office, &scene, 100, 44);
+        assert!(visiting.contains(" U2  attic "), "{visiting}");
+        assert!(visiting.contains("unreachable"), "{visiting}");
+
+        // A tall pane has rows to spare, so both are part of the building,
+        // under the server room, with the board room still on top.
+        scene.level = Level::Floor(0);
+        let tall = draw(&mut office, &scene, 100, 90);
+        assert!(tall.contains("Board room"), "{tall}");
+        assert!(
+            tall.contains(" U1  studio ") && tall.contains(" U2  attic "),
+            "{tall}"
+        );
+        assert!(!tall.contains("underground hidden"), "{tall}");
+        let terminals: Vec<&Hit> = office
+            .hits
+            .iter()
+            .map(|(_, hit)| hit)
+            .filter(|hit| matches!(hit, Hit::Terminal(_)))
+            .collect();
+        assert_eq!(terminals, [&Hit::Terminal(0), &Hit::Terminal(1)]);
+
+        // A host that isn't saved has no terminal to open, and no desk for one.
+        let unsaved = [Under {
+            saved: false,
+            ..machine("workbox", false)
+        }];
+        scene.under = &unsaved;
+        scene.level = Level::Machine(0);
+        let drawn = draw(&mut office, &scene, 100, 90);
+        assert!(drawn.contains(" U1  workbox "), "{drawn}");
+        assert!(!drawn.contains("+ ssh terminal"), "{drawn}");
+
+        // Off screen, a click where the building was is not a click on it.
+        scene.under = &under;
+        draw(&mut office, &scene, 100, 90);
+        assert!(office.contains(10, 10));
+        office.hide();
+        assert!(!office.contains(10, 10));
+        assert_eq!(office.hit(10, 10), None);
     }
 
     #[test]

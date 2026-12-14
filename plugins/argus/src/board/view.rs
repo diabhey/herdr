@@ -148,12 +148,20 @@ pub fn draw_strip(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(Entry::Knock(index)) => draw_knock(board, frame, selection, *index, true),
         _ if matches!(board.selected, Some(Selected::Machine(_))) => {
             if let Some(Selected::Machine(id)) = &board.selected {
+                let saved = board.remotes.contains_key(id);
                 frame.render_widget(
-                    Paragraph::new(format!(
-                        " ▸ {} · walk to a desk to inspect a session",
-                        board.machine_label(id)
-                    ))
-                    .style(Style::new().fg(ACCENT)),
+                    Paragraph::new(Line::from(vec![
+                        marker(true),
+                        Span::styled(board.machine_label(id), Style::new().fg(ACCENT).bold()),
+                        Span::styled(
+                            if saved {
+                                "  ⏎ opens a terminal on it, in a new tab"
+                            } else {
+                                "  over ssh · not a saved machine"
+                            },
+                            Style::new().fg(MUTED),
+                        ),
+                    ])),
                     selection,
                 );
             }
@@ -1432,13 +1440,13 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(Selected::Floor(floor)) if board.zoom == Some(*floor) => Some("⏎ whole building"),
         Some(Selected::Floor(_)) => Some("⏎ open floor"),
         Some(Selected::ServerRoom) => Some("⏎ server room"),
-        // A remote desk hands this pane to the other machine's terminal. Inside
-        // herdr the first ctrl+b is herdr's own, so leaving takes two.
+        Some(Selected::Machine(id)) if board.remotes.contains_key(id) => Some("⏎ ssh terminal"),
+        // A remote desk's terminal opens in a tab of its own, over ssh.
         _ if board
             .selected_lane()
             .is_some_and(|lane| lane.session.starts_with(MACHINE)) =>
         {
-            Some("⏎ attach (ctrl+b ctrl+b q returns)")
+            Some("⏎ open in a new tab")
         }
         _ if board.selected_agent().is_some() => Some("⏎ inspect"),
         _ => None,
@@ -1466,8 +1474,18 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         .map(|label| (label, Hit::Open))
         .into_iter()
         .chain(message)
+        // Under the server room `n` is a terminal on that machine. At the
+        // lift there Enter already says so.
+        .chain(match board.selected_level() {
+            crate::office::Level::Machine(_) if open == Some("⏎ ssh terminal") => None,
+            crate::office::Level::Machine(_) if board.on_saved_machine() => {
+                Some(("n ssh terminal", Hit::Key('n')))
+            }
+            // A host that isn't saved has nothing for `n` to open.
+            crate::office::Level::Machine(_) => None,
+            _ => Some(("n new session", Hit::Key('n'))),
+        })
         .chain([
-            ("n new session", Hit::Key('n')),
             ("tab next waiting", Hit::Key('w')),
             (
                 if board.show_list {

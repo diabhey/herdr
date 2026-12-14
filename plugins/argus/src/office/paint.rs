@@ -153,6 +153,8 @@ pub struct View<'a> {
     pub summary: &'a str,
     /// Whether this floor can start a session: it gets an empty desk.
     pub can_start: bool,
+    /// What the empty desk says it starts.
+    pub start: &'a str,
     pub frame: u64,
     pub now: i64,
     pub clock: (u32, u32, u32),
@@ -307,7 +309,7 @@ pub fn paint(view: &View) -> Canvas {
         let pod = plan.pod(index);
         paint_desk(&mut canvas, pod, None, view.frame);
         paint_chair(&mut canvas, pod, None, view.frame);
-        canvas.text(pod.x + 1, pod.label_row(), "+ new session", MUTED, None);
+        canvas.text(pod.x + 1, pod.label_row(), view.start, MUTED, None);
         canvas.text(pod.x + 1, pod.label_row() + 1, "n", MUTED, None);
     }
     if seats.more > 0 {
@@ -731,6 +733,7 @@ mod tests {
             focused: false,
             summary: "2 sessions",
             can_start: true,
+            start: "+ new session",
             frame: 0,
             now: 1_000,
             clock: (10, 0, 0),
