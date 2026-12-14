@@ -263,6 +263,7 @@ A session you reach with `ssh` from a pane here runs on that host, so it sits wi
 | `m` | Message the session from the office: type an answer, or press an option when it shows a choice |
 | `n` | New session on this floor. On a saved machine's level, an `ssh` terminal on that machine in a new tab |
 | `Tab` / `w` | Next session waiting on you |
+| `!` | Open or close the Needs you card |
 | `y` `x` | Let the session into the server room, or refuse it. `x` also takes back an answer |
 | `p` | Suspend the session with Ctrl+Z |
 | `r` | Bring it back with `fg` |
@@ -280,6 +281,27 @@ A session you reach with `ssh` from a pane here runs on that host, so it sits wi
 | `Ctrl+C` | Close the office. Sessions keep running |
 
 Pause works with harnesses that support Ctrl+Z in a job-control shell. Resume runs `fg` when the shell is back at its prompt with a single stopped job, and clears any unfinished input at that prompt first. On another machine, resume needs bash or zsh in the pane, because the job check for other shells reads local processes.
+
+### What needs you
+
+When a session needs you, a card opens over the top right of the office. It shows one thing at a time: who is asking, how long they have waited, what they are asking about, and a button for each thing you can do. Click a button. Every button runs one fixed command, and nothing answers for you.
+
+| The session | The card shows | Buttons |
+| --- | --- | --- |
+| Shows a numbered menu, such as an approval | The question as it is on the session's screen | One per answer. A click presses that number in the session |
+| Shows a question without a numbered menu | The bottom of its screen | `Answer with keys`, which sends your next keys to it, as `m` does |
+| Stands at the server-room door | The command it wants to run and its folder | `Let in`, `Refuse` |
+| Finished a turn | How its last reply ended | `Reply`, which opens the message line |
+
+Every card also has `Open terminal`, `Later` and, with more than one thing waiting, `Next`. Door requests and questions come first, longest wait first. Finished turns come after them. `Next` and `Tab` walk your character to the desk the card is about.
+
+`Later` puts one thing off. It stays in the office and in the count, and the card moves on. `Esc` or the `✕` closes the card. A closed card leaves a button on the line under the building, such as `! 2 need you`. Click it or press `!` to open the card again, which also brings back what you put off. A card you closed stays closed until something new asks.
+
+A menu becomes buttons only when it is the last numbered list on the session's screen, one of its lines carries the `❯` or `›` cursor that Claude Code and Codex draw, and no more than three lines follow it. A numbered plan with a `(y/n)` under it gets no buttons, because a click must never press a key on a guess. Before a click sends its number, argus reads the session's screen again. If the question or its answers changed, argus sends nothing and shows what is there now.
+
+After a click the card says what it sent and offers no answers until the session shows a new menu or carries on. When the card changes what it shows, its buttons ignore clicks for a little over half a second, so the second click of a double click can't land on a button that was not there for the first. A menu with more answers than the pane has rows for gets no buttons either: use `Other keys`. In a pane under 42 columns or 14 rows the card is not drawn, and `!` says so.
+
+A session in a saved machine's own herdr has `Open in a new tab` only, since its screen is on that machine. A reviewer in a review team gets no card once it has reported, because the lead reads its report. The lead's finished turn gets one.
 
 ### Answer from the office
 
@@ -631,7 +653,7 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/office/` | The building's picture. `mod.rs` stacks the floors and records click targets, `floor.rs` is a floor's plan, `paint.rs` draws a floor, `basement.rs` the server-room strip, `boardroom.rs` the board room on top of the building and at full size, `launch.rs` the new-session dialog, `canvas.rs` the half-block canvas |
 | `src/office/server_room.rs` | The server room at full size: racks laid out by project, their lights, and which rack a click hit |
 | `src/boardroom/` | The Board room screen. `report.rs` adds the ledger up by day, floor, project, session and model, `income.rs` reads `income.toml`, `mod.rs` draws the screen and handles its keys |
-| `src/board/` | The session list. `mod.rs` builds it and handles keys, `view.rs` draws it, `trace.rs` lays out a transcript, `model.rs` is timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines |
+| `src/board/` | The session list. `mod.rs` builds it and handles keys, `view.rs` draws it, `trace.rs` lays out a transcript, `model.rs` is timeline math, `journal.rs` reads the journal, `host.rs` talks to herdr and saved machines. `tray.rs` keeps what is waiting on you and reads a menu off a screen, and `tray_view.rs` draws the Needs you card |
 | `src/sessions/` | Transcripts. `catalog.rs` finds Claude, Codex and Cursor sessions from each file's first and last few hundred kilobytes, `parse.rs` turns their lines into events and follows a file as it grows, `team.rs` reads which agents a session started, `evidence.rs` which checks it ran, `digest.rs` writes the markdown hand-off, `spend.rs` keeps the spend ledger and the price list |
 | `src/gate/` | The server-room door. `mod.rs` keeps requests, grants and the log as files, `classify.rs` tells looking from changing, `run.rs` is what the `docker` stand-in runs |
 | `src/workspace.rs` | The Docker workspace and its forms |
@@ -654,7 +676,7 @@ cargo run --locked -- office-snapshot /tmp/office.json underground
 uv run tools/cells2png.py /tmp/office.json /tmp/office.png
 ```
 
-The snapshot command uses demo sessions and a fixed clock. It never needs a running server. Choose a view from `building`, `desk`, `walking`, `stairs`, `lift`, `brands`, `basement`, `cabinets`, `underground`, `short`, `list`, `floor`, `launcher`, `transcript`, `server` or `boardroom`. The `server` view shows the Docker map. The PNG tool uses Pillow. Pass `--font PATH` for a different monospace font.
+The snapshot command uses demo sessions and a fixed clock. It never needs a running server. Choose a view from `building`, `desk`, `walking`, `stairs`, `lift`, `brands`, `basement`, `cabinets`, `underground`, `short`, `list`, `floor`, `launcher`, `transcript`, `needs-choice`, `needs-door`, `needs-report`, `server` or `boardroom`. The three `needs` views show the Needs you card. The `server` view shows the Docker map. The PNG tool uses Pillow. Pass `--font PATH` for a different monospace font.
 
 To look at what a running client drew, read its pane with colours and turn that into a picture. This one needs no libraries:
 

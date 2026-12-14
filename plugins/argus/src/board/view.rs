@@ -42,7 +42,7 @@ pub const DOOR: &str = "▤";
 pub const STRIP_ROWS: u16 = 3;
 
 /// Break text into lines no wider than `width`, at spaces where it can.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut lines = Vec::new();
     let mut line = String::new();
@@ -297,6 +297,21 @@ fn draw_header(board: &mut Board, frame: &mut Frame, area: Rect) {
         format!(" {}", plural(live, "session")),
         Style::new().bold(),
     )];
+    // With the card closed, a button says how much it holds and opens it.
+    let held = board.tray_count();
+    if held > 0 && !board.tray_drawn() {
+        let chip = format!(" ! {held} need{} you ", if held == 1 { "s" } else { "" });
+        let from = area.x + spans[0].width() as u16 + 3;
+        let spot = Rect::new(from, area.y, chip.chars().count() as u16, 1).intersection(area);
+        spans.push(Span::raw("   "));
+        spans.push(Span::styled(
+            chip,
+            Style::new()
+                .fg(theme::WAITING)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ));
+        board.hits.push((spot, Hit::Tray(super::tray::Act::Toggle)));
+    }
     if waiting > 0 {
         spans.push(Span::styled(
             format!("   {} {waiting} waiting on you", glyph(Status::Blocked)),
@@ -1414,7 +1429,7 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     }
     let available = area.right().saturating_sub(x);
     let hints = [
-        "arrows move · j k list · Shift+arrows walk · < > stairs · [ ] lift · tab waiting · y/x door · L load · c closed · D server room · ? less ",
+        "arrows move · j k list · Shift+arrows walk · < > stairs · [ ] lift · tab waiting · ! needs you · y/x door · L load · c closed · D server room · ? less ",
         "arrows move · j k list · Shift+arrows walk · < > stairs · [ ] lift ",
         "arrows move · j k list · Shift+arrows walk ",
         "arrows move · j k list ",

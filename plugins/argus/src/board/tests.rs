@@ -246,7 +246,13 @@ fn a_floor_opens_to_fill_the_office_and_esc_steps_back_out() {
     assert!(board.floor_is_selected(0));
     board.key(KeyCode::Char('z'));
     assert_eq!(board.zoom(), Some(0));
-    // Esc leaves the floor first, and the office only after that.
+    // Esc closes the card about the session waiting on you, then leaves the
+    // floor, and the office only after that.
+    render_with_tray(&mut board, 140, 30);
+    assert!(board.tray_open());
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert!(!board.tray_open());
+    assert_eq!(board.zoom(), Some(0));
     assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
     assert_eq!(board.zoom(), None);
     assert_eq!(board.key(KeyCode::Esc), Outcome::Quit);
@@ -2182,4 +2188,731 @@ fn a_desk_is_read_by_pane_with_the_transcript_herdr_names_and_no_other() {
         drawn.contains("security review of storefront 2/3"),
         "{drawn}"
     );
+}
+
+// ---------- the tray ----------
+
+fn render_with_tray(board: &mut Board, width: u16, height: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+    term.draw(|frame| {
+        board.draw(frame, frame.area());
+        board.draw_tray(frame, frame.area());
+    })
+    .expect("draw board");
+    let buffer = term.backend().buffer().clone();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Click a button on the card, by what it does.
+fn press(board: &mut Board, act: tray::Act) -> Outcome {
+    render_with_tray(board, 140, 30);
+    let rect = board
+        .hits
+        .iter()
+        .find(|(_, hit)| *hit == Hit::Tray(act.clone()))
+        .unwrap_or_else(|| panic!("the card has a button for {act:?}"))
+        .0;
+    board.click(rect.x, rect.y)
+}
+
+fn screen(text: &str) -> Vec<String> {
+    text.lines().map(str::to_owned).collect()
+}
+
+const MENU: &str = "Bash command\npnpm db:migrate\nDo you want to proceed?\n❯ 1. Yes\n2. Yes, and don't ask again\n3. No, and say what to do (esc)";
+
+#[test]
+fn a_new_ask_opens_the_card_and_esc_closes_it_until_the_next_one() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 10);
+    assert!(!board.tray_open());
+    assert_eq!(board.tray_count(), 0);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(!drawn.contains("Needs you"), "{drawn}");
+    assert!(!drawn.contains("need you"), "{drawn}");
+
+    // It asks: the card opens by itself, and Esc belongs to the card.
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 20);
+    assert!(board.tray_open());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(!board.at_rest());
+    assert!(drawn.contains(" Needs you "), "{drawn}");
+    assert!(drawn.contains("Reading its screen…"), "{drawn}");
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Stay);
+    assert!(!board.tray_open());
+    assert!(board.at_rest());
+
+    // Closed, it stays closed while the same ask waits. A button says so.
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 30);
+    assert!(!board.tray_open());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" ! 1 needs you "), "{drawn}");
+    assert!(!drawn.contains(" Needs you "), "{drawn}");
+    // The button and `!` both open it again.
+    assert_eq!(press(&mut board, tray::Act::Toggle), Outcome::Stay);
+    assert!(board.tray_open());
+    render_with_tray(&mut board, 140, 30);
+    board.key(KeyCode::Char('!'));
+    assert!(!board.tray_open());
+
+    // It carries on and asks again: that is a new ask, so the card is back.
+    board.ingest(agents(vec![agent("a", Status::Working)]), 40);
+    assert_eq!(board.tray_count(), 0);
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 50);
+    assert!(board.tray_open());
+
+    // With nothing waiting, `!` says so and opens nothing.
+    board.ingest(agents(vec![agent("a", Status::Idle)]), 60);
+    assert!(!board.tray_open());
+    board.key(KeyCode::Char('!'));
+    assert!(!board.tray_open());
+    assert_eq!(board.notice.as_deref(), Some("Nothing is waiting on you."));
+}
+
+#[test]
+fn the_card_turns_a_sessions_menu_into_buttons_and_a_click_sends_one() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let target = agent("a", Status::Blocked).target;
+    let (item, read_from) = board.tray_screen().expect("its screen is wanted");
+    assert_eq!(read_from, target);
+    assert!(board.tray_unread());
+    board.set_tray_question(item.clone(), screen(MENU));
+    assert!(!board.tray_unread());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("pnpm db:migrate"), "{drawn}");
+    assert!(drawn.contains(" 2  Yes, and don't ask again"), "{drawn}");
+    assert!(drawn.contains("Other keys"), "{drawn}");
+
+    let choice = tray::Choice {
+        key: "2".into(),
+        label: "Yes, and don't ask again".into(),
+        more: String::new(),
+    };
+    // The click carries what the card showed, so the app can refuse to
+    // press a key on a screen that has moved on.
+    assert_eq!(
+        press(&mut board, tray::Act::Pick(choice.clone())),
+        Outcome::Choose {
+            item: item.clone(),
+            target,
+            choice: choice.clone(),
+            seen: screen(MENU),
+        }
+    );
+    // Sent: the buttons are gone until its screen changes, so a second
+    // click can't answer the next question by accident.
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Sent “Yes, and don't ask again”"), "{drawn}");
+    assert!(
+        !board
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Tray(tray::Act::Pick(_)))),
+        "no answer can be clicked twice"
+    );
+    // Its screen moving on is the session carrying on. herdr says so a
+    // moment later, and until then the card must not offer keys to it.
+    board.set_tray_question(
+        item.clone(),
+        screen("Apply complete!\nWorking… (0s · esc to interrupt)"),
+    );
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Sent “Yes, and don't ask again”"), "{drawn}");
+    assert!(!drawn.contains("Answer with keys"), "{drawn}");
+    // A new question on the same screen brings buttons back.
+    board.set_tray_question(
+        item.clone(),
+        screen("Which one?\n› 1. Staging\n2. Production"),
+    );
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" 1  Staging"), "{drawn}");
+
+    // A key that did not go out gives the buttons back too.
+    press(
+        &mut board,
+        tray::Act::Pick(tray::Choice {
+            key: "1".into(),
+            label: "Staging".into(),
+            more: String::new(),
+        }),
+    );
+    board.tray_unsent();
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" 2  Production"), "{drawn}");
+}
+
+#[test]
+fn a_screen_without_a_menu_offers_keys_instead_of_guessing() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let target = agent("a", Status::Blocked).target;
+    let (item, _) = board.tray_screen().expect("its screen is wanted");
+    board.set_tray_question(
+        item,
+        screen("The plan:\n1. Drop the table\n2. Recreate it\nProceed? (y/n)"),
+    );
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Proceed? (y/n)"), "{drawn}");
+    assert!(drawn.contains(" Answer with keys "), "{drawn}");
+    assert!(
+        !board
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Tray(tray::Act::Pick(_)))),
+        "a plan's numbered steps are not buttons"
+    );
+    // Its keys then go to it as typed, the way `m` sends them.
+    assert_eq!(press(&mut board, tray::Act::Keys), Outcome::Stay);
+    assert_eq!(board.choosing(), Some(&target));
+    assert_eq!(
+        board.key(KeyCode::Char('y')),
+        Outcome::Press(target, "y".into())
+    );
+}
+
+#[test]
+fn the_door_is_answered_from_the_card() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 100);
+    board.set_door(Snapshot {
+        requests: vec![request("a", SESSION, 70)],
+        ..Snapshot::default()
+    });
+    assert!(board.tray_open());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Wants the server room, to run:"), "{drawn}");
+    assert!(drawn.contains("docker compose up -d"), "{drawn}");
+    assert!(drawn.contains("at the door 30s"), "{drawn}");
+    assert_eq!(
+        press(&mut board, tray::Act::LetIn),
+        Outcome::Door(Answer::LetIn {
+            socket: SESSION.into(),
+            pane: "a".into(),
+        })
+    );
+    assert_eq!(
+        press(&mut board, tray::Act::Refuse),
+        Outcome::Door(Answer::Refuse {
+            socket: SESSION.into(),
+            pane: "a".into(),
+        })
+    );
+    // Let in, it no longer waits, and the card goes.
+    board.set_door(Snapshot {
+        grants: vec![Grant {
+            pane: "a".into(),
+            socket: SESSION.into(),
+            at: 100,
+            until: 0,
+        }],
+        ..Snapshot::default()
+    });
+    assert!(!board.tray_open());
+    assert_eq!(board.tray_count(), 0);
+}
+
+#[test]
+fn a_knock_from_a_pane_that_is_not_a_session_gets_a_card_too() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Working)]), 100);
+    board.set_door(Snapshot {
+        requests: vec![request("stray", SESSION, 90)],
+        ..Snapshot::default()
+    });
+    assert!(board.tray_open());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("docker compose up -d"), "{drawn}");
+    // There is no terminal of its to open.
+    assert!(!drawn.contains("Open terminal"), "{drawn}");
+    assert_eq!(
+        press(&mut board, tray::Act::Refuse),
+        Outcome::Door(Answer::Refuse {
+            socket: SESSION.into(),
+            pane: "stray".into(),
+        })
+    );
+}
+
+#[test]
+fn later_puts_an_ask_off_and_the_next_one_takes_the_card() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            agent("old", Status::Blocked),
+            agent("idle", Status::Idle),
+        ]),
+        10,
+    );
+    board.ingest(
+        agents(vec![
+            agent("old", Status::Blocked),
+            agent("idle", Status::Idle),
+            agent("new", Status::Blocked),
+        ]),
+        50,
+    );
+    board.tick(60);
+    // Whoever has waited longest is first.
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" Needs you · 1 of 2 "), "{drawn}");
+    assert_eq!(
+        board.tray_screen().expect("a question").1.pane_id,
+        "old",
+        "{drawn}"
+    );
+    // Next walks you to the other one's desk.
+    assert_eq!(press(&mut board, tray::Act::Next), Outcome::Stay);
+    assert_eq!(board.tray_screen().expect("a question").1.pane_id, "new");
+    assert_eq!(selected_pane(&board), "new");
+    // Later drops it from the card and the queue, not from the office.
+    assert_eq!(press(&mut board, tray::Act::Later), Outcome::Stay);
+    assert_eq!(board.tray_screen().expect("a question").1.pane_id, "old");
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" Needs you "), "{drawn}");
+    assert!(!drawn.contains(" of "), "{drawn}");
+    assert_eq!(press(&mut board, tray::Act::Later), Outcome::Stay);
+    assert!(!board.tray_open());
+    // Both still wait, and the button counts them.
+    assert_eq!(board.tray_count(), 2);
+    board.tick(70);
+    assert!(!board.tray_open(), "put off stays put off");
+    // Asking for the tray brings them back.
+    board.key(KeyCode::Char('!'));
+    assert!(board.tray_open());
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" Needs you · 1 of 2 "), "{drawn}");
+}
+
+#[test]
+fn tab_takes_the_open_card_along_to_the_next_session_waiting() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            agent("a", Status::Blocked),
+            agent("b", Status::Blocked),
+        ]),
+        10,
+    );
+    board.tick(20);
+    let first = board.tray_screen().expect("a question").1.pane_id;
+    board.key(KeyCode::Tab);
+    if selected_pane(&board) == first {
+        board.key(KeyCode::Tab);
+    }
+    let walked_to = selected_pane(&board);
+    assert_ne!(walked_to, first);
+    assert_eq!(
+        board.tray_screen().expect("a question").1.pane_id,
+        walked_to
+    );
+}
+
+#[test]
+fn a_finished_turn_is_shown_by_what_was_said_and_reply_starts_a_message() {
+    let mut board = board();
+    let now = 100_000;
+    board.ingest(agents(vec![claude("c1", Status::Done, "/w")]), now);
+    let mut said = session(Provider::Claude, "c1", "/w", now - 10);
+    let long: String = (1..=40)
+        .map(|line| format!("Step {line} is done and its check passed.\n"))
+        .collect();
+    said.last_reply = Some(format!(
+        "{long}\nDo split shipments need their own return label?"
+    ));
+    board.set_catalog(vec![said]);
+    assert!(board.tray_open());
+    // A finished turn has no screen to read.
+    assert_eq!(board.tray_screen(), None);
+    // A long reply keeps its end, where the question is, and the buttons
+    // keep their rows.
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(
+        drawn.contains("Do split shipments need their own return label?"),
+        "{drawn}"
+    );
+    assert!(drawn.contains("Step 40 is done"), "{drawn}");
+    assert!(!drawn.contains("Step 22 is done"), "{drawn}");
+    assert!(drawn.contains(" Reply "), "{drawn}");
+    assert!(drawn.contains("Later"), "{drawn}");
+
+    let target = claude("c1", Status::Done, "/w").target;
+    assert_eq!(
+        press(&mut board, tray::Act::Open),
+        Outcome::Jump(target.clone())
+    );
+    assert_eq!(press(&mut board, tray::Act::Reply), Outcome::Stay);
+    assert!(board.editing(), "typing goes to the message");
+    assert!(board.choosing().is_none());
+    // While the message is being written the card is out of the way.
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(!drawn.contains(" Needs you "), "{drawn}");
+    assert!(!board.over_tray(130, 3));
+    for c in "one each".chars() {
+        board.key(KeyCode::Char(c));
+    }
+    let name = board.selected_lane().expect("selected").desk_name();
+    assert_eq!(
+        board.key(KeyCode::Enter),
+        Outcome::Say {
+            target,
+            name,
+            text: "one each".into(),
+        }
+    );
+}
+
+#[test]
+fn a_reviewer_whose_report_was_taken_does_not_ask_for_you() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            claude("r1", Status::Done, "/w"),
+            claude("lead", Status::Done, "/w"),
+        ]),
+        100,
+    );
+    assert_eq!(board.tray_count(), 2);
+    // The pane alone is not enough: a closed pane's id goes to the next one.
+    board.set_reviewing(vec![("r1".into(), Some("someone-else".into()))]);
+    assert_eq!(board.tray_count(), 2);
+    board.set_reviewing(vec![("r1".into(), Some("term-r1".into()))]);
+    assert_eq!(board.tray_count(), 1);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" Needs you "), "{drawn}");
+    assert!(!drawn.contains(" of "), "{drawn}");
+}
+
+#[test]
+fn a_session_on_a_saved_machine_can_only_be_opened_from_the_card() {
+    let mut board = board();
+    board.ingest(agents(Vec::new()), 1000);
+    board.set_machines(vec![machine("m1", "studio", "you@studio.local")], 1000);
+    let mut remote = agent("far", Status::Blocked);
+    remote.target.machine = Some("m1".into());
+    board.ingest_remote("m1", Ok((vec![remote.clone()], Some(labels()))), 1000);
+    assert!(board.tray_open());
+    // Its screen is on the other machine, so nothing here reads it.
+    assert_eq!(board.tray_screen(), None);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Answer it in its terminal."), "{drawn}");
+    assert!(drawn.contains(" Open in a new tab "), "{drawn}");
+    assert_eq!(
+        press(&mut board, tray::Act::Open),
+        Outcome::Jump(remote.target)
+    );
+}
+
+#[test]
+fn a_click_on_the_card_does_not_reach_what_it_covers() {
+    let mut board = board();
+    // Enough sessions that list rows lie under the card.
+    let many: Vec<Agent> = (0..12)
+        .map(|index| agent(&format!("p{index}"), Status::Blocked))
+        .collect();
+    board.ingest(agents(many), 10);
+    board.key(KeyCode::Char('l'));
+    render_with_tray(&mut board, 100, 30);
+    let before = selected_pane(&board);
+    let card = board.tray.rect.expect("the card is drawn");
+    // A spot on the card that is no button, with a list row beneath it.
+    let (column, row) = (card.x + 1, card.y + 3);
+    assert!(board.over_tray(column, row));
+    assert!(
+        board
+            .hits
+            .iter()
+            .any(|(rect, hit)| matches!(hit, Hit::Pick(_))
+                && rect.contains(Position::new(column, row))),
+        "a list row is under the card"
+    );
+    assert_eq!(board.click(column, row), Outcome::Stay);
+    assert_eq!(selected_pane(&board), before);
+}
+
+#[test]
+fn a_pane_too_small_for_the_card_draws_none_and_takes_no_clicks() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let drawn = render_with_tray(&mut board, 36, 30);
+    assert!(!drawn.contains("Needs you"), "{drawn}");
+    assert!(!board.over_tray(30, 2));
+    let drawn = render_with_tray(&mut board, 140, 10);
+    assert!(!drawn.contains(" Needs you "), "{drawn}");
+}
+
+#[test]
+fn a_click_that_lands_just_after_the_card_changed_does_nothing() {
+    let mut board = board();
+    board.tray.settle = std::time::Duration::from_secs(3600);
+    board.ingest(agents(vec![agent("a", Status::Working)]), 100);
+    board.set_door(Snapshot {
+        requests: vec![request("a", SESSION, 70), request("stray", SESSION, 60)],
+        ..Snapshot::default()
+    });
+    // The card has only just opened: a click already on its way must not
+    // let anything into the server room.
+    assert_eq!(press(&mut board, tray::Act::LetIn), Outcome::Stay);
+    assert_eq!(
+        board.notice.as_deref(),
+        Some("The card had just changed. Click again if you meant it.")
+    );
+    // Moving on is always allowed, and what it shows next has to settle too.
+    assert_eq!(press(&mut board, tray::Act::Next), Outcome::Stay);
+    assert_eq!(press(&mut board, tray::Act::Refuse), Outcome::Stay);
+    // Once it has settled the same click counts.
+    board.tray.settle = std::time::Duration::ZERO;
+    assert!(matches!(
+        press(&mut board, tray::Act::Refuse),
+        Outcome::Door(Answer::Refuse { .. })
+    ));
+
+    // The same goes for a question whose answers change under the pointer.
+    let mut board = super::Board::new(true, SESSION.into(), one_floor());
+    board.ingest(agents(vec![agent("b", Status::Blocked)]), 10);
+    let (item, _) = board.tray_screen().expect("its screen is wanted");
+    board.set_tray_question(item.clone(), screen(MENU));
+    board.tray.settle = std::time::Duration::from_secs(3600);
+    board.set_tray_question(item, screen("Which one?\n› 1. Staging\n2. Production"));
+    let staging = tray::Choice {
+        key: "1".into(),
+        label: "Staging".into(),
+        more: String::new(),
+    };
+    assert_eq!(press(&mut board, tray::Act::Pick(staging)), Outcome::Stay);
+    assert!(board.notice.is_some());
+}
+
+#[test]
+fn an_unused_card_keeps_to_whoever_has_waited_longest() {
+    let mut board = board();
+    board.ingest(agents(vec![claude("done", Status::Done, "/w")]), 100);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("✓ w"), "{drawn}");
+    // A question turns up while the card sits unused: it goes first.
+    board.ingest(
+        agents(vec![
+            claude("done", Status::Done, "/w"),
+            agent("asks", Status::Blocked),
+        ]),
+        110,
+    );
+    assert_eq!(board.tray_screen().expect("a question").1.pane_id, "asks");
+    // Once you have used the card it stays where you put it.
+    press(&mut board, tray::Act::Next);
+    assert_eq!(board.tray_screen(), None, "back on the finished turn");
+    board.ingest(
+        agents(vec![
+            claude("done", Status::Done, "/w"),
+            agent("asks", Status::Blocked),
+            agent("more", Status::Blocked),
+        ]),
+        120,
+    );
+    assert_eq!(board.tray_screen(), None, "still on the finished turn");
+}
+
+#[test]
+fn a_reviewer_finishing_does_not_open_a_card_you_closed() {
+    let mut board = board();
+    // The office names its reviewers while they work, so the moment one
+    // finishes is the office's to look at first.
+    board.set_reviewing(vec![("r1".into(), Some("term-r1".into()))]);
+    board.ingest(
+        agents(vec![
+            claude("r1", Status::Working, "/w"),
+            claude("other", Status::Done, "/w"),
+        ]),
+        100,
+    );
+    render_with_tray(&mut board, 140, 30);
+    board.key(KeyCode::Esc);
+    assert!(!board.tray_open());
+    board.ingest(
+        agents(vec![
+            claude("r1", Status::Done, "/w"),
+            claude("other", Status::Done, "/w"),
+        ]),
+        110,
+    );
+    assert!(!board.tray_open(), "its finished turn is not an ask");
+    assert_eq!(board.tray_count(), 1);
+    // It stopped without a report: the office drops it from the list, and
+    // now it waits on you like any session.
+    board.set_reviewing(Vec::new());
+    assert!(board.tray_open());
+    assert_eq!(board.tray_count(), 2);
+}
+
+#[test]
+fn a_poll_herdr_did_not_answer_changes_nothing_on_the_card() {
+    let mut board = board();
+    let waiting = vec![agent("a", Status::Blocked), agent("b", Status::Blocked)];
+    board.ingest(agents(waiting.clone()), 10);
+    board.tick(20);
+    press(&mut board, tray::Act::Later);
+    board.key(KeyCode::Esc);
+    assert!(!board.tray_open());
+    // herdr misses a poll, then answers again with the same two waiting.
+    board.ingest(
+        Feed {
+            agents: None,
+            error: Some("herdr: timed out".into()),
+            ..Feed::default()
+        },
+        30,
+    );
+    assert_eq!(board.tray_count(), 2);
+    board.ingest(agents(waiting), 40);
+    assert!(!board.tray_open(), "nothing new asked");
+    // What was put off is still put off: the one that was not is alone.
+    render_with_tray(&mut board, 140, 30);
+    press(&mut board, tray::Act::Toggle);
+    board.key(KeyCode::Esc);
+    assert_eq!(board.tray_count(), 2);
+}
+
+#[test]
+fn a_screen_read_for_another_session_is_dropped() {
+    let mut board = board();
+    board.ingest(
+        agents(vec![
+            agent("a", Status::Blocked),
+            agent("b", Status::Blocked),
+        ]),
+        10,
+    );
+    board.tick(20);
+    let (first, _) = board.tray_screen().expect("a question");
+    board.set_tray_question(first.clone(), screen(MENU));
+    press(&mut board, tray::Act::Next);
+    let (second, _) = board.tray_screen().expect("a question");
+    assert_ne!(first, second);
+    // A read asked for while the first was on the card lands now.
+    board.set_tray_question(
+        first.clone(),
+        screen("Which one?\n› 1. Staging\n2. Production"),
+    );
+    assert!(board.tray_unread(), "the card still wants its own screen");
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Reading its screen…"), "{drawn}");
+    assert!(!drawn.contains("Staging"), "{drawn}");
+
+    // Nor does one clear an answer that was just sent to the session on
+    // the card.
+    board.set_tray_question(second.clone(), screen(MENU));
+    let yes = tray::Choice {
+        key: "1".into(),
+        label: "Yes".into(),
+        more: String::new(),
+    };
+    assert!(matches!(
+        press(&mut board, tray::Act::Pick(yes)),
+        Outcome::Choose { .. }
+    ));
+    board.set_tray_question(first, screen("Which one?\n› 1. Staging\n2. Production"));
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Sent “Yes”"), "{drawn}");
+    assert!(!drawn.contains("Staging"), "{drawn}");
+}
+
+#[test]
+fn sent_gives_way_after_a_few_seconds_when_the_session_does_not_move() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let (item, _) = board.tray_screen().expect("a question");
+    board.set_tray_question(item, screen(MENU));
+    let yes = tray::Choice {
+        key: "1".into(),
+        label: "Yes".into(),
+        more: String::new(),
+    };
+    press(&mut board, tray::Act::Pick(yes));
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 12);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains("Sent “Yes”"), "{drawn}");
+    // The key did nothing there. The buttons come back so you can try again.
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 15);
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(!drawn.contains("Sent “Yes”"), "{drawn}");
+    assert!(drawn.contains(" 1  Yes"), "{drawn}");
+}
+
+#[test]
+fn putting_one_ask_off_does_not_hide_the_same_sessions_next_ask() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    press(&mut board, tray::Act::Later);
+    assert!(!board.tray_open());
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 20);
+    assert!(!board.tray_open());
+    // It is answered in its terminal, works, and asks something else.
+    board.ingest(agents(vec![agent("a", Status::Working)]), 30);
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 40);
+    assert!(board.tray_open());
+}
+
+#[test]
+fn an_open_card_that_cannot_be_drawn_takes_no_esc_and_leaves_its_button() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    // Thirteen rows: a row short of what the card needs.
+    let drawn = render_with_tray(&mut board, 140, 13);
+    assert!(!drawn.contains(" Needs you "), "{drawn}");
+    assert!(drawn.contains(" ! 1 needs you "), "{drawn}");
+    assert!(!board.tray_drawn());
+    assert!(board.at_rest(), "Esc here leaves the office");
+    assert_eq!(board.key(KeyCode::Esc), Outcome::Quit);
+    // Its button says why nothing opens.
+    board.key(KeyCode::Char('!'));
+    assert_eq!(
+        board.notice.as_deref(),
+        Some("This pane is too small for the card. m answers the selected session.")
+    );
+    // In a pane with room the same card is there.
+    let drawn = render_with_tray(&mut board, 140, 30);
+    assert!(drawn.contains(" Needs you "), "{drawn}");
+    assert!(board.tray_drawn());
+}
+
+#[test]
+fn a_menu_too_long_for_the_pane_is_not_shown_in_part() {
+    let mut board = board();
+    board.ingest(agents(vec![agent("a", Status::Blocked)]), 10);
+    let (item, _) = board.tray_screen().expect("a question");
+    let menu: String = (1..=9)
+        .map(|number| {
+            let cursor = if number == 1 { "❯ " } else { "" };
+            format!("{cursor}{number}. Option {number}\n")
+        })
+        .collect();
+    board.set_tray_question(item, screen(&format!("Pick one\n{menu}")));
+    // Tall enough: nine buttons.
+    render_with_tray(&mut board, 140, 30);
+    let picks = |board: &Board| {
+        board
+            .hits
+            .iter()
+            .filter(|(_, hit)| matches!(hit, Hit::Tray(tray::Act::Pick(_))))
+            .count()
+    };
+    assert_eq!(picks(&board), 9);
+    // Too short for nine: none of them, and the row to put it off stays.
+    let drawn = render_with_tray(&mut board, 140, 16);
+    assert_eq!(picks(&board), 0, "{drawn}");
+    assert!(
+        drawn.contains("9 answers, too many for this pane."),
+        "{drawn}"
+    );
+    assert!(drawn.contains("Other keys"), "{drawn}");
+    assert!(drawn.contains("Later"), "{drawn}");
 }

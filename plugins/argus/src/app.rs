@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::tray;
 use crate::pollers::*;
 /// One office animation frame.
 const OFFICE_FRAME: Duration = Duration::from_millis(90);
@@ -123,6 +124,7 @@ pub fn draw_office(
         board.seat(office.seating());
         board.draw_strip(frame, strip);
         board.draw_talk(frame, area);
+        board.draw_tray(frame, area);
         return;
     }
     let side = if board.shows_transcripts() {
@@ -151,6 +153,7 @@ pub fn draw_office(
     board.seat(office.seating());
     board.draw(frame, right);
     board.draw_talk(frame, area);
+    board.draw_tray(frame, area);
 }
 
 /// The keys that move you by foot while the building is on screen: the
@@ -252,6 +255,12 @@ struct App {
     sidebar_trouble: Option<String>,
     /// When to read the screen of the session being answered again.
     question_due: Option<Instant>,
+    /// The screen of the session on the tray's card is being read, and when
+    /// it was last asked for.
+    tray_reading: bool,
+    tray_read: Option<Instant>,
+    /// When to read it again after a button sent a key to it.
+    tray_due: Option<Instant>,
     /// Review teams: those at work and the last few that are over.
     reviews: Vec<reviews::Run>,
     quit: bool,
@@ -635,6 +644,23 @@ impl App {
                     }
                     return Ok(false);
                 }
+                // The card lies over the building: a click on it is the
+                // card's, and the wheel over it scrolls nothing.
+                if self.board.over_tray(column, row) {
+                    if !down {
+                        return Ok(false);
+                    }
+                    let outcome = self.board.click(column, row);
+                    if self.board.tray_unread() {
+                        self.read_tray_screen();
+                    }
+                    // "Other keys" starts an answer: its question is read
+                    // off the session's screen at once.
+                    if self.board.choosing().is_some() && self.question_due.is_none() {
+                        self.question_due = Some(Instant::now());
+                    }
+                    return self.apply(outcome);
+                }
                 if self.office.contains(column, row) {
                     if wheel != 0 {
                         self.office.wheel(wheel as i32);
@@ -977,6 +1003,22 @@ impl App {
                 }
             }
         }
+        // A reviewer whose turn ended is looked at here before anyone is
+        // asked about it: with a report it is the lead's, and without one
+        // `stop` says so and it waits on you like any session.
+        self.board.set_reviewing(
+            self.reviews
+                .iter()
+                .filter(|run| run.socket == self.socket)
+                .flat_map(|run| &run.reviewers)
+                .filter(|member| match member.state {
+                    reviews::State::Reported => true,
+                    reviews::State::Starting | reviews::State::AtWork => member.stop.is_none(),
+                    reviews::State::Gone => false,
+                })
+                .filter_map(|member| Some((member.pane.clone()?, member.terminal.clone())))
+                .collect(),
+        );
         self.board.set_reviews(
             self.reviews
                 .iter()
@@ -1022,10 +1064,47 @@ impl App {
         true
     }
 
+    /// Read the screen of the session on the tray's card, off this thread:
+    /// the card is up for as long as something waits, and the office must
+    /// not stall on a subprocess that long.
+    fn read_tray_screen(&mut self) {
+        // A read that has not come back in half a minute is lost: herdr
+        // hung, and the card must not go unread for good.
+        let lost = self
+            .tray_read
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(30));
+        if (self.tray_reading && !lost) || self.screen != Screen::Office || !self.board.tray_drawn()
+        {
+            return;
+        }
+        let Some((item, target)) = self.board.tray_screen() else {
+            return;
+        };
+        self.tray_reading = true;
+        self.tray_read = Some(Instant::now());
+        let updates = self.updates.clone();
+        std::thread::spawn(move || {
+            let lines = match herdr::screen(&target) {
+                Ok(screen) => tray::block(&screen, tray::QUESTION_LINES),
+                Err(error) => vec![format!("Its screen can't be read. {error:#}")],
+            };
+            let _ = updates.send(Update::Question { item, lines });
+        });
+    }
+
     /// Once a second: the door, the building file, and what the pollers need.
     fn second(&mut self, now: i64) {
         self.board.tick(now);
         self.read_question();
+        // A question nobody has read yet is read now. One on show is read
+        // again every other second, in case the session moved on by itself.
+        if self.board.tray_unread()
+            || self
+                .tray_read
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(1900))
+        {
+            self.read_tray_screen();
+        }
         self.step_reviews(now);
         self.board.set_door(self.door.snapshot(now));
         if now % 2 == 0
@@ -1340,6 +1419,41 @@ impl App {
                     board.notice = Some(format!("Not sent. {error:#}"));
                 }
             },
+            Outcome::Choose {
+                item,
+                target,
+                choice,
+                seen,
+            } => {
+                // The card may be a second behind the session. The key only
+                // goes out if the screen still asks the same question.
+                let screen =
+                    herdr::screen(&target).map(|screen| tray::block(&screen, tray::QUESTION_LINES));
+                match screen {
+                    Ok(lines) if tray::still_asks(&seen, &lines, &choice) => {
+                        match herdr::press(&target, &choice.key) {
+                            // Its screen changes in a moment: look again then.
+                            Ok(()) => {
+                                self.tray_due = Some(Instant::now() + Duration::from_millis(300));
+                            }
+                            Err(error) => {
+                                board.tray_unsent();
+                                board.notice = Some(format!("Not sent. {error:#}"));
+                            }
+                        }
+                    }
+                    Ok(lines) => {
+                        board.tray_unsent();
+                        board.set_tray_question(item, lines);
+                        board.notice =
+                            Some("Its question changed, so nothing was sent. Look again.".into());
+                    }
+                    Err(error) => {
+                        board.tray_unsent();
+                        board.notice = Some(format!("Not sent. {error:#}"));
+                    }
+                }
+            }
             Outcome::Load(path) => {
                 match building::point_at(&self.config_dir, &paths::expand(&path)) {
                     // The watch sees the new pointer and loads it.
@@ -1382,6 +1496,10 @@ impl App {
                 Update::Teams(teams) => self.board.set_teams(teams),
                 Update::Trace(update) => self.board.ingest_trace(update),
                 Update::Notice(notice) => self.board.notice = Some(notice),
+                Update::Question { item, lines } => {
+                    self.tray_reading = false;
+                    self.board.set_tray_question(item, lines);
+                }
                 Update::Machines(machines) => {
                     self.containers.retain(|id, _| {
                         machines
@@ -1717,6 +1835,9 @@ pub(super) fn run(
         sidebar_cents: None,
         sidebar_trouble: None,
         question_due: None,
+        tray_reading: false,
+        tray_read: None,
+        tray_due: None,
         reviews: runs,
         quit: false,
     };
@@ -1762,6 +1883,10 @@ pub(super) fn run(
             redraw |= app.receive(&updates);
             if app.question_due.is_some_and(|due| Instant::now() >= due) {
                 redraw |= app.read_question();
+            }
+            if app.tray_due.is_some_and(|due| Instant::now() >= due) {
+                app.tray_due = None;
+                app.read_tray_screen();
             }
             app.sync_trace();
             redraw |= app.workspace.docker.tick(app.screen == Screen::Docker);

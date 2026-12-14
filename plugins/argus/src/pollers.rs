@@ -46,6 +46,11 @@ pub(super) enum Update {
     Trace(TraceUpdate),
     /// A background job finished; show this.
     Notice(String),
+    /// What the screen of the session on the tray's card shows.
+    Question {
+        item: String,
+        lines: Vec<String>,
+    },
     /// The enabled saved SSH machines.
     Machines(Vec<Machine>),
     Containers(Machine, String),

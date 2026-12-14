@@ -4,6 +4,7 @@
 
 use crate::board::host::{Agent, AgentTarget, Labels, Machine};
 use crate::board::model::Status;
+use crate::board::tray::Act;
 use crate::board::{Board, Feed, Started};
 use crate::boardroom::income::Income;
 use crate::boardroom::report::{self, Placed};
@@ -63,6 +64,22 @@ account = "you@example.com"
 id = "cursor"
 account = "you@work.example"
 "##;
+
+/// What the session waiting on you shows at the bottom of its screen.
+const QUESTION: &str = "Bash command
+pnpm db:migrate --env staging
+Apply the returns migration to the staging database
+Do you want to proceed?
+❯ 1. Yes
+2. Yes, and don't ask again for pnpm db:migrate commands
+3. No, and tell Claude what to do differently (esc)";
+
+/// How the finished session's last reply ended.
+const REPLY: &str = "The pricing page is in place at /pricing with the three plans from the brief.
+
+pnpm test passes (42 tests). I left the annual toggle off because the brief does not give annual prices.
+
+Do you want me to add the toggle with placeholder prices, or wait for the numbers?";
 
 fn color(color: Color) -> String {
     match color {
@@ -192,7 +209,7 @@ fn board(building: &Building) -> Board {
             cwd: Some(demo.folder.into()),
             title: Some(demo.prompt.into()),
             last_prompt: Some(demo.prompt.into()),
-            last_reply: None,
+            last_reply: (demo.status == Status::Done).then(|| REPLY.into()),
             modified: NOW - 30,
             project: crate::sessions::cursor_key(demo.folder),
             size: 0,
@@ -515,14 +532,33 @@ pub fn write(out: &Path, view: Option<&str>) -> anyhow::Result<()> {
             launcher =
                 Some(Launcher::new(&building, 1, folders, None).map_err(anyhow::Error::msg)?);
         }
-        Some("building") | None => {}
+        Some("building" | "needs-choice" | "needs-door" | "needs-report") | None => {}
         Some(other) => {
             anyhow::bail!(
-                "unknown view {other:?}: building, desk, walking, stairs, lift, brands, basement, cabinets, underground, short, list, floor, launcher, transcript, server or boardroom"
+                "unknown view {other:?}: building, desk, walking, stairs, lift, brands, basement, cabinets, underground, short, list, floor, launcher, transcript, needs-choice, needs-door, needs-report, server or boardroom"
             )
         }
     }
     board.tick(NOW);
+    // The card opens by itself on whoever has waited longest. The other
+    // views show the office under it.
+    match view {
+        Some("needs-choice") => {
+            if let Some((item, _)) = board.tray_screen() {
+                board.set_tray_question(item, QUESTION.lines().map(str::to_owned).collect());
+            }
+        }
+        Some("needs-door") => {
+            board.tray_act(Act::Next);
+        }
+        Some("needs-report") => {
+            board.tray_act(Act::Next);
+            board.tray_act(Act::Next);
+        }
+        _ => {
+            board.tray_act(Act::Close);
+        }
+    }
     let (width, height) = size(if view == Some("short") {
         (96, 28)
     } else {
@@ -618,11 +654,20 @@ fn dump(out: &Path, buffer: &ratatui::buffer::Buffer) -> anyhow::Result<()> {
         let mut row = Vec::new();
         for x in 0..buffer.area.width {
             let cell = &buffer[(x, y)];
-            row.push(serde_json::json!([
-                cell.symbol(),
-                color(cell.fg),
-                color(cell.bg)
-            ]));
+            let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
+            // A reversed cell is a button: say its colours the way a
+            // terminal draws them, with the defaults the image tool uses.
+            if cell.modifier.contains(ratatui::style::Modifier::REVERSED) {
+                let or = |color: String, default: &str| {
+                    if color.is_empty() {
+                        default.to_owned()
+                    } else {
+                        color
+                    }
+                };
+                (fg, bg) = (or(bg, "#100a12"), or(fg, "#edd4d8"));
+            }
+            row.push(serde_json::json!([cell.symbol(), fg, bg]));
         }
         rows.push(row);
     }

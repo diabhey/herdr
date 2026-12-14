@@ -11,6 +11,8 @@ mod navigation;
 use navigation::Way;
 pub mod summary;
 pub mod trace;
+pub mod tray;
+mod tray_view;
 mod view;
 pub use view::STRIP_ROWS;
 
@@ -373,6 +375,8 @@ pub enum Hit {
     ConfirmWithSession,
     Cancel,
     Trace,
+    /// A button on the tray's card.
+    Tray(tray::Act),
 }
 
 /// An answer at the server-room door, for one pane of one herdr server.
@@ -431,6 +435,15 @@ pub enum Outcome {
     },
     /// Press this key in a session's terminal.
     Press(AgentTarget, String),
+    /// Pick a numbered answer on a session's screen, if the screen still
+    /// offers what the card showed when the button was pressed.
+    Choose {
+        /// The tray item the answer is for.
+        item: String,
+        target: AgentTarget,
+        choice: tray::Choice,
+        seen: Vec<String>,
+    },
 }
 
 /// Something waiting for `y`, or for a choice.
@@ -582,6 +595,12 @@ pub struct Board {
     door: gate::Snapshot,
     /// Sessions the office started, by door key.
     started: HashMap<String, Started>,
+    /// What is waiting on you, and the card that shows it.
+    tray: tray::Tray,
+    /// Reviewers of a review team whose finished turn does not wait on
+    /// you: pane and terminal. Their report was taken, or the office has
+    /// yet to look at how their turn ended.
+    reviewing: Vec<(String, Option<String>)>,
 }
 
 impl Board {
@@ -621,6 +640,8 @@ impl Board {
             books: None,
             door: gate::Snapshot::default(),
             started: HashMap::new(),
+            tray: tray::Tray::default(),
+            reviewing: Vec::new(),
         }
     }
 
@@ -832,6 +853,13 @@ impl Board {
         }
     }
 
+    pub fn set_reviewing(&mut self, reviewing: Vec<(String, Option<String>)>) {
+        if self.reviewing != reviewing {
+            self.reviewing = reviewing;
+            self.sync_tray();
+        }
+    }
+
     pub fn set_started(&mut self, started: HashMap<String, Started>) {
         self.started = started;
     }
@@ -978,6 +1006,7 @@ impl Board {
         }
         let wanted = self.wanted_session();
         self.trace.open(wanted);
+        self.sync_tray();
     }
 
     /// The listed session that most needs you, if any is listed.
@@ -1221,6 +1250,11 @@ impl Board {
         view::draw_talk(self, frame, area);
     }
 
+    /// The tray's card, over the top right of the office.
+    pub fn draw_tray(&mut self, frame: &mut Frame, area: Rect) {
+        tray_view::draw(self, frame, area);
+    }
+
     pub fn floor_is_selected(&self, floor: usize) -> bool {
         self.selected == Some(Selected::Floor(floor))
     }
@@ -1266,9 +1300,9 @@ impl Board {
     }
 
     /// Nothing is open that Esc would close first: no question, search, text
-    /// field or opened floor. Esc here leaves the office.
+    /// field, card or opened floor. Esc here leaves the office.
     pub fn at_rest(&self) -> bool {
-        !self.busy() && self.trace.search.is_empty() && self.zoom.is_none()
+        !self.busy() && self.trace.search.is_empty() && self.zoom.is_none() && !self.tray_drawn()
     }
 
     /// A question or a text field has the keys.
@@ -1671,7 +1705,12 @@ impl Board {
             .or(waiting.first())
             .cloned();
         match next {
-            Some(next) => self.select(next),
+            Some(next) => {
+                if let Selected::Lane(lane) = &next {
+                    self.tray_follow(lane);
+                }
+                self.select(next);
+            }
             None => self.notice = Some("Nobody is waiting on you.".into()),
         }
     }
@@ -1847,7 +1886,10 @@ impl Board {
         }
         let page = 20;
         match code {
+            // The card closes before anything else: it is what is on top.
+            KeyCode::Esc if self.tray_drawn() => return self.tray_act(tray::Act::Close),
             KeyCode::Esc if !self.trace.search.is_empty() => self.trace.search.clear(),
+            KeyCode::Char('!') => return self.tray_act(tray::Act::Toggle),
             // Esc steps back: out of a floor first, then out of the office.
             KeyCode::Esc if self.zoom.is_some() => self.set_zoom(None),
             KeyCode::Char('q') | KeyCode::Esc => return Outcome::Quit,
@@ -1925,12 +1967,19 @@ impl Board {
     pub fn click(&mut self, column: u16, row: u16) -> Outcome {
         use crossterm::event::KeyCode;
         self.notice = None;
+        // The card lies over everything else, so its buttons are looked
+        // for first.
+        let at = Position::new(column, row);
         let hit = self
             .hits
             .iter()
-            .find(|(rect, _)| rect.contains(Position::new(column, row)))
+            .find(|(rect, hit)| matches!(hit, Hit::Tray(_)) && rect.contains(at))
+            .or_else(|| self.hits.iter().find(|(rect, _)| rect.contains(at)))
             .map(|(_, hit)| hit.clone());
         match hit {
+            Some(Hit::Tray(act)) => return self.tray_act(act),
+            // A click on the card is not a click on what it covers.
+            _ if self.over_tray(column, row) => {}
             Some(Hit::Confirm) => return self.confirm(),
             Some(Hit::ConfirmWithSession) => return self.confirm_with_session(),
             Some(Hit::Cancel) => self.pending = None,

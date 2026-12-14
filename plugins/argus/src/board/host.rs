@@ -761,27 +761,29 @@ pub fn screen(target: &AgentTarget) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
+/// A character of the frame a harness draws around a question.
+pub fn frame(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '│' | '┃'
+                | '║'
+                | '╭'
+                | '╮'
+                | '╰'
+                | '╯'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '─'
+                | '━'
+                | '═'
+        )
+}
+
 /// What a screen is asking: its last lines without the frame around them.
 pub fn question_lines(screen: &str, most: usize) -> Vec<String> {
-    let frame = |c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '│' | '┃'
-                    | '║'
-                    | '╭'
-                    | '╮'
-                    | '╰'
-                    | '╯'
-                    | '┌'
-                    | '┐'
-                    | '└'
-                    | '┘'
-                    | '─'
-                    | '━'
-                    | '═'
-            )
-    };
     let mut lines: Vec<String> = screen
         .lines()
         .map(|line| line.trim_matches(frame).to_owned())

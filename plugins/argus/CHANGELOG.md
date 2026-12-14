@@ -1,5 +1,13 @@
 # Argus changes
 
+## 0.13.0
+
+- A card opens over the office when a session needs you. It shows who is asking, what about, and a button for each thing you can do, so you answer with a click from wherever you stand.
+- A numbered menu on a session's screen becomes one button per answer. A click presses that number in the session, after argus checks the screen still offers the same answers.
+- A session at the server-room door gets `Let in` and `Refuse` with the command it wants to run. A finished turn gets `Reply` with how its last reply ended.
+- `Later` puts one thing off, `Next` goes to the next and walks you to its desk, and `Esc` closes the card. A closed card leaves a button that counts what is waiting. `!` opens and closes it.
+- `Esc` with the card open closes the card. It takes a second `Esc` to leave the office.
+
 ## 0.12.0
 
 - Every saved machine has a level under the server room, whether or not anything runs there. Before, a machine with no sessions had only a cabinet, and nothing you could do with it.
