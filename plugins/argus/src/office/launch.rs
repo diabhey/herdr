@@ -7,14 +7,19 @@ use crate::sessions::tilde;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 const ACCENT: Color = crate::theme::ACCENT;
 const MUTED: Color = crate::theme::SUBDUED;
 /// Folders offered at most.
 const FOLDERS_MAX: usize = 300;
-/// Folder choices in view under the field.
-const FOLDER_ROWS: usize = 4;
+/// Rows of the Folder field: what was typed, then the choices under it.
+const FOLDER_ROWS: u16 = 4;
+/// The same in a pane with room to spare.
+const FOLDER_ROWS_TALL: u16 = 10;
+/// Rows of the dialog without the Folder field.
+const OTHER_ROWS: u16 = 14;
 /// The column of field labels.
 const LABEL_WIDTH: u16 = 11;
 
@@ -59,17 +64,28 @@ pub enum Step {
 }
 
 pub struct Launcher {
+    building: Building,
+    /// The floor the dialog was opened on.
+    opened: usize,
+    /// The floor the chosen folder is on, which is where the session starts.
     pub floor: usize,
-    title: String,
     folders: Vec<String>,
     /// What was typed in the Folder field: narrows the list, or names a path.
     filter: String,
+    /// The folders on offer for `filter`. Kept, so drawing reads no disk.
+    shown: Vec<String>,
+    /// The folder last listed and what is in it, so typing a name there
+    /// reads a big folder once.
+    listed: Option<(PathBuf, Vec<Entry>)>,
+    /// The harness left chosen on each floor the choice has passed through.
+    left_on: HashMap<usize, usize>,
+    /// The choice in `shown`.
     folder: usize,
+    /// The rows the choices were drawn on, and the first one in view.
+    folder_rows: (Rect, usize),
     /// (index into the building's harnesses, label).
     harnesses: Vec<(usize, String)>,
     harness: usize,
-    /// Whether each harness on offer is Claude Code, which a team needs.
-    claude: Vec<bool>,
     /// (what it is, name, about). The first is no persona; teams come last.
     personas: Vec<(Pick, String, String)>,
     persona: usize,
@@ -131,6 +147,82 @@ pub fn folders(
     found
 }
 
+/// The harnesses a floor can start: (index into the building's, label).
+fn offered(building: &Building, floor: usize) -> Vec<(usize, String)> {
+    building
+        .floors
+        .get(floor)
+        .into_iter()
+        .flat_map(|floor| floor.harnesses.iter())
+        .filter_map(|index| Some((*index, building.harnesses.get(*index)?.label())))
+        .collect()
+}
+
+fn none_offered(name: &str) -> String {
+    format!("No harness can start on {name}. Give the floor a `harnesses` list in building.toml.")
+}
+
+/// A typed path as the folder it is in and the start of a name there. None
+/// when what was typed is not a path.
+fn split_path(typed: &str) -> Option<(PathBuf, &str)> {
+    if typed == "~" {
+        return Some((crate::paths::expand("~"), ""));
+    }
+    if !typed.starts_with('/') && !typed.starts_with("~/") {
+        return None;
+    }
+    let (parent, name) = typed.rsplit_once('/')?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let mut parent = crate::paths::expand(parent);
+    // `..` goes where the disk says, so going up from there is right too.
+    if parent.components().any(|part| part == Component::ParentDir)
+        && let Ok(real) = std::fs::canonicalize(&parent)
+    {
+        parent = real;
+    }
+    Some((parent, name))
+}
+
+/// A folder in a listing: its name in lower case, and its path.
+type Entry = (String, String);
+
+/// The folders in `parent` by name, links to folders and hidden ones included.
+fn list(parent: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut found: Vec<Entry> = std::fs::read_dir(parent)?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()))
+        })
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_lowercase(),
+                entry.path().to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// The listed folders whose name holds `name`, the ones that start with it
+/// first. Hidden ones show once `name` starts with a dot.
+fn narrow(listed: &[Entry], name: &str) -> Vec<String> {
+    let wanted = name.to_lowercase();
+    let (first, rest): (Vec<&Entry>, Vec<&Entry>) = listed
+        .iter()
+        .filter(|(own, _)| {
+            own.contains(&wanted) && (wanted.starts_with('.') || !own.starts_with('.'))
+        })
+        .partition(|(own, _)| own.starts_with(&wanted));
+    first
+        .into_iter()
+        .chain(rest)
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
 impl Launcher {
     /// The dialog for `floor`. `prefer` is a harness kind to start on, such
     /// as the selected session's.
@@ -145,17 +237,9 @@ impl Launcher {
             .get(floor)
             .map(|floor| floor.name.clone())
             .ok_or("That floor is gone.")?;
-        let harnesses: Vec<(usize, String)> = building
-            .floors
-            .get(floor)
-            .into_iter()
-            .flat_map(|floor| floor.harnesses.iter())
-            .filter_map(|index| Some((*index, building.harnesses.get(*index)?.label())))
-            .collect();
+        let harnesses = offered(building, floor);
         if harnesses.is_empty() {
-            return Err(format!(
-                "No harness can start on {name}. Give the floor a `harnesses` list in building.toml."
-            ));
+            return Err(none_offered(&name));
         }
         let harness = prefer
             .and_then(|kind| {
@@ -185,19 +269,19 @@ impl Launcher {
                 .enumerate()
                 .map(|(index, team)| (Pick::Team(index), team.name.clone(), team.about.clone())),
         );
-        let claude = harnesses
-            .iter()
-            .map(|(index, _)| building.harnesses[*index].kind == "claude")
-            .collect();
-        Ok(Launcher {
+        let mut launcher = Launcher {
+            building: building.clone(),
+            opened: floor,
             floor,
-            title: format!(" New session · {} {name} ", Building::level(floor)),
             folders,
             filter: String::new(),
+            shown: Vec::new(),
+            listed: None,
+            left_on: HashMap::new(),
             folder: 0,
+            folder_rows: (Rect::default(), 0),
             harnesses,
             harness,
-            claude,
             personas,
             persona: 0,
             reviewers: building
@@ -210,21 +294,127 @@ impl Launcher {
             field: Field::Folder,
             trouble: None,
             hits: Vec::new(),
-        })
+        };
+        launcher.refresh();
+        Ok(launcher)
     }
 
-    /// The folders that match what was typed. A typed path that exists comes first.
-    fn matches(&self) -> Vec<String> {
-        let typed = self.filter.trim();
+    fn floor_name(&self) -> &str {
+        self.building
+            .floors
+            .get(self.floor)
+            .map_or("", |floor| &floor.name)
+    }
+
+    /// What was typed has changed: list the folders for it again.
+    fn refresh(&mut self) {
+        self.shown = match self.matches() {
+            Ok(shown) => shown,
+            Err(why) => {
+                self.trouble = Some(why);
+                Vec::new()
+            }
+        };
+        self.folder = 0;
+        self.follow_folder();
+    }
+
+    /// The folder decides the floor, and the floor which harnesses may start,
+    /// so a folder of another floor never opens under this one's account.
+    fn follow_folder(&mut self) {
+        let floor = self.chosen_folder().map_or(self.opened, |folder| {
+            self.building.floor_of_real(Path::new(&folder))
+        });
+        if floor == self.floor {
+            return;
+        }
+        let kind = |index: usize| self.building.harnesses[index].kind.clone();
+        let before = self.harnesses.get(self.harness).map(|(at, _)| kind(*at));
+        let harnesses = offered(&self.building, floor);
+        // Typing a path passes through other floors. Back on one, the
+        // account chosen there is still the choice.
+        self.left_on.insert(self.floor, self.harness);
+        self.harness = self.left_on.get(&floor).copied().unwrap_or_else(|| {
+            harnesses
+                .iter()
+                .position(|(at, _)| Some(kind(*at)) == before)
+                .unwrap_or(0)
+        });
+        self.harnesses = harnesses;
+        self.floor = floor;
+    }
+
+    /// Browse a folder: it is the first choice, with what is in it below.
+    fn open(&mut self, folder: &str) {
+        let shown = tilde(folder);
+        self.filter = format!("{}/", shown.trim_end_matches('/'));
+        self.listed = None;
+        self.refresh();
+    }
+
+    /// Browse the folder above the one that is open, on the way back out.
+    /// From the first list that is the folder the choice is in.
+    fn go_up(&mut self) {
+        let from = split_path(self.filter.trim())
+            .map(|(open, _)| open)
+            .or_else(|| self.chosen_folder().map(PathBuf::from));
+        let Some(from) = from else { return };
+        let Some(parent) = from.parent() else { return };
+        self.open(&parent.to_string_lossy());
+        let at = self
+            .shown
+            .iter()
+            .position(|folder| Path::new(folder) == from);
+        self.folder = match at {
+            Some(at) => at,
+            // A hidden folder is not in the listing, but you were in it.
+            None if from.is_dir() => {
+                let at = self.shown.len().min(1);
+                self.shown.insert(at, from.to_string_lossy().into_owned());
+                at
+            }
+            None => return,
+        };
+        self.follow_folder();
+    }
+
+    /// The folders that match what was typed. For a path that is the folder
+    /// it names, then the folders it could go on to, anywhere on the disk.
+    fn matches(&mut self) -> Result<Vec<String>, String> {
+        let filter = self.filter.clone();
+        let typed = filter.trim();
         if typed.is_empty() {
-            return self.folders.clone();
+            return Ok(self.folders.clone());
         }
         let mut found = Vec::new();
-        if typed.starts_with('/') || typed.starts_with('~') {
-            let path = crate::paths::expand(typed.trim_end_matches('/'));
-            if path.is_dir() {
-                found.push(path.to_string_lossy().into_owned());
+        if let Some((parent, name)) = split_path(typed) {
+            let named = if name.is_empty() {
+                parent.clone()
+            } else {
+                parent.join(name)
+            };
+            if named.is_dir() {
+                found.push(named.to_string_lossy().into_owned());
             }
+            if !parent.is_dir() {
+                return Ok(found);
+            }
+            if self.listed.as_ref().is_none_or(|(at, _)| *at != parent) {
+                match list(&parent) {
+                    Ok(entries) => self.listed = Some((parent.clone(), entries)),
+                    // The folder itself can still be started in.
+                    Err(_) if !found.is_empty() => return Ok(found),
+                    Err(why) => return Err(format!("Cannot list {}: {why}", parent.display())),
+                }
+            }
+            if let Some((_, entries)) = &self.listed {
+                found.extend(
+                    narrow(entries, name)
+                        .into_iter()
+                        .filter(|folder| Path::new(folder) != named),
+                );
+            }
+            return Ok(found);
         }
         let terms: Vec<String> = typed
             .to_lowercase()
@@ -233,18 +423,15 @@ impl Launcher {
             .collect();
         for folder in &self.folders {
             let shown = tilde(folder).to_lowercase();
-            if terms.iter().all(|term| shown.contains(term)) && !found.contains(folder) {
+            if terms.iter().all(|term| shown.contains(term)) {
                 found.push(folder.clone());
             }
         }
-        found
+        Ok(found)
     }
 
     fn chosen_folder(&self) -> Option<String> {
-        let matches = self.matches();
-        matches
-            .get(self.folder.min(matches.len().saturating_sub(1)))
-            .cloned()
+        self.shown.get(self.folder).cloned()
     }
 
     fn move_field(&mut self, step: isize) {
@@ -260,10 +447,9 @@ impl Launcher {
             |at: usize, len: usize| (at as isize + step).rem_euclid(len.max(1) as isize) as usize;
         match self.field {
             Field::Folder => {
-                let len = self.matches().len();
-                self.folder = (self.folder.min(len.saturating_sub(1)) as isize + step)
-                    .clamp(0, len.saturating_sub(1) as isize)
-                    as usize;
+                let last = self.shown.len().saturating_sub(1);
+                self.folder = (self.folder as isize + step).clamp(0, last as isize) as usize;
+                self.follow_folder();
             }
             Field::Harness => self.harness = wrap(self.harness, self.harnesses.len()),
             Field::Persona => self.persona = wrap(self.persona, self.personas.len()),
@@ -288,6 +474,14 @@ impl Launcher {
             self.trouble = Some(format!("{} is not a folder.", folder.display()));
             return Step::Stay;
         }
+        // Start where the folder really is, which is what chose the floor.
+        let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+        let Some((harness, _)) = self.harnesses.get(self.harness) else {
+            self.field = Field::Folder;
+            self.trouble = Some(none_offered(self.floor_name()));
+            return Step::Stay;
+        };
+        let harness = *harness;
         let pick = self.personas[self.persona].0;
         if matches!(pick, Pick::Team(_)) {
             // Said here, while what was typed is still in the dialog.
@@ -305,7 +499,7 @@ impl Launcher {
                 self.trouble = Some("Say what the team should review.".into());
                 return Step::Stay;
             }
-            if !self.claude[self.harness] {
+            if self.building.harnesses[harness].kind != "claude" {
                 self.field = Field::Harness;
                 self.trouble = Some(
                     "A review team needs Claude Code: it tells herdr which transcript each session writes, and the reports are read from there."
@@ -317,7 +511,7 @@ impl Launcher {
         Step::Start(Request {
             floor: self.floor,
             folder,
-            harness: self.harnesses[self.harness].0,
+            harness,
             persona: match pick {
                 Pick::Persona(index) => Some(index),
                 Pick::Plain | Pick::Team(_) => None,
@@ -338,7 +532,7 @@ impl Launcher {
             Field::Folder => {
                 self.filter
                     .push_str(text.lines().next().unwrap_or_default().trim());
-                self.folder = 0;
+                self.refresh();
             }
             _ => {}
         }
@@ -354,15 +548,24 @@ impl Launcher {
             KeyCode::BackTab => self.move_field(-1),
             KeyCode::Down => self.move_choice(1),
             KeyCode::Up => self.move_choice(-1),
+            KeyCode::Right if self.field == Field::Folder => {
+                if let Some(folder) = self.chosen_folder() {
+                    self.open(&folder);
+                }
+            }
+            KeyCode::Left if self.field == Field::Folder => self.go_up(),
             KeyCode::Char('u') if control => match self.field {
-                Field::Folder => self.filter.clear(),
+                Field::Folder => {
+                    self.filter.clear();
+                    self.refresh();
+                }
                 Field::Task => self.task.clear(),
                 _ => {}
             },
             KeyCode::Backspace => match self.field {
                 Field::Folder => {
                     self.filter.pop();
-                    self.folder = 0;
+                    self.refresh();
                 }
                 Field::Task => {
                     self.task.pop();
@@ -372,7 +575,7 @@ impl Launcher {
             KeyCode::Char(c) if !control => match self.field {
                 Field::Folder => {
                     self.filter.push(c);
-                    self.folder = 0;
+                    self.refresh();
                 }
                 Field::Task => self.task.push(c),
                 // A letter jumps to the first choice that starts with it.
@@ -394,7 +597,8 @@ impl Launcher {
         Step::Stay
     }
 
-    /// A click focuses the field it lands on. Returns whether it hit the dialog.
+    /// A click focuses the field it lands on. On a folder it chooses it, and
+    /// on the chosen folder it opens it. Returns whether it hit the dialog.
     pub fn click(&mut self, column: u16, row: u16) -> bool {
         let hit = self
             .hits
@@ -402,7 +606,21 @@ impl Launcher {
             .find(|(rect, _)| rect.contains(Position::new(column, row)))
             .map(|(_, field)| *field);
         if let Some(field) = hit {
+            let focused = self.field == field;
             self.field = field;
+            let (rows, first) = self.folder_rows;
+            if field == Field::Folder && rows.contains(Position::new(column, row)) {
+                let at = first + (row - rows.y) as usize;
+                if let Some(folder) = self.shown.get(at).cloned() {
+                    self.trouble = None;
+                    if focused && at == self.folder {
+                        self.open(&folder);
+                    } else {
+                        self.folder = at;
+                        self.follow_folder();
+                    }
+                }
+            }
         }
         hit.is_some()
     }
@@ -416,7 +634,11 @@ impl Launcher {
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         self.hits.clear();
         let width = area.width.saturating_sub(4).min(78);
-        let height = area.height.saturating_sub(2).min(18);
+        let room = area.height.saturating_sub(2);
+        let folder_height = room
+            .saturating_sub(OTHER_ROWS)
+            .clamp(FOLDER_ROWS, FOLDER_ROWS_TALL);
+        let height = room.min(OTHER_ROWS + folder_height);
         if width < 30 || height < 10 {
             return;
         }
@@ -431,61 +653,91 @@ impl Launcher {
             .borders(Borders::ALL)
             .border_style(Style::new().fg(ACCENT))
             .title(Span::styled(
-                self.title.clone(),
+                format!(
+                    " New session · {} {} ",
+                    Building::level(self.floor),
+                    self.floor_name()
+                ),
                 Style::new().fg(ACCENT).bold(),
             ));
         let inner = block.inner(popup).inner(Margin::new(1, 0));
         frame.render_widget(block, popup);
 
+        // A short pane gives up the blank rows and the persona's description,
+        // so there are always folders to choose from.
+        let short = height < OTHER_ROWS + FOLDER_ROWS;
+        let (blank, persona_rows, task_rows) = if short { (0, 1, 1) } else { (1, 2, 2) };
+        let folder_height = if short {
+            inner.height.saturating_sub(6).min(FOLDER_ROWS)
+        } else {
+            folder_height
+        };
         let [_, folder, harness, persona, task, _, hint, keys] = Layout::vertical([
+            Constraint::Length(blank),
+            Constraint::Length(folder_height),
             Constraint::Length(1),
-            Constraint::Length(FOLDER_ROWS as u16),
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Min(2),
-            Constraint::Length(1),
+            Constraint::Length(persona_rows),
+            Constraint::Min(task_rows),
+            Constraint::Length(blank),
             Constraint::Length(2),
             Constraint::Length(1),
         ])
         .areas(inner);
 
-        let matches = self.matches();
-        self.folder = self.folder.min(matches.len().saturating_sub(1));
-        let folder_note = if self.filter.is_empty() {
-            format!("{} of {}", self.folder + 1, matches.len().max(1))
-        } else {
-            format!("/{}▏", self.filter)
-        };
+        let folder_note = format!(
+            "{} of {}",
+            (self.folder + 1).min(self.shown.len()),
+            self.shown.len()
+        );
         // A long path keeps its end, which is the part that tells folders apart.
         let room = (inner.width as usize)
             .saturating_sub(LABEL_WIDTH as usize + folder_note.chars().count() + 2)
             .max(8);
-        let folder_lines: Vec<Line> = if matches.is_empty() {
-            vec![Line::styled(
-                format!("no folder matches {:?}", self.filter.trim()),
+        let mut folder_lines: Vec<Line> = Vec::new();
+        if !self.filter.is_empty() {
+            let cursor = if self.field == Field::Folder {
+                "▏"
+            } else {
+                ""
+            };
+            folder_lines.push(Line::styled(
+                tail(&format!("{}{cursor}", self.filter), room),
+                Style::new().fg(ACCENT),
+            ));
+        }
+        let above = folder_lines.len() as u16;
+        // A short pane squeezes the field, so count the rows it really got.
+        let rows = folder.height.saturating_sub(above).max(1) as usize;
+        // Keep the choice in view, with what follows it under it.
+        let first = self
+            .folder
+            .saturating_sub(rows - 1)
+            .min(self.shown.len().saturating_sub(rows));
+        self.folder_rows = (
+            Rect::new(
+                folder.x,
+                folder.y + above,
+                folder.width,
+                folder.height.saturating_sub(above),
+            ),
+            first,
+        );
+        if self.shown.is_empty() {
+            folder_lines.push(Line::styled(
+                "no folder matches",
                 Style::new().fg(crate::theme::DANGER),
-            )]
-        } else {
-            // Keep the choice in view, with what follows it under it.
-            let first = self
-                .folder
-                .saturating_sub(FOLDER_ROWS - 1)
-                .min(matches.len().saturating_sub(FOLDER_ROWS));
-            matches
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(FOLDER_ROWS)
-                .map(|(index, folder)| {
-                    let style = if index == self.folder {
-                        Style::new().bold()
-                    } else {
-                        Style::new().fg(MUTED)
-                    };
-                    Line::styled(tail(&tilde(folder), room), style)
-                })
-                .collect()
-        };
+            ));
+        }
+        folder_lines.extend(self.shown.iter().enumerate().skip(first).take(rows).map(
+            |(index, folder)| {
+                let style = if index == self.folder {
+                    Style::new().bold()
+                } else {
+                    Style::new().fg(MUTED)
+                };
+                Line::styled(tail(&tilde(folder), room), style)
+            },
+        ));
         self.field_rows(
             frame,
             folder,
@@ -495,9 +747,18 @@ impl Launcher {
             &folder_note,
         );
 
-        let harness_note = format!("{} of {}", self.harness + 1, self.harnesses.len());
-        let harness_line =
-            Line::styled(self.harnesses[self.harness].1.clone(), Style::new().bold());
+        let harness_note = format!(
+            "{} of {}",
+            (self.harness + 1).min(self.harnesses.len()),
+            self.harnesses.len()
+        );
+        let harness_line = match self.harnesses.get(self.harness) {
+            Some((_, label)) => Line::styled(label.clone(), Style::new().bold()),
+            None => Line::styled(
+                format!("none on {}", self.floor_name()),
+                Style::new().fg(crate::theme::DANGER),
+            ),
+        };
         self.field_rows(
             frame,
             harness,
@@ -545,6 +806,13 @@ impl Launcher {
             (Some(trouble), _) => {
                 Line::styled(trouble.clone(), Style::new().fg(crate::theme::DANGER))
             }
+            (None, _) if self.floor != self.opened && self.field == Field::Folder => Line::styled(
+                format!(
+                    "This folder is on {}, so the session starts there, with that floor's harnesses.",
+                    self.floor_name()
+                ),
+                Style::new().fg(MUTED),
+            ),
             (None, Some(reviewers)) => Line::styled(
                 format!(
                     "One review, {} sessions. The {} reviewers start now, and the lead starts when they are done.",
@@ -561,19 +829,24 @@ impl Launcher {
         frame.render_widget(Paragraph::new(hint_text).wrap(Wrap { trim: true }), hint);
         let key = Style::new().fg(ACCENT).bold();
         let text = Style::new().fg(MUTED);
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled("⏎", key),
-                Span::styled(" start   ", text),
-                Span::styled("tab", key),
-                Span::styled(" next field   ", text),
-                Span::styled("↑↓", key),
-                Span::styled(" choose   ", text),
-                Span::styled("esc", key),
-                Span::styled(" cancel", text),
-            ]),
-            keys,
-        );
+        let mut help = vec![
+            Span::styled("⏎", key),
+            Span::styled(" start   ", text),
+            Span::styled("tab", key),
+            Span::styled(" next field   ", text),
+            Span::styled("↑↓", key),
+            Span::styled(" choose   ", text),
+        ];
+        if self.field == Field::Folder {
+            help.extend([
+                Span::styled("→", key),
+                Span::styled(" open   ", text),
+                Span::styled("←", key),
+                Span::styled(" up   ", text),
+            ]);
+        }
+        help.extend([Span::styled("esc", key), Span::styled(" cancel", text)]);
+        frame.render_widget(Line::from(help), keys);
     }
 
     /// One field: its label on the left, its lines, and a note on the right
@@ -748,7 +1021,7 @@ id = "codex"
         for c in "site".chars() {
             dialog.key(key(KeyCode::Char(c)));
         }
-        assert_eq!(dialog.matches(), [at("code/site")]);
+        assert_eq!(dialog.shown, [at("code/site")]);
         dialog.key(key(KeyCode::Tab));
         dialog.key(key(KeyCode::Down));
         dialog.key(key(KeyCode::Tab));
@@ -880,7 +1153,7 @@ id = "codex"
             Some("Type a folder to start in.")
         );
         dialog.paste(&root.join("work/api").to_string_lossy());
-        assert_eq!(dialog.matches(), [root.join("work/api").to_string_lossy()]);
+        assert_eq!(dialog.shown, [root.join("work/api").to_string_lossy()]);
         dialog.key(key(KeyCode::Char('x')));
         assert_eq!(dialog.key(key(KeyCode::Enter)), Step::Stay);
         assert!(
@@ -890,6 +1163,175 @@ id = "codex"
                 .is_some_and(|t| t.starts_with("No folder matches"))
         );
         assert_eq!(dialog.key(key(KeyCode::Esc)), Step::Cancel);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn any_folder_can_be_reached_by_browsing() {
+        let root = tree("browse");
+        std::fs::create_dir_all(root.join("code/herdr/plugins/argus")).expect("mkdir");
+        std::fs::write(root.join("code/herdr/plugins/notes.txt"), "x").expect("write");
+        let building = building(&root);
+        let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let list = folders(&building, 0, &[], &[]);
+        let mut dialog = Launcher::new(&building, 0, list, None).expect("opens");
+        // In: the open folder is the first choice, and files are left out.
+        dialog.key(key(KeyCode::Right));
+        assert_eq!(dialog.shown, [at("code/herdr"), at("code/herdr/plugins")]);
+        dialog.key(key(KeyCode::Down));
+        dialog.key(key(KeyCode::Right));
+        assert_eq!(
+            dialog.shown,
+            [at("code/herdr/plugins"), at("code/herdr/plugins/argus")]
+        );
+        // Out: the folder you came from stays chosen.
+        dialog.key(key(KeyCode::Left));
+        assert_eq!(dialog.chosen_folder(), Some(at("code/herdr/plugins")));
+        dialog.key(key(KeyCode::Left));
+        assert_eq!(dialog.chosen_folder(), Some(at("code/herdr")));
+        assert_eq!(
+            dialog.shown,
+            [at("code"), at("code/herdr"), at("code/site")]
+        );
+        // A dot shows the hidden ones, and part of a name narrows.
+        dialog.key(key(KeyCode::Char('.')));
+        assert!(dialog.shown.contains(&at("code/.cache")));
+        dialog.key(key(KeyCode::Backspace));
+        dialog.key(key(KeyCode::Char('S')));
+        assert_eq!(dialog.shown, [at("code/site")]);
+        let Step::Start(request) = dialog.key(key(KeyCode::Enter)) else {
+            panic!("it starts");
+        };
+        assert_eq!(request.folder, root.join("code/site"));
+        // All the way up is the root of the disk, and it stops there.
+        for _ in 0..40 {
+            dialog.key(key(KeyCode::Left));
+        }
+        assert_eq!(dialog.filter, "/");
+        assert_eq!(dialog.shown[0], "/");
+        assert!(dialog.shown.len() > 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_folder_of_another_floor_starts_there_under_its_account() {
+        let root = tree("follow");
+        let building = building(&root);
+        let list = folders(&building, 0, &[], &[]);
+        let mut dialog = Launcher::new(&building, 0, list, None).expect("opens");
+        dialog.paste(&root.join("work/shop").to_string_lossy());
+        let Step::Start(request) = dialog.key(key(KeyCode::Enter)) else {
+            panic!("it starts");
+        };
+        assert_eq!(request.floor, 1);
+        assert_eq!(building.harnesses[request.harness].id, "claude-work");
+        // Clearing the path goes back to the floor it was opened on.
+        dialog.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(dialog.floor, 0);
+        assert_eq!(building.harnesses[dialog.harnesses[0].0].id, "claude");
+        // A floor with no harness draws, and refuses with the reason.
+        std::fs::create_dir_all(root.join("attic/box")).expect("mkdir");
+        dialog.paste(&root.join("attic/box").to_string_lossy());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| dialog.draw(frame, frame.area()))
+            .expect("draw");
+        assert_eq!(dialog.key(key(KeyCode::Enter)), Step::Stay);
+        assert!(
+            dialog
+                .trouble
+                .as_deref()
+                .is_some_and(|why| why.contains("No harness can start on attic")),
+            "{:?}",
+            dialog.trouble
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_click_chooses_a_folder_and_a_second_click_opens_it() {
+        let root = tree("click");
+        let building = building(&root);
+        let at = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        let list = folders(&building, 0, &[], &[]);
+        for size in [(80, 14), (80, 24), (120, 50)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(size.0, size.1))
+                    .expect("terminal");
+            let mut dialog = Launcher::new(&building, 0, list.clone(), None).expect("opens");
+            let mut draw = |dialog: &mut Launcher| {
+                terminal
+                    .draw(|frame| dialog.draw(frame, frame.area()))
+                    .expect("draw");
+            };
+            draw(&mut dialog);
+            let (rows, _) = dialog.folder_rows;
+            assert!(dialog.click(rows.x + 12, rows.y + 1));
+            assert_eq!(dialog.chosen_folder(), Some(at("code/site")));
+            dialog.click(rows.x + 12, rows.y + 1);
+            assert_eq!(dialog.shown, [at("code/site")]);
+            // The choices moved down a row, under what is typed.
+            draw(&mut dialog);
+            assert_eq!(dialog.folder_rows.0.y, rows.y + 1);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_link_or_dots_cannot_put_a_folder_under_another_floors_account() {
+        let root = tree("links");
+        let building = building(&root);
+        std::os::unix::fs::symlink(root.join("code/site"), root.join("work/site")).expect("link");
+        for way in ["work/site", "work/../code/site"] {
+            let mut dialog = Launcher::new(&building, 1, Vec::new(), None).expect("opens");
+            dialog.paste(&root.join(way).to_string_lossy());
+            let Step::Start(request) = dialog.key(key(KeyCode::Enter)) else {
+                panic!("it starts");
+            };
+            assert_eq!(request.floor, 0, "{way}");
+            assert_eq!(building.harnesses[request.harness].id, "claude", "{way}");
+            assert_eq!(request.folder, root.join("code/site"), "{way}");
+        }
+        // A floor whose root is itself a link keeps its folders.
+        std::fs::create_dir_all(root.join("disk/box")).expect("mkdir");
+        std::os::unix::fs::symlink(root.join("disk"), root.join("attic")).expect("link");
+        assert_eq!(building.floor_of_real(&root.join("attic/box")), 2);
+        assert_eq!(building.floor_of_real(&root.join("disk/box")), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_chosen_account_survives_a_path_through_another_floor() {
+        let root = tree("account");
+        let building = building(&root);
+        let mut dialog = Launcher::new(&building, 0, Vec::new(), None).expect("opens");
+        dialog.key(key(KeyCode::Tab));
+        dialog.key(key(KeyCode::Down));
+        dialog.key(key(KeyCode::BackTab));
+        dialog.paste(&root.join("work/shop").to_string_lossy());
+        assert_eq!(
+            building.harnesses[dialog.harnesses[dialog.harness].0].id,
+            "claude-work"
+        );
+        dialog.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        dialog.paste(&root.join("code/site").to_string_lossy());
+        assert_eq!(
+            building.harnesses[dialog.harnesses[dialog.harness].0].id,
+            "codex"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn going_up_from_a_hidden_folder_keeps_it_chosen() {
+        let root = tree("hidden");
+        let building = building(&root);
+        let mut dialog = Launcher::new(&building, 0, Vec::new(), None).expect("opens");
+        let hidden = root.join("code/.cache");
+        dialog.paste(&format!("{}//", hidden.display()));
+        dialog.key(key(KeyCode::Left));
+        assert_eq!(dialog.chosen_folder().map(PathBuf::from), Some(hidden));
         let _ = std::fs::remove_dir_all(root);
     }
 }

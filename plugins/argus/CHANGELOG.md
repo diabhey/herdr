@@ -1,5 +1,12 @@
 # Argus changes
 
+## 0.14.0
+
+- Start a session in any folder on the disk. In the launcher's Folder field `→` opens the chosen folder and `←` goes up. Before, the list stopped one level under the floor's roots, and anything else needed its exact path.
+- A path you type lists the folders it could go on to. A click chooses a folder, and a second click opens it.
+- A folder of another floor starts the session on that floor, with that floor's harnesses. Before, a typed path started under the account of the floor you opened the launcher on.
+- The Folder field shows more rows in a tall pane.
+
 ## 0.13.0
 
 - A card opens over the office when a session needs you. It shows who is asking, what about, and a button for each thing you can do, so you answer with a click from wherever you stand.

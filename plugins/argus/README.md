@@ -318,7 +318,7 @@ Argus reads what a session said from its transcript and what a choice says from 
 
 `n` opens the launcher for the selected floor.
 
-- **Folder.** Folders the floor's sessions are in come first, then recent ones, then every folder under the floor's roots. Type to narrow the list, or type a path.
+- **Folder.** Folders the floor's sessions are in come first, then recent ones, then every folder under the floor's roots. Type to narrow the list. For any other folder, browse: `→` opens the chosen folder, `←` goes up to the one above, and typing a path from `/` or `~` lists what is there as you type. A click chooses a folder and a second click opens it. While browsing, type a dot to see hidden folders. A folder of another floor moves the session to that floor, with that floor's harnesses. A folder under no root goes where such sessions sit.
 - **Harness.** Only the floor's subscriptions, each with its account.
 - **Persona.** Optional. A charter for one session, or a review team. See below.
 - **Task.** Optional. One task, one session. Say what's wrong, what done looks like, and the command that proves it.

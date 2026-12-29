@@ -267,6 +267,24 @@ impl Building {
             .map_or_else(|| self.default_floor(), |(index, _)| index)
     }
 
+    /// The floor a folder is really on, with links and `..` followed in the
+    /// folder and in the roots. It decides which account a session starts
+    /// under, so a link on one floor can't lend its account to another's
+    /// folder. It reads the disk for every root: not for a draw loop.
+    pub fn floor_of_real(&self, folder: &Path) -> usize {
+        let Ok(folder) = std::fs::canonicalize(folder) else {
+            return self.floor_of(folder.to_str());
+        };
+        self.floors
+            .iter()
+            .enumerate()
+            .flat_map(|(index, floor)| floor.roots.iter().map(move |root| (index, root)))
+            .filter_map(|(index, root)| Some((index, std::fs::canonicalize(root).ok()?)))
+            .filter(|(_, root)| folder.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+            .map_or_else(|| self.default_floor(), |(index, _)| index)
+    }
+
     #[cfg(test)]
     pub fn harness(&self, id: &str) -> Option<&Harness> {
         self.harnesses.iter().find(|harness| harness.id == id)
