@@ -1867,12 +1867,13 @@ pub(super) fn run(
     let result = (|| -> anyhow::Result<()> {
         enter()?;
         let mut term = Terminal::new(CrosstermBackend::new(stdout()))?;
+        let _settle = stop::Settle;
         let mut redraw = true;
         let mut second = now();
         let mut next_frame = Instant::now();
-        catch_signals();
+        stop::watch();
         loop {
-            if STOP.load(Ordering::Relaxed) || app.quit {
+            if stop::requested() || app.quit {
                 break;
             }
             let instant = Instant::now();
@@ -1953,7 +1954,13 @@ pub(super) fn run(
         }
         Ok(())
     })();
-    leave()?;
+    let left = leave();
+    // What went wrong because the terminal is gone is no trouble to report:
+    // there is nobody to read it.
+    if stop::terminal_gone() {
+        return Ok(());
+    }
+    left?;
     result
 }
 
@@ -1984,23 +1991,6 @@ impl Pin {
 impl Drop for Pin {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Set when herdr closes the pane (SIGHUP) or argus is asked to stop, so the
-/// terminal is put back on the way out.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
-
-fn catch_signals() {
-    for signal in [libc::SIGHUP, libc::SIGTERM] {
-        // SAFETY: the handler only stores to an atomic.
-        unsafe {
-            libc::signal(signal, on_signal as *const () as libc::sighandler_t);
-        }
     }
 }
 

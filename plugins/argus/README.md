@@ -667,6 +667,7 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/main.rs` | Session launching and shared state |
 | `src/cli.rs` | Command parsing and shell reports |
 | `src/app.rs` | Input, screen changes and terminal setup |
+| `src/stop.rs` | Stopping without a key: on a signal, or when the terminal is gone |
 | `src/pollers.rs` | Background updates from herdr, saved machines, transcripts and the spend ledger |
 | `src/accounts.rs` | Which sign-in folder a session uses, who is signed in there, and since when |
 | `src/outside.rs`, `src/process.rs` | Sessions in terminals herdr doesn't have, and what the system says about running programs |

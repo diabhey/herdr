@@ -17,6 +17,7 @@ mod process;
 mod reviews;
 mod sessions;
 mod sound;
+mod stop;
 mod theme;
 mod workspace;
 

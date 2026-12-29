@@ -1,5 +1,9 @@
 # Argus changes
 
+## 0.15.1
+
+- The office closes when its terminal is killed. Before, it went on without one, used a whole processor core, ignored `kill`, and kept its pid file, so the next office would not open.
+
 ## 0.15.0
 
 - A floor is a subscription. A session sits on the floor that has the account it is signed in to, whatever folder it is in. Before, the folder decided. The folder still says where a new session starts, and tells floors apart that share an account.
