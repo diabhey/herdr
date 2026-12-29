@@ -438,6 +438,14 @@ pub enum Outcome {
     Resume(AgentTarget),
     /// Close the session's pane, and move its transcript to the Trash when given.
     Delete(AgentTarget, Option<Box<Session>>),
+    /// The same for a session outside herdr, which has no pane: end its
+    /// program.
+    End {
+        target: AgentTarget,
+        /// The name under its desk.
+        name: String,
+        session: Option<Box<Session>>,
+    },
     Docker,
     /// Open a terminal on a saved machine, in a tab of its own.
     Terminal {
@@ -483,6 +491,10 @@ pub enum Pending {
     /// Ending a session. `session` is its transcript, offered for the Trash too.
     Close {
         target: AgentTarget,
+        /// The name under its desk.
+        name: String,
+        /// The terminal it is in, for one outside herdr.
+        outside: Option<String>,
         session: Option<Session>,
     },
     Trash(Session),
@@ -1535,7 +1547,7 @@ impl Board {
                 Some("Messages go to sessions on this machine. Enter attaches to this one.".into());
             return;
         }
-        if let Some(why) = out_of_reach(lane) {
+        if let Some(why) = self.out_of_reach(lane) {
             self.notice = Some(why);
             return;
         }
@@ -1714,6 +1726,28 @@ impl Board {
 
     // ---------- keys ----------
 
+    /// Whether `d` ends this live session. Not Codex outside herdr: its work
+    /// can go on without the program in the terminal.
+    fn can_end(&self, lane: &Lane) -> bool {
+        self.agent_of(lane).is_some_and(|agent| {
+            lane.outside.is_none() || provider_of(agent) == Some(Provider::Claude)
+        })
+    }
+
+    /// Why a session can't be steered from here, for one outside herdr.
+    fn out_of_reach(&self, lane: &Lane) -> Option<String> {
+        let terminal = lane.outside.as_ref()?;
+        let or = if self.can_end(lane) {
+            ", or press d to end it"
+        } else {
+            ""
+        };
+        Some(format!(
+            "{} is in {terminal}, outside herdr. Go to it there{or}.",
+            lane.desk_name()
+        ))
+    }
+
     fn verb(&mut self, key: char) -> Outcome {
         if let Some(session) = self.selected_past().cloned() {
             if key == 'd' {
@@ -1721,11 +1755,17 @@ impl Board {
             }
             return Outcome::Stay;
         }
-        if let Some(why) = self.selected_lane().and_then(out_of_reach) {
+        let Some(lane) = self.selected_lane() else {
+            return Outcome::Stay;
+        };
+        // Suspending and resuming are keys in its terminal. Ending it isn't.
+        if !(key == 'd' && self.can_end(lane))
+            && let Some(why) = self.out_of_reach(lane)
+        {
             self.notice = Some(why);
             return Outcome::Stay;
         }
-        let Some(agent) = self.selected_agent() else {
+        let Some(agent) = self.agent_of(lane) else {
             return Outcome::Stay;
         };
         // Ctrl+Z would go through to the far shell, and whether fg is safe
@@ -1735,16 +1775,19 @@ impl Board {
             return Outcome::Stay;
         }
         let target = agent.target.clone();
-        let session = self
-            .selected_lane()
-            .and_then(|lane| self.session_for(lane))
-            .cloned();
+        let (name, outside) = (lane.desk_name(), lane.outside.clone());
+        let session = self.session_for(lane).cloned();
         self.pinned = true;
         match key {
             'p' => Outcome::Pause(target),
             'r' => Outcome::Resume(target),
             'd' => {
-                self.pending = Some(Pending::Close { target, session });
+                self.pending = Some(Pending::Close {
+                    target,
+                    name,
+                    outside,
+                    session,
+                });
                 Outcome::Stay
             }
             _ => Outcome::Stay,
@@ -1756,8 +1799,10 @@ impl Board {
         match self.pending.take() {
             Some(Pending::Close {
                 target,
+                name,
+                outside,
                 session: Some(session),
-            }) => Outcome::Delete(target, Some(Box::new(session))),
+            }) => ending(target, name, outside, Some(Box::new(session))),
             other => {
                 self.pending = other;
                 Outcome::Stay
@@ -1767,7 +1812,12 @@ impl Board {
 
     fn confirm(&mut self) -> Outcome {
         match self.pending.take() {
-            Some(Pending::Close { target, .. }) => Outcome::Delete(target, None),
+            Some(Pending::Close {
+                target,
+                name,
+                outside,
+                ..
+            }) => ending(target, name, outside, None),
             Some(Pending::Trash(session)) => Outcome::Trash(vec![session]),
             Some(Pending::Cleanup { sessions, .. }) => Outcome::Trash(sessions),
             Some(keep @ (Pending::Choose | Pending::Load(_) | Pending::Talk(_))) => {
@@ -1865,7 +1915,10 @@ impl Board {
 
     /// Enter: inspect a live session, or open a floor.
     fn open(&mut self) -> Outcome {
-        if let Some(why) = self.selected_lane().and_then(out_of_reach) {
+        if let Some(why) = self
+            .selected_lane()
+            .and_then(|lane| self.out_of_reach(lane))
+        {
             self.notice = Some(why);
             return Outcome::Stay;
         }
@@ -2192,14 +2245,21 @@ pub fn provider_of(agent: &Agent) -> Option<Provider> {
         .or_else(|| agent.agent.as_deref().and_then(Provider::from_agent))
 }
 
-/// Why a session can't be steered from here, for one outside herdr.
-fn out_of_reach(lane: &Lane) -> Option<String> {
-    lane.outside.as_ref().map(|terminal| {
-        format!(
-            "{} is in {terminal}, outside herdr. Go to it there.",
-            lane.desk_name()
-        )
-    })
+/// How a session ends: by closing its pane, or by itself where it has none.
+fn ending(
+    target: AgentTarget,
+    name: String,
+    outside: Option<String>,
+    session: Option<Box<Session>>,
+) -> Outcome {
+    match outside {
+        Some(_) => Outcome::End {
+            target,
+            name,
+            session,
+        },
+        None => Outcome::Delete(target, session),
+    }
 }
 
 /// Terminal titles carry spinners and status glyphs before the words.

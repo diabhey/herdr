@@ -48,6 +48,8 @@ pub(super) enum Update {
     Trace(TraceUpdate),
     /// A background job finished; show this.
     Notice(String),
+    /// This session's transcript went to the Trash.
+    Trashed(Box<Session>),
     /// What the screen of the session on the tray's card shows.
     Question {
         item: String,

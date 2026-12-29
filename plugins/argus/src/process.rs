@@ -81,6 +81,43 @@ fn word(text: &str) -> Option<(&str, &str)> {
     Some((&text[..end], &text[end..]))
 }
 
+/// Send a signal to one process.
+pub fn signal(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
+    // Zero and below name groups of processes, this one's own among them.
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: a system call on a number, with no memory involved.
+    match unsafe { libc::kill(pid, signal) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Whether there is a process with this number that you can signal. One that
+/// has ended keeps its number until the program that started it has looked,
+/// which a suspended one doesn't, and that is not alive.
+pub fn alive(pid: u32) -> bool {
+    signal(pid, 0).is_ok() && state(pid) != Some(b'Z')
+}
+
+/// Whether it is suspended, as Ctrl+Z does.
+pub fn suspended(pid: u32) -> bool {
+    state(pid) == Some(b'T')
+}
+
+/// The letter `ps` has for what a process is doing.
+fn state(pid: u32) -> Option<u8> {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.stdout.trim_ascii_start().first().copied()
+}
+
 /// The processes above `pid`, its parent first.
 pub fn above(all: &HashMap<u32, Process>, pid: u32) -> Vec<&Process> {
     let mut chain: Vec<&Process> = Vec::new();

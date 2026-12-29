@@ -1,5 +1,10 @@
 # Argus changes
 
+## 0.16.0
+
+- `d` ends a Claude Code session outside herdr from its desk, such as one in a Ghostty tab. It asks first, and the terminal stays open at its shell. Before, you had to go to that terminal. Codex outside herdr you still end there, because its work can go on without its terminal.
+- `t` at that question also moves the session's transcript to the Trash, once the session is gone and no other one has it open.
+
 ## 0.15.1
 
 - The office closes when its terminal is killed. Before, it went on without one, used a whole processor core, ignored `kill`, and kept its pid file, so the next office would not open.

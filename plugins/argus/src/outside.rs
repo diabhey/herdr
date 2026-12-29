@@ -1,7 +1,7 @@
 //! Sessions you started in a terminal herdr doesn't have: a Ghostty tab, the
 //! terminal in VS Code, a login over ssh. The office gives each one a desk,
 //! so everything that runs on this machine is in the building. It can be seen
-//! there and not steered: its keys are in its own terminal.
+//! and ended there, and not steered: its keys are in its own terminal.
 //!
 //! Claude Code keeps a file per running session in `sessions/` in its config
 //! folder, with the session's id, folder, name and state. Codex keeps none,
@@ -12,9 +12,11 @@ use crate::board::host::{Agent, AgentTarget};
 use crate::board::model::Status;
 use crate::process::{self, Process, Start};
 use crate::sessions::{self, Provider};
+use anyhow::Context;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const SOCKET_VAR: &str = "HERDR_SOCKET_PATH";
 const PANE_VAR: &str = "HERDR_PANE_ID";
@@ -118,7 +120,8 @@ pub fn sessions(user: &Path, mut inside: Inside) -> Option<Vec<Agent>> {
     Some(found)
 }
 
-fn claudes(user: &Path, all: &HashMap<u32, Process>, inside: &Inside) -> Vec<Agent> {
+/// The config folders Claude Code runs with here.
+fn claude_dirs(user: &Path, all: &HashMap<u32, Process>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = sessions::claude_roots(user)
         .into_iter()
         .map(|(_, dir)| dir)
@@ -135,8 +138,13 @@ fn claudes(user: &Path, all: &HashMap<u32, Process>, inside: &Inside) -> Vec<Age
     // One folder can go by two names, and then has every session twice.
     let mut seen = HashSet::new();
     dirs.retain(|dir| seen.insert(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())));
+    dirs
+}
+
+fn claudes(user: &Path, all: &HashMap<u32, Process>, inside: &Inside) -> Vec<Agent> {
     let mut pids = HashSet::new();
-    dirs.into_iter()
+    claude_dirs(user, all)
+        .into_iter()
         .flat_map(|dir| {
             records(&dir.join("sessions"))
                 .into_iter()
@@ -164,7 +172,7 @@ fn claudes(user: &Path, all: &HashMap<u32, Process>, inside: &Inside) -> Vec<Age
                 dir,
             });
             Some(agent(
-                record.pid,
+                process,
                 home,
                 record.status(),
                 terminal,
@@ -207,7 +215,7 @@ fn codexes(user: &Path, all: &HashMap<u32, Process>, inside: &Inside) -> Vec<Age
             }
             let terminal = outside(all, process, &start, inside)?;
             Some(agent(
-                process.pid,
+                process,
                 start
                     .home(Provider::Codex, user)
                     .unwrap_or_else(|| Home::usual(Provider::Codex, user)),
@@ -310,6 +318,85 @@ fn outside(
     )
 }
 
+/// How long a session gets to end once asked. Claude Code runs its hooks for
+/// the end of a session before it goes.
+const ENDS_WITHIN: Duration = Duration::from_secs(10);
+
+/// What names a process for good. Its number alone doesn't: once it ends, the
+/// next program can have it.
+fn identity(process: &Process) -> String {
+    format!("outside-{} {}", process.pid, process.started)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Now,
+    /// It was gone before it could be asked.
+    Before,
+}
+
+/// End a Claude Code session outside herdr and wait until it is gone. The
+/// program is asked, as a shutdown asks it, so it puts its terminal back as it
+/// was. That terminal stays open. Can take seconds: not for the thread that
+/// draws.
+///
+/// Not for Codex. Its turns run in a server of their own, which goes on
+/// without the program in the terminal and may have other sessions, and that
+/// program leaves its terminal as it is when it is ended like this.
+pub fn end(target: &AgentTarget) -> anyhow::Result<Ended> {
+    end_within(target, ENDS_WITHIN)
+}
+
+fn end_within(target: &AgentTarget, patience: Duration) -> anyhow::Result<Ended> {
+    let pid: u32 = target.pane_id.parse().context("it has no process")?;
+    // Looked up again now: it may have ended since the office saw it.
+    let all = process::all();
+    anyhow::ensure!(!all.is_empty(), "the system didn't say what runs");
+    match all.get(&pid) {
+        Some(process) if identity(process) == target.terminal_id => {}
+        _ => return Ok(Ended::Before),
+    }
+    // One suspended with Ctrl+Z can't be asked. It would have to go on first,
+    // and Claude Code then reaches for a terminal the shell has by now, which
+    // suspends it again. Its terminal was put back when it was suspended.
+    let how = if process::suspended(pid) {
+        libc::SIGKILL
+    } else {
+        libc::SIGTERM
+    };
+    match process::signal(pid, how) {
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(Ended::Before),
+        sent => sent?,
+    }
+    let deadline = Instant::now() + patience;
+    while process::alive(pid) {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "it was asked to and is still running"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(Ended::Now)
+}
+
+/// Whether another running Claude Code has this session open, in herdr or out
+/// of it: a second one that resumed it, or the same one started again. Yes
+/// when the system doesn't say what runs, since what follows is throwing the
+/// transcript away.
+pub fn open_elsewhere(user: &Path, ended: &AgentTarget, session: &str) -> bool {
+    let all = process::all();
+    all.is_empty()
+        || claude_dirs(user, &all)
+            .iter()
+            .flat_map(|dir| records(&dir.join("sessions")))
+            .filter(|record| record.session == session)
+            .filter_map(|record| Some((all.get(&record.pid)?, record)))
+            .filter(|(process, _)| identity(process) != ended.terminal_id)
+            .any(|(process, record)| {
+                process::start(process.pid).is_none_or(|start| record.is_of(process, &start))
+            })
+}
+
 /// The program whose window a terminal is in: `Ghostty`, `Visual Studio Code`.
 fn window(above: &[&Process]) -> Option<String> {
     for process in above {
@@ -343,7 +430,7 @@ fn window(above: &[&Process]) -> Option<String> {
 }
 
 fn agent(
-    pid: u32,
+    process: &Process,
     home: Home,
     status: Status,
     terminal: String,
@@ -354,8 +441,8 @@ fn agent(
     let kind = home.provider.label().to_owned();
     Agent {
         target: AgentTarget {
-            pane_id: pid.to_string(),
-            terminal_id: format!("outside-{pid}"),
+            pane_id: process.pid.to_string(),
+            terminal_id: identity(process),
             agent: Some(kind.clone()),
             agent_session: session.map(|id| serde_json::json!({"kind": "id", "value": id})),
             machine: None,
@@ -402,6 +489,135 @@ mod tests {
             ids: HashSet::new(),
             server: Some(5),
         }
+    }
+
+    /// A program that says when it is up, reaped as its shell would do it.
+    fn running(script: &str) -> AgentTarget {
+        let (mut child, target) = started(script);
+        std::thread::spawn(move || child.wait());
+        target
+    }
+
+    fn started(script: &str) -> (std::process::Child, AgentTarget) {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("starts");
+        let mut said = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped"))
+            .read_line(&mut said)
+            .expect("says it is up");
+        let pid = child.id();
+        let home = Home::usual(Provider::Claude, Path::new("/home/me"));
+        let all = process::all();
+        let agent = agent(
+            &all[&pid],
+            home,
+            Status::Idle,
+            "Ghostty".into(),
+            None,
+            None,
+            None,
+        );
+        (child, agent.target)
+    }
+
+    const LISTENS: &str = "echo up; while :; do sleep 0.1; done";
+    const DEAF: &str = "trap '' TERM; echo up; while :; do sleep 0.1; done";
+
+    #[test]
+    fn a_session_outside_herdr_ends_and_is_gone_when_that_is_said() {
+        let target = running(LISTENS);
+        let pid = target.pane_id.parse().expect("a number");
+        assert!(process::alive(pid));
+        assert_eq!(end(&target).expect("ends"), Ended::Now);
+        assert!(!process::alive(pid));
+        // Ending what has ended is no trouble.
+        assert_eq!(end(&target).expect("already gone"), Ended::Before);
+    }
+
+    #[test]
+    fn a_session_whose_launcher_has_not_noticed_is_gone_all_the_same() {
+        let (mut child, target) = started(LISTENS);
+        assert_eq!(end(&target).expect("ends"), Ended::Now);
+        // Its number is still taken, until this looks.
+        assert!(process::signal(child.id(), 0).is_ok());
+        child.wait().expect("ended");
+    }
+
+    #[test]
+    fn a_transcript_another_running_session_has_open_is_known() {
+        let user = std::env::temp_dir().join(format!("argus-open-{}", std::process::id()));
+        let dir = user.join(".claude/sessions");
+        std::fs::create_dir_all(&dir).expect("folder");
+        let (first, second) = (running(LISTENS), running(LISTENS));
+        let all = process::all();
+        let write = |target: &AgentTarget, kind: &str| {
+            let pid: u32 = target.pane_id.parse().expect("a number");
+            let record = serde_json::json!({
+                "pid": pid, "sessionId": "abc", "kind": kind, "procStart": all[&pid].started
+            });
+            std::fs::write(dir.join(format!("{pid}.json")), record.to_string()).expect("write");
+        };
+        write(&first, "interactive");
+        // Its own record is no other session's.
+        assert!(!open_elsewhere(&user, &first, "abc"));
+        // One you don't type in writes to it as well.
+        write(&second, "background");
+        assert!(open_elsewhere(&user, &first, "abc"));
+        assert!(!open_elsewhere(&user, &first, "another"));
+        end(&second).expect("ends");
+        assert!(!open_elsewhere(&user, &first, "abc"));
+        end(&first).expect("clean up");
+        std::fs::remove_dir_all(user).expect("clean up");
+    }
+
+    #[test]
+    fn a_suspended_session_ends_without_being_asked() {
+        let target = running(DEAF);
+        let pid = target.pane_id.parse().expect("a number");
+        assert!(!process::suspended(pid));
+        process::signal(pid, libc::SIGSTOP).expect("suspends");
+        while !process::suspended(pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(end(&target).expect("ends"), Ended::Now);
+        assert!(!process::alive(pid));
+    }
+
+    #[test]
+    fn a_session_that_does_not_end_is_not_said_to_have() {
+        let target = running(DEAF);
+        let pid = target.pane_id.parse().expect("a number");
+        let failed = end_within(&target, Duration::from_millis(300)).expect_err("still there");
+        assert_eq!(failed.to_string(), "it was asked to and is still running");
+        assert!(process::alive(pid));
+        process::signal(pid, libc::SIGKILL).expect("clean up");
+    }
+
+    #[test]
+    fn another_program_with_the_same_number_is_left_alone() {
+        let target = running(LISTENS);
+        let pid = target.pane_id.parse().expect("a number");
+        let earlier = AgentTarget {
+            terminal_id: format!("outside-{pid} Thu Dec 3 10:13:36 2026"),
+            ..target.clone()
+        };
+        assert_eq!(end(&earlier).expect("that one is gone"), Ended::Before);
+        assert!(process::alive(pid));
+        end(&target).expect("clean up");
+        // Numbers that name a group of processes, or none, reach nothing.
+        for bad in ["0", "-1", "", "w1:p1"] {
+            let target = AgentTarget {
+                pane_id: bad.into(),
+                ..target.clone()
+            };
+            let _ = end(&target);
+        }
+        assert!(process::signal(0, 0).is_err());
+        assert!(process::signal(u32::MAX, 0).is_err());
     }
 
     /// Started outside any pane, in a pane with a session, and in one that

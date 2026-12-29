@@ -275,7 +275,7 @@ A session you reach with `ssh` from a pane here runs on that host, so it sits wi
 | `y` `x` | Let the session into the server room, or refuse it. `x` also takes back an answer |
 | `p` | Suspend the session with Ctrl+Z |
 | `r` | Bring it back with `fg` |
-| `d` / `Delete` | End the session and close its pane, or move a past session to the Trash. Asks first |
+| `d` / `Delete` | End the session and close its pane, or move a past session to the Trash. A Claude Code session outside herdr ends and its terminal stays open. Asks first |
 | `h` | Show transcripts and recent sessions, then every session, then neither |
 | `c` | Show or hide closed panes |
 | `X` | Clean up old sessions |
@@ -341,7 +341,9 @@ Sessions you start by hand show up in the office too, on the floor with their su
 
 A Claude Code or Codex session you start in any other terminal has a desk too, within a few seconds: in a Ghostty tab, in VS Code's terminal, over an ssh login to this machine. The note under its desk says where it is, such as `─ idle · in Ghostty`. The list, the transcript, its agents, its checks and what it spent work as for any other session.
 
-You can't steer it from here, because its keys are in its own terminal. `Enter`, `m` and `d` say where it is, and its question shows on the card without buttons. To move a Claude Code session into herdr, end it there and run the `claude --resume` line its card gives you, in a pane in the same folder.
+You can end a Claude Code session from here. Walk to its desk, press `d`, then `y`. It gets the same signal a shutdown sends and has ten seconds to finish. If it is still running after that, the office says so. One suspended with Ctrl+Z can't act on that signal, so it is killed. Its terminal stays open at the shell. `t` moves its transcript to the Trash too, unless another running session has it open. Codex you end in its own terminal: its turns run in a background server, which goes on when only the program in the terminal is ended.
+
+You can't steer it, because its keys are in its own terminal. `Enter` and `m` say where it is, and its question shows on the card without buttons. To move a Claude Code session into herdr, end it and run the `claude --resume` line its card gives you, in a pane in the same folder.
 
 - **Claude Code** keeps a file per running session in its config folder, and argus reads the state there. Argus looks in `~/.claude`, each `~/.claude-<name>`, and any other folder a running `claude` was started with. Transcripts are read from the first two only, so a session in any other folder has a desk without its last question and reply.
 - **Codex** keeps no such file. Argus looks for `codex` programs with a terminal and takes the state from the newest transcript in the folder. A question on its screen can't be seen, so it shows as working. Two Codex sessions in one folder show the same state.

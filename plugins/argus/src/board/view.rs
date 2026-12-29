@@ -800,7 +800,7 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
         lines.push(row("terminal", plain(format!("{terminal}, outside herdr"))));
         let resume = board.resume_command(lane);
         if !resume.is_empty() {
-            let how = "end it there, then in a pane in its folder:".to_owned();
+            let how = "end it with d, then in a pane in its folder:".to_owned();
             lines.push(row("move it", vec![Span::styled(how, muted)]));
         }
         for part in resume {
@@ -1300,11 +1300,16 @@ fn door_prompt(board: &Board) -> Option<(String, Vec<(String, Hit)>)> {
 fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     let warn = color(Status::Blocked).bold();
     match board.pending.clone() {
-        Some(Pending::Close { session, .. }) => {
-            let name = board
-                .selected_lane()
-                .map_or_else(|| "the session".into(), Lane::desk_name);
-            let prompt = format!(" End {name} and close its pane? ");
+        Some(Pending::Close {
+            name,
+            outside,
+            session,
+            ..
+        }) => {
+            let prompt = match outside {
+                Some(terminal) => format!(" End {name}, in {terminal} outside herdr? "),
+                None => format!(" End {name} and close its pane? "),
+            };
             let mut buttons = vec![(" y End ".to_owned(), Hit::Confirm)];
             if let Some(session) = session {
                 buttons.push((
@@ -1410,8 +1415,13 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
     let outside = board
         .selected_lane()
         .is_some_and(|lane| lane.outside.is_some());
+    let ends = board
+        .selected_lane()
+        .is_some_and(|lane| board.can_end(lane));
     let buttons: Vec<(&str, Hit)> = if outside {
-        Vec::new()
+        ends.then_some(("d End", Hit::Key('d')))
+            .into_iter()
+            .collect()
     } else if board.selected_agent().is_some() {
         vec![
             ("⏎ Inspect", Hit::Open),
@@ -1483,7 +1493,7 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         Some(Selected::Floor(_)) => Some("⏎ open floor"),
         Some(Selected::ServerRoom) => Some("⏎ server room"),
         Some(Selected::Machine(id)) if board.remotes.contains_key(id) => Some("⏎ ssh terminal"),
-        // Nothing here can go to it, message it or end it.
+        // Nothing here can go to it or message it.
         _ if outside => None,
         // A remote desk's terminal opens in a tab of its own, over ssh.
         _ if board
@@ -1495,7 +1505,10 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         _ if board.selected_agent().is_some() => Some("⏎ inspect"),
         _ => None,
     };
-    let remove = if board.selected_agent().is_some() && !outside {
+    let remove = if board
+        .selected_lane()
+        .is_some_and(|lane| board.can_end(lane))
+    {
         Some(("d end", Hit::Key('d')))
     } else if board.selected_past().is_some() {
         Some(("d delete", Hit::Key('d')))

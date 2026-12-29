@@ -1101,7 +1101,7 @@ fn a_session_outside_herdr_has_a_desk_and_is_not_steered_from_here() {
     // Whatever you press on it, herdr is asked for nothing: its process id
     // names no pane.
     assert!(board.select_pane(&desk));
-    for key in ['i', 'm', 'p', 'r', 'd', 'y', 'x'] {
+    for key in ['i', 'm', 'p', 'r', 'y', 'x'] {
         assert_eq!(board.key(KeyCode::Char(key)), Outcome::Stay, "{key}");
         assert!(board.pending.is_none(), "{key}");
         assert!(board.notice.is_some(), "{key}");
@@ -1109,7 +1109,7 @@ fn a_session_outside_herdr_has_a_desk_and_is_not_steered_from_here() {
     assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
     assert_eq!(
         board.notice.as_deref(),
-        Some("app is in Ghostty, outside herdr. Go to it there.")
+        Some("app is in Ghostty, outside herdr. Go to it there, or press d to end it.")
     );
     // Its question is on the card, without a button that can't work.
     assert_eq!(board.tray_count(), 1);
@@ -1120,7 +1120,7 @@ fn a_session_outside_herdr_has_a_desk_and_is_not_steered_from_here() {
     assert!(screen.contains("Ghostty, outside herdr"), "{screen}");
     assert!(screen.contains("claude --resume abc"), "{screen}");
     assert!(screen.contains("me@work.example"), "{screen}");
-    assert!(!screen.contains("d end"), "{screen}");
+    assert!(!screen.contains("m message"), "{screen}");
     // Its transcript is being written, so cleaning up leaves it alone.
     assert!(board.linked().contains(Path::new("/t/abc.jsonl")));
 
@@ -1137,6 +1137,84 @@ fn a_session_outside_herdr_has_a_desk_and_is_not_steered_from_here() {
         102,
     );
     assert_eq!(board.occupants().len(), 1);
+}
+
+#[test]
+fn a_session_outside_herdr_is_ended_from_its_desk() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let transcript = session(Provider::Claude, "abc", "/code/app", 95);
+    board.set_catalog(vec![transcript.clone()]);
+    let app = outside("4242", Provider::Claude, Status::Idle, "/code/app");
+    let shop = outside("77", Provider::Codex, Status::Idle, "/work/shop");
+    let feed = |outside: Vec<Agent>| Feed {
+        agents: Some(vec![claude("w1:p1", Status::Working, "/code/api")]),
+        outside: Some(outside),
+        signins: Some(signed_in_at_work()),
+        ..Feed::default()
+    };
+    board.ingest(feed(vec![app.clone(), shop.clone()]), 100);
+    let at_desk = |board: &Board| board.selected_lane().map(Lane::desk_name);
+
+    // Walk there with the arrows, from a session in herdr a floor below.
+    seated(
+        &mut board,
+        4,
+        vec![(Level::Floor(1), 4), (Level::Floor(0), 4)],
+    );
+    board.stand_on(Level::Floor(0), Some(0));
+    assert_eq!(at_desk(&board).as_deref(), Some("api"));
+    board.key(KeyCode::Up);
+    assert_eq!(at_desk(&board).as_deref(), Some("app"));
+    assert!(render(&mut board, 160, 30).contains("d end"));
+    board.key(KeyCode::Char('?'));
+    assert!(render(&mut board, 160, 30).contains("d End"));
+
+    // It asks first, and says which terminal it is about.
+    assert_eq!(board.key(KeyCode::Char('d')), Outcome::Stay);
+    let screen = render(&mut board, 160, 30);
+    assert!(
+        screen.contains("End app, in Ghostty outside herdr?"),
+        "{screen}"
+    );
+    board.key(KeyCode::Char('n'));
+    assert!(board.pending.is_none());
+    let end = |session| Outcome::End {
+        target: app.target.clone(),
+        name: "app".into(),
+        session,
+    };
+    board.key(KeyCode::Delete);
+    assert_eq!(click(&mut board, Hit::Confirm), end(None));
+    assert_eq!(board.key(KeyCode::Char('y')), Outcome::Stay);
+    board.key(KeyCode::Char('d'));
+    assert_eq!(
+        board.key(KeyCode::Char('t')),
+        end(Some(Box::new(transcript)))
+    );
+
+    // Another program with its number is another session.
+    board.key(KeyCode::Char('d'));
+    let mut later = app.clone();
+    later.target.terminal_id = "started later".into();
+    board.ingest(feed(vec![later, shop.clone()]), 103);
+    assert!(board.pending.is_none());
+    assert!(!matches!(
+        board.key(KeyCode::Char('y')),
+        Outcome::End { .. }
+    ));
+
+    // Codex works on without its terminal, so it isn't said to end from here.
+    board.key(KeyCode::Char('?'));
+    board.key(KeyCode::Down);
+    board.key(KeyCode::Right);
+    assert_eq!(at_desk(&board).as_deref(), Some("shop"));
+    assert!(!render(&mut board, 160, 30).contains("d end"));
+    assert_eq!(board.key(KeyCode::Char('d')), Outcome::Stay);
+    assert!(board.pending.is_none());
+    assert_eq!(
+        board.notice.as_deref(),
+        Some("shop is in Ghostty, outside herdr. Go to it there.")
+    );
 }
 
 #[test]

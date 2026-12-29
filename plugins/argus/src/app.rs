@@ -1349,6 +1349,15 @@ impl App {
                         Some(format!("Could not close pane {}: {err:#}", target.pane_id));
                 }
             },
+            Outcome::End {
+                target,
+                name,
+                session,
+            } => {
+                board.notice = Some(format!("Ending {name}…"));
+                let updates = self.updates.clone();
+                std::thread::spawn(move || end_outside(&target, &name, session, &updates));
+            }
             Outcome::Digest { name, text } => board.notice = Some(save_digest(&name, &text)),
             Outcome::Trash(sessions) => {
                 board.notice = Some(format!(
@@ -1490,6 +1499,7 @@ impl App {
                         self.arriving = None;
                     }
                 }
+                Update::Trashed(session) => self.board.forget(&[*session]),
                 Update::Catalog(sessions) => {
                     self.board.set_catalog(sessions);
                     let unread = self.board.unread();
@@ -1671,6 +1681,37 @@ fn write_sidebar_figure(state_dir: &Path, today: f64, week: f64) -> std::io::Res
     let tmp = state_dir.join(format!("office.json.tmp{}", std::process::id()));
     std::fs::write(&tmp, figure.to_string())?;
     std::fs::rename(tmp, path)
+}
+
+/// End a session outside herdr, then move its transcript to the Trash when
+/// given, and say how it went.
+fn end_outside(
+    target: &herdr::AgentTarget,
+    name: &str,
+    session: Option<Box<Session>>,
+    updates: &Sender<Update>,
+) {
+    let ended = match outside::end(target) {
+        Ok(outside::Ended::Now) => format!("Ended {name}."),
+        Ok(outside::Ended::Before) => format!("{name} had already ended."),
+        Err(err) => {
+            let failed = format!("Could not end {name}: {err:#}.");
+            let _ = updates.send(Update::Notice(failed));
+            return;
+        }
+    };
+    let rest = match session {
+        None => "Its terminal is still open.".into(),
+        Some(session) if outside::open_elsewhere(&accounts::user(), target, &session.id) => {
+            "Its transcript stays, because another session has it open.".into()
+        }
+        Some(session) => {
+            let moved = trash_sessions(std::slice::from_ref(&*session));
+            let _ = updates.send(Update::Trashed(session));
+            moved
+        }
+    };
+    let _ = updates.send(Update::Notice(format!("{ended} {rest}")));
 }
 
 /// Move sessions to the Trash and say how it went.
