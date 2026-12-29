@@ -1,5 +1,13 @@
 # Argus changes
 
+## 0.15.0
+
+- A floor is a subscription. A session sits on the floor that has the account it is signed in to, whatever folder it is in. Before, the folder decided. The folder still says where a new session starts, and tells floors apart that share an account.
+- Claude Code and Codex sessions you start in any terminal have a desk, not only the ones in herdr. A desk outside herdr says which program it is in, such as `in Ghostty`. You can read it here. You answer it, message it and end it in its own terminal.
+- When another account is signed in than the building file says, the floor's card, the launcher and `argus building` show both.
+- The board room, sounds and the server-room door go by the same floor. At the door the rule of the folder's floor still holds when it is stricter. What a session spent stays on the floor whose account was signed in at the time, from this version on. For older sessions the building file decides.
+- Cleaning up old sessions leaves a transcript alone while a session outside herdr is using it.
+
 ## 0.14.0
 
 - Start a session in any folder on the disk. In the launcher's Folder field `→` opens the chosen folder and `←` goes up. Before, the list stopped one level under the floor's roots, and anything else needed its exact path.

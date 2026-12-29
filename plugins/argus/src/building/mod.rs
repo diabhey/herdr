@@ -11,8 +11,10 @@
 pub mod defaults;
 pub mod launch;
 
+use crate::accounts::{self, Home, Signins};
 use crate::paths;
 use crate::sessions::spend::{self, Price};
+use crate::sessions::{Provider, Session};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -30,6 +32,20 @@ pub enum Access {
 }
 
 impl Access {
+    /// The one that lets less through.
+    pub fn stricter(self, other: Access) -> Access {
+        let rank = |access| match access {
+            Access::Allow => 0,
+            Access::Ask => 1,
+            Access::Deny => 2,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             Access::Ask => "ask",
@@ -84,15 +100,37 @@ pub struct Harness {
     /// Environment that selects the account, such as `CLAUDE_CONFIG_DIR`.
     pub env: Vec<(String, String)>,
     pub prompt: Prompt,
+    /// The folder it keeps its sign-in in, for a harness argus knows.
+    pub home: Option<Home>,
+    /// The account signed in there, as last seen. Not in the file.
+    pub signed_in: Option<String>,
 }
 
 impl Harness {
-    /// `Claude Code · you@example.com · Max`.
+    /// The account the file gives it, when that is an address and not a note
+    /// such as `work`, which says nothing about who is signed in.
+    fn address(&self) -> Option<&str> {
+        self.account
+            .as_deref()
+            .filter(|account| account.contains('@'))
+    }
+
+    /// The account the file gives it and the one signed in, when they differ.
+    fn swapped(&self) -> Option<(&str, &str)> {
+        let (says, is) = (self.address()?, self.signed_in.as_deref()?);
+        (!accounts::same(says, is)).then_some((says, is))
+    }
+
+    /// `Claude Code · you@example.com · Max`. When another account is signed
+    /// in than the file says, that one, since it is the one that pays.
     pub fn label(&self) -> String {
-        [Some(&self.name), self.account.as_ref(), self.plan.as_ref()]
+        let account = match self.swapped() {
+            Some((says, is)) => Some(format!("signed in as {is}, not {says}")),
+            None => self.account.clone(),
+        };
+        [Some(self.name.clone()), account, self.plan.clone()]
             .into_iter()
             .flatten()
-            .cloned()
             .collect::<Vec<_>>()
             .join(" · ")
     }
@@ -283,6 +321,105 @@ impl Building {
             .filter(|(_, root)| folder.starts_with(root))
             .max_by_key(|(_, root)| root.components().count())
             .map_or_else(|| self.default_floor(), |(index, _)| index)
+    }
+
+    /// The floor a session sits on: the one with the subscription it runs on.
+    ///
+    /// The account it is signed in to decides. Where that can't be told, the
+    /// harness that uses the same sign-in folder does. When several floors
+    /// have the subscription, or none has, it is the folder's floor.
+    pub fn floor_for(
+        &self,
+        home: Option<&Home>,
+        account: Option<&str>,
+        cwd: Option<&str>,
+    ) -> usize {
+        let folder = self.floor_of(cwd);
+        let Some(home) = home else {
+            return folder;
+        };
+        let having = |test: &dyn Fn(&Harness) -> bool| -> Vec<usize> {
+            self.floors
+                .iter()
+                .enumerate()
+                .filter(|(_, floor)| {
+                    floor
+                        .harnesses
+                        .iter()
+                        .filter_map(|index| self.harnesses.get(*index))
+                        .any(test)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        if let Some(account) = account {
+            let under = |harness: &Harness| {
+                harness
+                    .address()
+                    .is_some_and(|address| accounts::same(address, account))
+            };
+            let kind = |harness: &Harness| {
+                Provider::from_agent(&harness.kind).is_some_and(|kind| kind == home.provider)
+            };
+            let floors = having(&under);
+            if floors.contains(&folder) {
+                return folder;
+            }
+            // One account can pay for Claude on one floor and Codex on another.
+            if let [only] = having(&|harness| kind(harness) && under(harness))[..] {
+                return only;
+            }
+            match floors[..] {
+                [] => {}
+                [only] => return only,
+                _ => return folder,
+            }
+        }
+        let floors = having(&|harness| {
+            harness.home.as_ref() == Some(home)
+                // A harness the file puts under another account isn't it.
+                && (account.is_none() || harness.address().is_none())
+        });
+        match floors[..] {
+            [only] => only,
+            _ => folder,
+        }
+    }
+
+    /// The floor of a session on disk, by who was signed in when it was last
+    /// written.
+    pub fn floor_of_transcript(
+        &self,
+        provider: Option<Provider>,
+        path: &Path,
+        cwd: Option<&str>,
+        when: i64,
+        signins: &Signins,
+    ) -> usize {
+        let home = provider.and_then(|provider| Home::of_transcript(provider, path));
+        let account = home.as_ref().and_then(|home| signins.at(home, when));
+        self.floor_for(home.as_ref(), account, cwd)
+    }
+
+    pub fn floor_of_session(&self, session: &Session, signins: &Signins) -> usize {
+        self.floor_of_transcript(
+            Some(session.provider),
+            &session.path,
+            session.cwd.as_deref(),
+            session.modified,
+            signins,
+        )
+    }
+
+    /// Take over who is signed in where, for the labels.
+    pub fn note_signins(&mut self, signins: &Signins) {
+        for harness in &mut self.harnesses {
+            harness.signed_in = harness
+                .home
+                .as_ref()
+                .and_then(|home| signins.now(home))
+                .map(str::to_owned);
+        }
     }
 
     #[cfg(test)]
@@ -567,7 +704,19 @@ fn harness_from(raw: RawHarness, home: &Path) -> Result<Harness> {
             );
         }
     }
+    let env: Vec<(String, String)> = raw
+        .env
+        .into_iter()
+        .map(|(name, value)| {
+            let value = paths::expand_in(&value, home)
+                .to_string_lossy()
+                .into_owned();
+            (name, value)
+        })
+        .collect();
     Ok(Harness {
+        home: defaults::sign_in(&kind, &env, home),
+        signed_in: None,
         name: raw
             .name
             .or_else(|| known.map(|known| known.name.to_owned()))
@@ -578,16 +727,7 @@ fn harness_from(raw: RawHarness, home: &Path) -> Result<Harness> {
         plan: raw.plan.filter(|plan| !plan.trim().is_empty()),
         monthly: raw.monthly,
         command,
-        env: raw
-            .env
-            .into_iter()
-            .map(|(name, value)| {
-                let value = paths::expand_in(&value, home)
-                    .to_string_lossy()
-                    .into_owned();
-                (name, value)
-            })
-            .collect(),
+        env,
         prompt,
     })
 }
@@ -1155,6 +1295,160 @@ done = "/sounds/done.mp3"
         assert_eq!(building.floor_of(Some("/home/me/work-notes")), 0);
         assert_eq!(building.floor_of(Some("/tmp/scratch")), 0);
         assert_eq!(building.floor_of(None), 0);
+    }
+
+    /// The sign-in folder `name` of the building's user.
+    fn home(provider: Provider, name: &str) -> Home {
+        Home {
+            provider,
+            dir: Path::new("/home/me").join(name),
+        }
+    }
+
+    #[test]
+    fn a_session_sits_on_the_floor_with_the_subscription_it_runs_on() {
+        let building = building(TWO_FLOORS);
+        let claude = home(Provider::Claude, ".claude");
+        let work = home(Provider::Claude, ".claude-work");
+        let codex = home(Provider::Codex, ".codex");
+        let floor = |home: &Home, account, cwd| building.floor_for(Some(home), account, Some(cwd));
+        let (mine, theirs) = (Some("me@example.com"), Some("ME@work.example"));
+        let (code, shop) = ("/home/me/code/herdr", "/home/me/work/shop");
+        // The folder doesn't matter once the account is known.
+        assert_eq!(floor(&claude, mine, code), 0);
+        assert_eq!(floor(&claude, mine, shop), 0);
+        assert_eq!(floor(&work, theirs, code), 1);
+        // Someone signed in to the work account in the personal folder: work
+        // pays, so it is on work's floor.
+        assert_eq!(floor(&claude, theirs, code), 1);
+        // Codex under an account the file only gives to Claude.
+        assert_eq!(floor(&codex, theirs, code), 1);
+        // When the account can't be read, the harness that signs in there.
+        assert_eq!(floor(&work, None, code), 1);
+        assert_eq!(floor(&codex, None, shop), 0);
+        assert_eq!(floor(&home(Provider::Cursor, ".cursor"), None, code), 1);
+        // An account and a folder no floor has say nothing: the folder's.
+        assert_eq!(floor(&claude, Some("new@example.com"), shop), 1);
+        assert_eq!(floor(&home(Provider::Claude, ".claude-x"), None, shop), 1);
+        assert_eq!(building.floor_for(None, None, Some(shop)), 1);
+    }
+
+    #[test]
+    fn floors_that_share_a_subscription_are_told_apart_by_the_folder() {
+        let building = building(
+            r#"
+[[floors]]
+id = "one"
+roots = ["~/one"]
+[[floors]]
+id = "two"
+roots = ["~/two"]
+[[harnesses]]
+id = "claude"
+account = "me@example.com"
+"#,
+        );
+        let claude = home(Provider::Claude, ".claude");
+        for account in [Some("me@example.com"), None] {
+            for (floor, cwd) in ["/home/me/one/x", "/home/me/two/x"].into_iter().enumerate() {
+                assert_eq!(building.floor_for(Some(&claude), account, Some(cwd)), floor);
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_on_several_floors_leaves_it_to_the_folder() {
+        let building = building(
+            r#"
+[[floors]]
+id = "one"
+roots = ["~/one"]
+harnesses = ["claude", "codex"]
+server_room = "allow"
+[[floors]]
+id = "two"
+roots = ["~/two"]
+harnesses = ["claude"]
+[[floors]]
+id = "three"
+roots = ["~/three"]
+harnesses = ["codex"]
+server_room = "deny"
+[[floors]]
+id = "work"
+roots = ["~/work"]
+harnesses = ["claude-work"]
+[[harnesses]]
+id = "claude"
+account = "me@example.com"
+[[harnesses]]
+id = "codex"
+account = "me@example.com"
+[[harnesses]]
+id = "claude-work"
+kind = "claude"
+account = "me@work.example"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+"#,
+        );
+        let claude = home(Provider::Claude, ".claude");
+        let floor = |account, cwd| building.floor_for(Some(&claude), account, Some(cwd));
+        for account in [Some("me@example.com"), None] {
+            assert_eq!(floor(account, "/home/me/one/x"), 0);
+            assert_eq!(floor(account, "/home/me/two/x"), 1);
+            // Three has the account, for Codex. It is not sent to the first
+            // floor, whose rule at the door is looser.
+            assert_eq!(floor(account, "/home/me/three/x"), 2);
+            assert_eq!(floor(account, "/home/me/work/x"), 3);
+        }
+    }
+
+    #[test]
+    fn the_stricter_rule_is_the_one_that_lets_less_through() {
+        use Access::{Allow, Ask, Deny};
+        for (a, b, strict) in [
+            (Allow, Deny, Deny),
+            (Deny, Allow, Deny),
+            (Ask, Allow, Ask),
+            (Allow, Ask, Ask),
+            (Allow, Allow, Allow),
+        ] {
+            assert_eq!(a.stricter(b), strict);
+        }
+    }
+
+    #[test]
+    fn a_past_session_stays_with_the_account_that_paid_for_it() {
+        let mut building = building(TWO_FLOORS);
+        let claude = home(Provider::Claude, ".claude");
+        let mut signins = Signins::default();
+        signins.note(&claude, Some("me@example.com".into()), 1000);
+        signins.note(&claude, Some("me@work.example".into()), 2000);
+        let floor = |when| {
+            building.floor_of_transcript(
+                Some(Provider::Claude),
+                Path::new("/home/me/.claude/projects/-code/a.jsonl"),
+                Some("/home/me/code/herdr"),
+                when,
+                &signins,
+            )
+        };
+        assert_eq!(floor(1500), 0);
+        assert_eq!(floor(2500), 1);
+        // Before anyone looked, the file's word for that folder stands.
+        assert_eq!(floor(10), 0);
+
+        building.note_signins(&signins);
+        assert_eq!(
+            building.harness("claude").expect("harness").label(),
+            "Claude Code · signed in as me@work.example, not me@example.com · Max"
+        );
+        signins.note(&claude, Some("me@example.com".into()), 3000);
+        building.note_signins(&signins);
+        assert_eq!(
+            building.harness("claude").expect("harness").label(),
+            "Claude Code · me@example.com · Max"
+        );
     }
 
     #[test]

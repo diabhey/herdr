@@ -3,6 +3,7 @@
 //! price doesn't cover are counted beside them and never as zero dollars.
 
 use super::income::Income;
+use crate::accounts::Signins;
 use crate::building::Building;
 use crate::sessions::spend::{Account, Prices, rate_model};
 use crate::sessions::team::short_model;
@@ -51,20 +52,32 @@ impl Period {
     }
 }
 
-/// A session's account and the floor its folder is on.
+/// A session's account and the floor with its subscription.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
     pub account: Account,
     pub floor: usize,
 }
 
-/// Put every account on its floor. Done once when the accounts or the
-/// building change, since finding a floor asks the file system.
-pub fn place(accounts: Vec<Account>, building: &Building) -> Vec<Placed> {
+/// Put every account on its floor. Done once when the accounts, the building
+/// or a sign-in change, since finding a floor asks the file system.
+pub fn place(accounts: Vec<Account>, building: &Building, signins: &Signins) -> Vec<Placed> {
     accounts
         .into_iter()
         .map(|account| Placed {
-            floor: building.floor_of(account.meta.cwd.as_deref()),
+            floor: building.floor_of_transcript(
+                // `claude work`: the harness, then its folder's name.
+                account
+                    .meta
+                    .harness
+                    .split(' ')
+                    .next()
+                    .and_then(sessions::Provider::from_agent),
+                &account.path,
+                account.meta.cwd.as_deref(),
+                account.meta.last,
+                signins,
+            ),
             account,
         })
         .collect()
@@ -547,6 +560,7 @@ monthly = 100
                 account("api", "/w/work/api", &[(2, "claude-opus-5-5", 1_000_000)]),
             ],
             building,
+            &Signins::default(),
         )
     }
 

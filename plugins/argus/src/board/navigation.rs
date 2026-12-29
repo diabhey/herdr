@@ -2,9 +2,10 @@
 use super::*;
 impl Board {
     /// What the office calls a session's desk: the pane's id here, and the
-    /// lane's own id on another machine, where pane ids repeat.
+    /// lane's own id on another machine, where pane ids repeat, and outside
+    /// herdr, where there is no pane.
     pub(super) fn desk_key(lane: &Lane) -> &str {
-        if lane.session.starts_with(MACHINE) {
+        if lane.session.starts_with(MACHINE) || lane.outside.is_some() {
             &lane.id
         } else {
             &lane.pane_id
@@ -82,9 +83,9 @@ impl Board {
             Some(Selected::Floor(floor)) => Some(Level::Floor(*floor)),
             Some(Selected::Knock(_) | Selected::ServerRoom) => Some(Level::ServerRoom),
             Some(Selected::Machine(id)) => self.machine_levels.get(id).copied().map(Level::Machine),
-            Some(Selected::Past(_)) => self
-                .selected_past()
-                .map(|session| Level::Floor(self.building.floor_of(session.cwd.as_deref()))),
+            Some(Selected::Past(_)) => self.selected_past().map(|session| {
+                Level::Floor(self.building.floor_of_session(session, &self.signins))
+            }),
             Some(Selected::Lane(_)) => self.selected_lane().and_then(|lane| self.level_of(lane)),
             None => None,
         }

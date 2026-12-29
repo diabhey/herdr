@@ -1,6 +1,6 @@
 # argus
 
-Open Argus in herdr to see which coding session needs you next. Each session has a desk. Its agents stand beside it. A floor groups folders that share an account or subscription.
+Open Argus in herdr to see which coding session needs you next. Each session has a desk. Its agents stand beside it. A floor is a subscription: the sessions on it run under its account.
 
 For example, the storefront session below has a question. Press `Enter` to answer it in its terminal. Use the office key to come back, then press `Tab` to see why the API session wants to run Docker.
 
@@ -27,7 +27,7 @@ Press `l` for the session card, checks, agents and door requests, including requ
 ## House rules
 
 1. **You manage sessions.** A session is one harness in one folder under one account, working on one task. It may start as many agents as it wants. They show beside its desk, and you steer the session, not them.
-2. **The folder decides the floor.** A floor is a set of folders and the subscriptions you use there. A floor can only start a harness it has a subscription for, so a work folder never opens under your personal account.
+2. **The subscription decides the floor.** A session sits on the floor that has the account it is signed in to. The folder decides where a new session starts. A floor can only start a harness it has a subscription for, so the office never starts a work folder under your personal account.
 3. **Sessions don't chat.** A session speaks up in three cases. It has a question for you, it is done, or it wants into the server room. Each one plays a sound and moves the session to the top. Nothing else does.
 4. **Done means it ran.** Next to "done" the list shows which checks the session ran since you last asked it for something, and how they came out. A session that edited files and ran nothing says so.
 5. **Sessions ask before changing infrastructure.** The server room covers the tools you list. A grant applies to the session across all those tools. Use a sandbox runner when the harness needs enforced limits.
@@ -155,7 +155,14 @@ id = "codex"
 id = "cursor"
 ```
 
-Floors run bottom to top, so the first one is the ground floor. A session is on the floor whose root is the deepest folder above it. A folder under no root lands on the first floor without roots, or on the ground floor when every floor has roots.
+Floors run bottom to top, so the first one is the ground floor. A session is on the floor that lists a harness with the account it is signed in to:
+
+1. Argus finds the folder the session keeps its sign-in in. That is `CLAUDE_CONFIG_DIR` or `CODEX_HOME` from the session's own environment, or else `~/.claude` or `~/.codex`.
+2. It reads the address signed in there and looks for a floor with a harness whose `account` is that address.
+3. When the address can't be read, as with Cursor, the floor is the one that lists a harness using the same folder.
+4. When several floors have the account, the floor of the session's folder wins if it is one of them. If it isn't, the only floor with that account for that harness does. In every other case the folder decides: the floor whose root is the deepest folder above it. A folder under no root lands on the first floor without roots, or on the ground floor when every floor has roots.
+
+So write the address you sign in with as `account`. If you sign in to another account, its sessions move to that account's floor within a few seconds. The floor's card, the launcher and `argus building` then say `signed in as … not …`. Argus reads only the address, keeps it in `signins.json` in the plugin's state directory, and sends it nowhere.
 
 The file can live somewhere else, such as a private dotfiles repo. Point the office at it:
 
@@ -181,12 +188,13 @@ If the file doesn't parse, the office says so and keeps running on the building 
 | `avatar` | top level | The name on the tag over your figure as it walks the office. Defaults to `you` |
 | `brands` | top level | Names to hang as signs in the lobby (the ground floor's wall) and the board room. A string, or `{ name = "example.com", color = "#ff5c8a" }` |
 | `id`, `name` | `[[floors]]` | The floor. Ids are lowercase letters, digits and dashes |
-| `roots` | `[[floors]]` | Folders that belong to the floor |
+| `roots` | `[[floors]]` | Folders whose new sessions start on the floor. They also decide between floors that share an account |
 | `harnesses` | `[[floors]]` | Harness ids the floor can start. Leave it out for all of them |
 | `done_sound`, `request_sound` | `[[floors]]` | Sounds for this floor |
 | `server_room` | `[[floors]]`, `[[personas]]` | `ask`, `allow` or `deny` for this floor or persona |
 | `kind` | `[[harnesses]]` | What herdr calls the agent. Defaults to the id |
-| `account`, `plan` | `[[harnesses]]` | Shown in the launcher. Never sent anywhere |
+| `account` | `[[harnesses]]` | The address you sign in with. It puts sessions on their floor and shows in the launcher. Never sent anywhere |
+| `plan` | `[[harnesses]]` | The plan's name, shown in the launcher |
 | `monthly` | `[[harnesses]]` | What the plan costs a month in USD. The board room adds these up |
 | `command` | `[[harnesses]]` | Program and arguments. Known kinds have a default |
 | `env` | `[[harnesses]]` | Environment that selects the account |
@@ -327,7 +335,17 @@ Enter opens a tab in the workspace that already works in that folder, or a new w
 
 Argus runs the harness's own program with the account's environment, through a small script that deletes itself as it starts. A shell function or alias called `claude` can't swap the account. For Claude Code without a `CLAUDE_CONFIG_DIR` of its own, argus unsets one inherited from the shell.
 
-Sessions you start by hand show up in the office too, on the floor their folder is on.
+Sessions you start by hand show up in the office too, on the floor with their subscription.
+
+### Sessions outside herdr
+
+A Claude Code or Codex session you start in any other terminal has a desk too, within a few seconds: in a Ghostty tab, in VS Code's terminal, over an ssh login to this machine. The note under its desk says where it is, such as `─ idle · in Ghostty`. The list, the transcript, its agents, its checks and what it spent work as for any other session.
+
+You can't steer it from here, because its keys are in its own terminal. `Enter`, `m` and `d` say where it is, and its question shows on the card without buttons. To move a Claude Code session into herdr, end it there and run the `claude --resume` line its card gives you, in a pane in the same folder.
+
+- **Claude Code** keeps a file per running session in its config folder, and argus reads the state there. Argus looks in `~/.claude`, each `~/.claude-<name>`, and any other folder a running `claude` was started with. Transcripts are read from the first two only, so a session in any other folder has a desk without its last question and reply.
+- **Codex** keeps no such file. Argus looks for `codex` programs with a terminal and takes the state from the newest transcript in the folder. A question on its screen can't be seen, so it shows as working. Two Codex sessions in one folder show the same state.
+- **What isn't there.** Sessions started with another `HOME` than the office's, other harnesses, one-shot runs such as `codex exec`, and the desktop apps. No sound plays for a session outside herdr, and its commands don't come to the server-room door. On WSL these sessions aren't looked for, because reading another program's environment can hang there.
 
 ### Personas
 
@@ -395,7 +413,7 @@ wait_seconds = 90
 tools = ["docker", "docker-compose", "podman", "nerdctl", "kubectl", "terraform", "aws", "az", "gcloud"]
 ```
 
-A floor or a persona can set its own `server_room`. To try the door before you enforce it, start with `access = "allow"`. Everything runs, and the log shows what would have had to ask.
+A floor or a persona can set its own `server_room`. The floor is the one the session's desk is on, so its subscription picks the rule. When the session works in a folder of another floor and that floor's rule is stricter, the stricter one holds. To try the door before you enforce it, start with `access = "allow"`. Everything runs, and the log shows what would have had to ask.
 
 ```sh
 argus gate                 # who is waiting, who is inside, who was refused
@@ -431,7 +449,7 @@ request_sound = "~/sounds/work-ask.mp3"
 done = "~/sounds/done.mp3"
 ```
 
-Argus plays them from its event hook, so they work while the office is shut. It stays quiet for the pane you are looking at. A session over ssh is on no floor, so it plays the `[sounds]` ones. herdr's own sounds still play, so to hear only the floors', set `enabled = false` under `[ui.sound]`.
+Argus plays them from its event hook, so they work while the office is shut. It stays quiet for the pane you are looking at. The floor is the one the session's desk is on. A session over ssh is on no floor, so it plays the `[sounds]` ones. herdr's own sounds still play, so to hear only the floors', set `enabled = false` under `[ui.sound]`.
 
 ### Transcripts
 
@@ -584,6 +602,8 @@ output = 15.00
 
 A price for a model that is on the list replaces the listed one. The building file has no key for the long-prompt rates, so the listed ones stay. So do the listed fast rates when you leave `fast_input` and `fast_output` out.
 
+A session's dollars are on the floor whose account was signed in when it last wrote. Argus records sign-ins from 0.15 on. For anything older, the `account` in the building file decides.
+
 Argus keeps 365 days of usage by session in `spend.json`. A new price applies to the stored counts. On upgrade, Argus checks existing Codex transcripts for service tiers again. Older Claude totals stay in the ledger. A ledger from before 0.8 kept 62 days. On its first pass, 0.8 reads the Claude transcripts still on disk again and adds the older replies back, each once. Only newly read replies contribute search counts.
 
 `argus spend` prints the same numbers in a shell:
@@ -648,6 +668,8 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/cli.rs` | Command parsing and shell reports |
 | `src/app.rs` | Input, screen changes and terminal setup |
 | `src/pollers.rs` | Background updates from herdr, saved machines, transcripts and the spend ledger |
+| `src/accounts.rs` | Which sign-in folder a session uses, who is signed in there, and since when |
+| `src/outside.rs`, `src/process.rs` | Sessions in terminals herdr doesn't have, and what the system says about running programs |
 | `src/reviews.rs` | Review teams at work: which reviewers have reported, when the lead starts, and where the merged report is kept |
 | `src/building/` | The building file. `mod.rs` reads and checks it and follows it as it changes, `defaults.rs` is the built-in building, personas and review team, `launch.rs` writes the script a new session runs |
 | `src/office/` | The building's picture. `mod.rs` stacks the floors and records click targets, `floor.rs` is a floor's plan, `paint.rs` draws a floor, `basement.rs` the server-room strip, `boardroom.rs` the board room on top of the building and at full size, `launch.rs` the new-session dialog, `canvas.rs` the half-block canvas |
@@ -659,7 +681,7 @@ Most of the house rules follow what Anthropic's developers wrote up on [claude.d
 | `src/workspace.rs` | The Docker workspace and its forms |
 | `src/docker/` | Inventory, actions, network map. `stats.rs` samples usage for the graphs, `logs.rs` holds the log options, `menus.rs` the prune and bulk menus, `custom.rs` reads `commands.toml`. Ported from LazyDocker, see `LAZYDOCKER-LICENSE` |
 
-Argus polls herdr once a second on its own thread. That thread also asks herdr for each session's foreground job, when the session shows up and every third poll after, to tell a session over ssh from a local one. A look takes about 4 ms. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds and reads what they gained into the spend ledger. A scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. A fourth reads which agents each live session has started, every two seconds, by listing the folder beside its transcript. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes.
+Argus polls herdr once a second on its own thread. That thread also asks herdr for each session's foreground job, when the session shows up and every third poll after, to tell a session over ssh from a local one. A look takes about 4 ms. Every third poll it also lists this machine's programs with `ps` to find sessions outside herdr, which takes about 40 ms, and every fifth it reads who is signed in. Each saved SSH machine gets a thread too, polling every three seconds, so a slow link only delays that machine. Another thread looks for new transcripts every five seconds and reads what they gained into the spend ledger. A scan stats every file and rereads only the ones that grew, which takes about 4 ms for 300 sessions once the first scan is done. A fourth reads which agents each live session has started, every two seconds, by listing the folder beside its transcript. The open transcript has a reader thread of its own that parses only appended lines, so a busy session costs what it writes.
 
 Pane ids repeat across herdr servers, so the list and the door key every pane by its server socket as well as its id. Herdr reuses a pane id after its pane closes, so a pane that closes gives up its place at the door, and a session that later gets the same id starts with a clean slate.
 

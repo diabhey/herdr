@@ -1,16 +1,18 @@
 //! Keep subprocesses and transcript reads off the UI thread.
 
+use crate::accounts::{self, Home, Signins};
 use crate::board::Feed;
 use crate::board::host::{self as herdr, Agent, Labels, Machine};
 use crate::board::journal::Journal;
 use crate::board::trace::TraceUpdate;
+use crate::outside::{self, Inside};
 use crate::sessions::parse::Reader;
 use crate::sessions::spend::{Account, Ledger, Prices};
 use crate::sessions::team::Team;
 use crate::sessions::{self, Catalog, Session};
 use crate::{Begun, now};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -140,25 +142,60 @@ pub(super) fn spawn_remote_poller(id: String, stop: Arc<AtomicBool>, updates: Se
 /// Polls between looks at what a pane runs. A look costs a subprocess.
 const LOOK_EVERY: u32 = 3;
 
+/// Polls between looks for sessions outside herdr. A look lists every program
+/// on the machine, which takes about 40 ms.
+const OUTSIDE_EVERY: u32 = 3;
+/// Polls between looks at who is signed in.
+const SIGNIN_EVERY: u32 = 5;
+
+/// What a look at a session's pane says about where it runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Look {
+    /// The process in front.
+    leader: Option<u32>,
+    /// The host its job is an ssh connection to.
+    ssh: Option<String>,
+    /// The sign-in folder it was started with.
+    home: Option<Home>,
+    /// Whether the harness itself said so.
+    home_is_sure: bool,
+}
+
+/// Look at an agent's pane.
+fn look(agent: &Agent, user: &Path) -> anyhow::Result<Look> {
+    let job = herdr::job(&agent.target.pane_id)?;
+    // Over ssh the sign-in is on the far side.
+    let home = match (&job.ssh, crate::board::provider_of(agent)) {
+        (None, Some(provider)) => job.home(provider, user),
+        _ => None,
+    };
+    let home_is_sure = home.as_ref().is_some_and(|(_, sure)| *sure);
+    Ok(Look {
+        leader: Some(job.leader),
+        ssh: job.ssh,
+        home: home.map(|(home, _)| home),
+        home_is_sure,
+    })
+}
+
 /// Which sessions run on another machine, over ssh: the ones in a pane whose
 /// foreground job is ssh. What a pane runs can change while herdr goes on
 /// listing a session there, as when one session ends and the next starts
 /// over ssh right after it, so each pane is looked at again every few polls.
 #[derive(Default)]
 struct Links {
-    /// By terminal: the poll it was last looked at, and the host its job
-    /// was an ssh connection to then.
-    seen: HashMap<String, (u32, Option<String>)>,
+    /// By terminal: the poll it was last looked at, and what was seen.
+    seen: HashMap<String, (u32, Look)>,
 }
 
 impl Links {
-    /// Say of each agent whether it is over ssh. `look` reads a pane's
-    /// foreground job from herdr.
+    /// Say of each agent whether it is over ssh, and which sign-in it runs
+    /// on. `look` reads its pane's foreground job from herdr.
     fn mark(
         &mut self,
         agents: &mut [Agent],
         tick: u32,
-        look: impl Fn(&str) -> anyhow::Result<Option<String>>,
+        look: impl Fn(&Agent) -> anyhow::Result<Look>,
     ) {
         self.seen.retain(|terminal, _| {
             agents
@@ -168,26 +205,49 @@ impl Links {
         for agent in agents {
             let terminal = &agent.target.terminal_id;
             let known = self.seen.get(terminal).cloned();
-            agent.ssh = match known {
-                Some((looked, host)) if tick.wrapping_sub(looked) < LOOK_EVERY => host,
-                _ => match look(&agent.target.pane_id) {
-                    Ok(host) => {
-                        self.seen.insert(terminal.clone(), (tick, host.clone()));
-                        host
+            let seen = match known {
+                Some((looked, seen)) if tick.wrapping_sub(looked) < LOOK_EVERY => seen,
+                _ => match look(agent) {
+                    Ok(seen) => {
+                        self.seen.insert(terminal.clone(), (tick, seen.clone()));
+                        seen
                     }
                     // herdr didn't say. Go by the last look, and look again
                     // at the next poll.
-                    Err(_) => known.and_then(|(_, host)| host),
+                    Err(_) => known.map(|(_, seen)| seen).unwrap_or_default(),
                 },
             };
+            agent.ssh = seen.ssh;
+            agent.home = seen.home;
+            agent.home_is_sure = seen.home_is_sure;
         }
+    }
+
+    /// The process in front in each pane with a session.
+    fn leaders(&self) -> HashSet<u32> {
+        self.seen
+            .values()
+            .filter_map(|(_, seen)| seen.leader)
+            .collect()
     }
 }
 
-pub(super) fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Update>) {
+/// Polls herdr, and this machine for what herdr can't say: the sessions in
+/// other terminals, and who is signed in where. `keeps` says whether this
+/// argus is the one that writes the sign-ins to disk.
+pub(super) fn spawn_herdr_poller(
+    journal: Option<Journal>,
+    state_dir: PathBuf,
+    keeps: Arc<AtomicBool>,
+    updates: Sender<Update>,
+) {
     std::thread::spawn(move || {
         let mut tick = 0u32;
         let mut links = Links::default();
+        let user = accounts::user();
+        let socket = herdr::server_socket().unwrap_or_default();
+        let mut signins = Signins::load(&state_dir);
+        let (mut sent, mut unsaved) = (false, false);
         loop {
             let mut feed = Feed {
                 transitions: journal.as_ref().map(Journal::load).unwrap_or_default(),
@@ -195,13 +255,43 @@ pub(super) fn spawn_herdr_poller(journal: Option<Journal>, updates: Sender<Updat
             };
             match herdr::agents(None) {
                 Ok(mut agents) => {
-                    links.mark(&mut agents, tick, herdr::ssh_host);
+                    links.mark(&mut agents, tick, |agent| look(agent, &user));
+                    // Without herdr's own list a session in a pane could be
+                    // taken for one outside.
+                    if tick.is_multiple_of(OUTSIDE_EVERY) {
+                        let inside = Inside::new(&socket, &agents, links.leaders());
+                        feed.outside = outside::sessions(&user, inside);
+                    }
                     feed.agents = Some(agents);
                 }
                 Err(err) => feed.error = Some(format!("{err:#}")),
             }
             if tick.is_multiple_of(LABEL_EVERY) {
                 feed.labels = herdr::labels(None).ok();
+            }
+            let mut homes: Vec<Home> = feed
+                .agents
+                .iter()
+                .chain(&feed.outside)
+                .flatten()
+                .filter_map(|agent| agent.home.clone())
+                .collect();
+            if tick.is_multiple_of(SIGNIN_EVERY) {
+                homes.extend(accounts::usual_homes(&user));
+            } else {
+                // One not seen before can't wait: it places a session.
+                homes.retain(|home| !signins.knows(home));
+            }
+            homes.sort();
+            homes.dedup();
+            let changed = signins.look(&homes, &user, now());
+            unsaved |= changed;
+            if changed || !sent {
+                feed.signins = Some(signins.clone());
+                sent = true;
+            }
+            if unsaved && keeps.load(Ordering::Relaxed) {
+                unsaved = signins.save(&state_dir).is_err();
             }
             tick = tick.wrapping_add(1);
             if updates.send(Update::Herdr(feed)).is_err() {
@@ -353,6 +443,9 @@ mod tests {
             title: None,
             cwd: None,
             ssh: None,
+            home: None,
+            home_is_sure: false,
+            outside: None,
         }
     }
 
@@ -372,14 +465,59 @@ mod tests {
             .iter()
             .map(|(pane, terminal)| agent(pane, terminal))
             .collect();
-        links.mark(&mut agents, tick, |pane| {
+        links.mark(&mut agents, tick, |agent| {
+            let pane = agent.target.pane_id.as_str();
             looked.borrow_mut().push(pane.to_owned());
             match jobs.borrow().get(pane).copied() {
-                Some(Ok(host)) => Ok(host.map(str::to_owned)),
+                Some(Ok(host)) => Ok(Look {
+                    ssh: host.map(str::to_owned),
+                    ..Look::default()
+                }),
                 _ => anyhow::bail!("herdr did not answer"),
             }
         });
         agents.into_iter().map(|agent| agent.ssh).collect()
+    }
+
+    /// Draws the office's list from what really runs on this machine. It only
+    /// reads, and needs no pane of its own.
+    #[test]
+    #[ignore = "prints this machine's own sessions for a check by eye"]
+    fn print_this_machine() {
+        let user = accounts::user();
+        let (building, _) = crate::building::load(&crate::paths::config_dir());
+        let socket = herdr::server_socket().unwrap_or_default();
+        let mut agents = herdr::agents(None).expect("herdr answers");
+        let mut links = Links::default();
+        links.mark(&mut agents, 0, |agent| look(agent, &user));
+        let inside = Inside::new(&socket, &agents, links.leaders());
+        let outside = outside::sessions(&user, inside);
+        let mut signins = Signins::default();
+        signins.look(&accounts::usual_homes(&user), &user, now());
+        let mut board = crate::board::Board::new(true, socket, building);
+        board.set_catalog(Catalog::new(user).scan(now() - 7 * 86_400));
+        board.ingest(
+            Feed {
+                agents: Some(agents),
+                outside,
+                signins: Some(signins),
+                labels: herdr::labels(None).ok(),
+                ..Feed::default()
+            },
+            now(),
+        );
+        for desk in board.occupants() {
+            println!(
+                "{:?}  {:<8} {:<24} {}",
+                desk.level,
+                desk.kind,
+                desk.name,
+                desk.note()
+            );
+        }
+        for harness in &board.building.harnesses {
+            println!("{}", harness.label());
+        }
     }
 
     #[test]

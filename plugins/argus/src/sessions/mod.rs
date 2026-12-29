@@ -30,6 +30,15 @@ impl Provider {
         }
     }
 
+    /// The program you type to start it.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor-agent",
+        }
+    }
+
     /// The provider behind a herdr agent name, when argus can read its transcripts.
     pub fn from_agent(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
@@ -65,6 +74,9 @@ pub struct Session {
     /// The Claude config folder it came from: empty for `~/.claude`, `work`
     /// for `~/.claude-work`.
     pub profile: String,
+    /// Whether its last turn is still open, for a harness that writes down
+    /// when a turn starts and ends. Codex does.
+    pub at_work: Option<bool>,
     /// What the session ran to back up its work since the last ask.
     pub evidence: evidence::Evidence,
 }
@@ -424,6 +436,7 @@ mod tests {
             project: cursor_key(cwd),
             size: 0,
             profile: String::new(),
+            at_work: None,
             evidence: Default::default(),
         }
     }

@@ -191,6 +191,9 @@ fn board(building: &Building) -> Board {
             title: None,
             cwd: Some(demo.folder.into()),
             ssh: None,
+            home: None,
+            home_is_sure: false,
+            outside: None,
         })
         .collect();
     let labels = Labels {
@@ -214,6 +217,7 @@ fn board(building: &Building) -> Board {
             project: crate::sessions::cursor_key(demo.folder),
             size: 0,
             profile: String::new(),
+            at_work: None,
             evidence: if demo.workspace == "site" {
                 Evidence {
                     edits: 4,
@@ -387,7 +391,7 @@ fn books(building: &Building) -> Vec<Placed> {
             account
         })
         .collect();
-    report::place(accounts, building)
+    report::place(accounts, building, &Default::default())
 }
 
 fn write_boardroom(out: &Path) -> anyhow::Result<()> {
@@ -446,6 +450,9 @@ fn add_machines(board: &mut Board) {
         title: None,
         cwd: Some("/demo/work/assets".into()),
         ssh: None,
+        home: None,
+        home_is_sure: false,
+        outside: None,
     };
     board.ingest_remote("render", Ok((vec![agent], None)), NOW);
     board.ingest_remote("archive", Err("offline".into()), NOW);

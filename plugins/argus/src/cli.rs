@@ -1,4 +1,6 @@
 use super::*;
+use accounts::Signins;
+
 const HELP: &str = "argus, the office: every session on every floor, the server room and the board room
 
   argus [office]                 Open the building. Press l for the session list
@@ -267,7 +269,8 @@ fn print_spend(period: Period) -> anyhow::Result<()> {
         std::fs::create_dir_all(&state_dir)?;
         ledger.save();
     }
-    let placed = report::place(ledger.accounts(), &building);
+    let signins = Signins::current(&state_dir, now());
+    let placed = report::place(ledger.accounts(), &building, &signins);
     let unread: Vec<(usize, i64)> = sessions
         .iter()
         .filter(|session| {
@@ -276,7 +279,12 @@ fn print_spend(period: Period) -> anyhow::Result<()> {
                     .iter()
                     .any(|entry| entry.account.path == session.path)
         })
-        .map(|session| (building.floor_of(session.cwd.as_deref()), session.modified))
+        .map(|session| {
+            (
+                building.floor_of_session(session, &signins),
+                session.modified,
+            )
+        })
         .collect();
     let prices = Prices::with(&building.prices);
     let income = boardroom::income::load(&config_dir);
@@ -410,7 +418,8 @@ fn print_digest(id: &str) -> anyhow::Result<()> {
 }
 
 fn print_building() -> anyhow::Result<()> {
-    let (building, trouble) = building::load(&paths::config_dir());
+    let (mut building, trouble) = building::load(&paths::config_dir());
+    building.note_signins(&Signins::current(&paths::state_dir(), now()));
     print!("{}", building::describe(&building));
     if let Some(trouble) = trouble {
         anyhow::bail!("{trouble}\nThe building above is the built-in one.");
@@ -678,8 +687,17 @@ fn hook() -> anyhow::Result<()> {
             }
             // Over ssh the session is on no floor here: the pane's folder
             // is this machine's and says nothing about it.
-            let far = matches!(herdr::ssh_host(&pane.pane_id), Ok(Some(_)));
-            let floor = building.floor_of(pane.cwd.as_deref());
+            let job = herdr::job(&pane.pane_id).ok();
+            let far = job.as_ref().is_some_and(|job| job.ssh.is_some());
+            let user = accounts::user();
+            let home = data["agent"]
+                .as_str()
+                .and_then(sessions::Provider::from_agent)
+                .zip(job)
+                .and_then(|(provider, job)| job.home(provider, &user))
+                .map(|(home, _)| home);
+            let account = home.as_ref().and_then(|home| home.signed_in(&user));
+            let floor = building.floor_for(home.as_ref(), account.as_deref(), pane.cwd.as_deref());
             let sound = match (status == "done", far) {
                 (done, true) => building.sound_off_floor(done),
                 (true, false) => building.done_sound(floor),

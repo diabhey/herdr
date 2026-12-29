@@ -51,6 +51,9 @@ pub struct Item {
     /// Whether keys and text can be sent from here: not to a session in a
     /// saved machine's own herdr.
     pub local: bool,
+    /// The terminal it is in, when that is not in herdr: nothing here can
+    /// read its screen or go to it.
+    pub outside: Option<String>,
     pub name: String,
     /// The harness, then the floor or the machine.
     pub place: String,
@@ -399,7 +402,7 @@ impl Board {
             };
             let began = lane.segments.last().map_or(0, |segment| segment.start);
             let target = self.agent_of(lane).map(|agent| agent.target.clone());
-            let local = !lane.session.starts_with(MACHINE);
+            let local = !lane.session.starts_with(MACHINE) && lane.outside.is_none();
             let (key, waited, ask) = match self.standing(lane) {
                 Standing::Asking(request) => (
                     format!("door {} {}", lane.id, request.at),
@@ -448,6 +451,7 @@ impl Board {
                 lane: Some(lane.id.clone()),
                 target,
                 local,
+                outside: lane.outside.clone(),
                 name: lane.desk_name(),
                 place: self.place_of(lane),
                 waited,
@@ -465,6 +469,7 @@ impl Board {
                 lane: None,
                 target: None,
                 local: true,
+                outside: None,
                 name: folder,
                 place: request.tool.clone(),
                 waited: (self.now - request.at).max(0),
@@ -709,6 +714,10 @@ impl Board {
                 } else {
                     Answer::Refuse { socket, pane }
                 });
+            }
+            Act::Open if item.outside.is_some() => {
+                self.tray_select();
+                return self.open();
             }
             Act::Open => {
                 if let Some(target) = item.target {

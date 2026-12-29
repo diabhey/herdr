@@ -762,6 +762,7 @@ mod tests {
             project: String::new(),
             size: 0,
             profile: String::new(),
+            at_work: None,
             evidence: Default::default(),
         };
         let mut reader = Reader::new(session);

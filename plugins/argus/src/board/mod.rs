@@ -16,6 +16,7 @@ mod tray_view;
 mod view;
 pub use view::STRIP_ROWS;
 
+use crate::accounts::{Home, Signins};
 use crate::boardroom::report::Summary;
 use crate::building::Building;
 use crate::gate::{self, Standing};
@@ -51,6 +52,23 @@ fn machine_session(id: &str) -> String {
 /// Level key prefix for a host reached over ssh that is no saved machine:
 /// `ssh:<host>`.
 const SSH: &str = "ssh:";
+
+/// Session key for sessions in terminals herdr doesn't have. It sorts after
+/// every pane's id, so their desks come last on a floor and the others stay
+/// where they are.
+const OUTSIDE: &str = "~outside";
+/// A Codex turn that is open and has written nothing for this long was cut
+/// off, not at work.
+const TURN_LOST: i64 = 15 * 60;
+
+/// Sessions running outside herdr. No hook journals them, so their history
+/// is what this board saw while open.
+#[derive(Default)]
+struct Outside {
+    agents: Vec<Agent>,
+    observed: HashMap<String, Observed>,
+    memory: Vec<Transition>,
+}
 
 /// Sessions on a saved SSH machine. No hook journals them here, so their
 /// history is what this board saw while open.
@@ -142,6 +160,10 @@ pub struct Feed {
     pub labels: Option<Labels>,
     pub transitions: Vec<Transition>,
     pub error: Option<String>,
+    /// The sessions outside herdr. None: not looked at this time.
+    pub outside: Option<Vec<Agent>>,
+    /// Who is signed in where, when that changed.
+    pub signins: Option<Signins>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +188,11 @@ pub struct Lane {
     /// it. The pane is here. The folder, the transcript and the spend are
     /// there.
     pub ssh: Option<String>,
+    /// The terminal it is in, when that is not in herdr. It can be seen here
+    /// and not steered.
+    pub outside: Option<String>,
+    /// The account it is signed in to, when that can be told.
+    pub account: Option<String>,
     /// The floor it is on. None on another machine, or once the pane closed.
     pub floor: Option<usize>,
     /// The level under the server room it is on when it runs on another
@@ -284,6 +311,8 @@ pub fn build_lanes(
             cwd: agent.cwd.clone(),
             kind: agent.target.agent.clone().or_else(|| agent.agent.clone()),
             ssh: agent.ssh.clone(),
+            outside: agent.outside.clone(),
+            account: None,
             floor: None,
             under: None,
             live: Some(agent.status),
@@ -324,6 +353,8 @@ pub fn build_lanes(
             cwd: None,
             kind: None,
             ssh: None,
+            outside: None,
+            account: None,
             floor: None,
             under: None,
             live: None,
@@ -566,6 +597,10 @@ pub struct Board {
     pub notice: Option<String>,
     /// Saved SSH machines by profile id.
     remotes: BTreeMap<String, Remote>,
+    /// Sessions in terminals herdr doesn't have.
+    outside: Outside,
+    /// Who is signed in where.
+    signins: Signins,
     show_closed: bool,
     /// Whether past sessions and the transcript show. Off by default: the
     /// board is the live sessions.
@@ -627,6 +662,8 @@ impl Board {
             recording,
             notice: None,
             remotes: BTreeMap::new(),
+            outside: Outside::default(),
+            signins: Signins::default(),
             show_closed: false,
             sessions: SessionsView::Hidden,
             show_keys: false,
@@ -651,7 +688,15 @@ impl Board {
         now - MEMORY
     }
 
-    pub fn ingest(&mut self, feed: Feed, now: i64) {
+    pub fn ingest(&mut self, mut feed: Feed, now: i64) {
+        if let Some(signins) = feed.signins.take() {
+            self.building.note_signins(&signins);
+            self.signins = signins;
+        }
+        if let Some(agents) = feed.outside.take() {
+            self.outside.agents = agents;
+        }
+        self.observe_outside(now);
         if let Some(agents) = &feed.agents {
             observe(
                 agents,
@@ -674,11 +719,64 @@ impl Board {
         self.tick(now);
     }
 
+    /// Take in what the sessions outside herdr are doing. Claude Code says so
+    /// itself. A Codex session's transcript does.
+    fn observe_outside(&mut self, now: i64) {
+        for agent in &mut self.outside.agents {
+            if agent.home.as_ref().map(|home| home.provider) != Some(Provider::Codex) {
+                continue;
+            }
+            let session =
+                sessions::locate(&self.catalog, Provider::Codex, None, agent.cwd.as_deref());
+            let at_work = session.is_some_and(|session| {
+                session.at_work == Some(true) && now - session.modified < TURN_LOST
+            });
+            agent.status = if at_work {
+                Status::Working
+            } else {
+                Status::Idle
+            };
+        }
+        observe(
+            &self.outside.agents,
+            OUTSIDE,
+            &mut self.outside.observed,
+            &mut self.outside.memory,
+            now,
+        );
+        model::prune(&mut self.outside.memory, Self::cutoff(now));
+    }
+
+    pub fn signins(&self) -> &Signins {
+        &self.signins
+    }
+
+    /// The sign-in folder a live session runs on: the one its harness was
+    /// started with, else the one its own transcript is in, when the session
+    /// said which that is. Accounts can share a folder of transcripts, so the
+    /// transcript comes second.
+    fn home_of(&self, lane: &Lane) -> Option<Home> {
+        let agent = self.agent_of(lane)?;
+        if agent.home_is_sure {
+            return agent.home.clone();
+        }
+        provider_of(agent)
+            .zip(reported(agent))
+            .and_then(|(provider, id)| {
+                self.catalog
+                    .iter()
+                    .find(|session| session.provider == provider && session.id == id)
+                    .and_then(|session| Home::of_transcript(provider, &session.path))
+            })
+            .or_else(|| agent.home.clone())
+    }
+
     /// A new building: floors may have moved, so the zoom and a floor
     /// selection start over.
     pub fn set_building(&mut self, building: Building, trouble: Option<String>) {
         let floors = building.floors.len();
         self.building = building;
+        self.building.note_signins(&self.signins);
         self.building_trouble = trouble;
         if self.zoom.is_some_and(|floor| floor >= floors) {
             self.zoom = None;
@@ -799,7 +897,7 @@ impl Board {
             })
             .map(|session| {
                 (
-                    self.building.floor_of(session.cwd.as_deref()),
+                    self.building.floor_of_session(session, &self.signins),
                     session.modified,
                 )
             })
@@ -882,7 +980,7 @@ impl Board {
         // The door keeps its book by pane, so a pane that runs ssh has a
         // standing like any other pane here: something on this machine asked
         // from it, or was let in before the connection was made.
-        if lane.live.is_none() || lane.session.starts_with(MACHINE) {
+        if lane.live.is_none() || lane.session.starts_with(MACHINE) || lane.outside.is_some() {
             return Standing::None;
         }
         self.door.standing(&lane.session, &lane.pane_id)
@@ -920,6 +1018,15 @@ impl Board {
                 from,
             ));
         }
+        lanes.extend(build_lanes(
+            &self.outside.memory,
+            Some(&self.outside.agents),
+            OUTSIDE,
+            &self.outside.observed,
+            &Labels::default(),
+            now,
+            from,
+        ));
         lanes.retain(|lane| lane.live.is_some() || self.show_closed);
         for lane in &mut lanes {
             if let Some(id) = lane.session.strip_prefix(MACHINE) {
@@ -930,7 +1037,16 @@ impl Board {
                     // Over ssh the pane's folder is this machine's, and no
                     // floor of this building is where the session works.
                     Some(host) => lane.under = Some(self.level_key(host)),
-                    None => lane.floor = Some(self.building.floor_of(lane.cwd.as_deref())),
+                    None => {
+                        let home = self.home_of(lane);
+                        let account = home.as_ref().and_then(|home| self.signins.now(home));
+                        lane.floor = Some(self.building.floor_for(
+                            home.as_ref(),
+                            account,
+                            lane.cwd.as_deref(),
+                        ));
+                        lane.account = account.map(str::to_owned);
+                    }
                 }
             }
         }
@@ -1107,8 +1223,9 @@ impl Board {
             .filter(|(_, session)| session.modified >= since && !linked.contains(&session.path))
             // With a floor open, its own past sessions.
             .filter(|(_, session)| {
-                self.zoom
-                    .is_none_or(|floor| self.building.floor_of(session.cwd.as_deref()) == floor)
+                self.zoom.is_none_or(|floor| {
+                    self.building.floor_of_session(session, &self.signins) == floor
+                })
             })
             .take(max)
             .map(|(index, _)| Entry::Past(index))
@@ -1204,6 +1321,7 @@ impl Board {
         lane.live?;
         let agents = match lane.session.strip_prefix(MACHINE) {
             Some(id) => self.remotes.get(id)?.agents.as_ref()?,
+            None if lane.outside.is_some() => &self.outside.agents,
             None => self.feed.agents.as_ref()?,
         };
         agents
@@ -1323,13 +1441,39 @@ impl Board {
         }
         let agent = self.agent_of(lane)?;
         let provider = provider_of(agent)?;
-        let reported = agent
-            .target
-            .agent_session
-            .as_ref()
-            .filter(|value| value["kind"] == "id")
-            .and_then(|value| value["value"].as_str());
-        sessions::locate(&self.catalog, provider, reported, agent.cwd.as_deref())
+        let id = reported(agent);
+        // Its own file says which it is, for certain. Another one from the
+        // same folder is another session.
+        if lane.outside.is_some() && id.is_some() {
+            return self
+                .catalog
+                .iter()
+                .find(|session| session.provider == provider && Some(session.id.as_str()) == id);
+        }
+        sessions::locate(&self.catalog, provider, id, agent.cwd.as_deref())
+    }
+
+    /// The command that goes on with a session outside herdr in a pane.
+    /// Claude Code finds it by its id, in the config folder it was kept in.
+    /// In parts that each fit the narrow list beside the building.
+    fn resume_command(&self, lane: &Lane) -> Vec<String> {
+        let id = self.agent_of(lane).and_then(reported);
+        let (Some(id), Some(home), Some(_)) = (id, self.home_of(lane), &lane.outside) else {
+            return Vec::new();
+        };
+        if home.provider != Provider::Claude {
+            return Vec::new();
+        }
+        let resume = format!("claude --resume {id}");
+        if home == Home::usual(Provider::Claude, &crate::accounts::user()) {
+            return vec![resume];
+        }
+        // `command` skips a shell function that picks the account itself.
+        let dir = sessions::tilde(&home.dir.display().to_string());
+        vec![
+            format!("CLAUDE_CONFIG_DIR={dir} \\"),
+            format!("command {resume}"),
+        ]
     }
 
     /// The agents a lane's session has started.
@@ -1389,6 +1533,10 @@ impl Board {
         if lane.session.starts_with(MACHINE) {
             self.notice =
                 Some("Messages go to sessions on this machine. Enter attaches to this one.".into());
+            return;
+        }
+        if let Some(why) = out_of_reach(lane) {
+            self.notice = Some(why);
             return;
         }
         let Some(agent) = self.agent_of(lane) else {
@@ -1469,6 +1617,7 @@ impl Board {
                     evidence: session
                         .map(|session| session.evidence.clone())
                         .unwrap_or_default(),
+                    outside: lane.outside.clone(),
                 })
             })
             .collect()
@@ -1524,12 +1673,7 @@ impl Board {
             return None;
         }
         let session = provider_of(agent).and_then(|provider| {
-            let id = agent
-                .target
-                .agent_session
-                .as_ref()
-                .filter(|value| value["kind"] == "id")
-                .and_then(|value| value["value"].as_str())?;
+            let id = reported(agent)?;
             self.catalog
                 .iter()
                 .find(|session| session.provider == provider && session.id == id)
@@ -1575,6 +1719,10 @@ impl Board {
             if key == 'd' {
                 self.pending = Some(Pending::Trash(session));
             }
+            return Outcome::Stay;
+        }
+        if let Some(why) = self.selected_lane().and_then(out_of_reach) {
+            self.notice = Some(why);
             return Outcome::Stay;
         }
         let Some(agent) = self.selected_agent() else {
@@ -1717,6 +1865,10 @@ impl Board {
 
     /// Enter: inspect a live session, or open a floor.
     fn open(&mut self) -> Outcome {
+        if let Some(why) = self.selected_lane().and_then(out_of_reach) {
+            self.notice = Some(why);
+            return Outcome::Stay;
+        }
         if let Some(agent) = self.selected_agent() {
             return Outcome::Jump(agent.target.clone());
         }
@@ -2020,14 +2172,34 @@ impl Board {
     }
 }
 
+/// The session id an agent was reported with.
+fn reported(agent: &Agent) -> Option<&str> {
+    agent
+        .target
+        .agent_session
+        .as_ref()
+        .filter(|value| value["kind"] == "id")
+        .and_then(|value| value["value"].as_str())
+}
+
 /// The transcript format behind a herdr agent, by its detected kind first.
-fn provider_of(agent: &Agent) -> Option<Provider> {
+pub fn provider_of(agent: &Agent) -> Option<Provider> {
     agent
         .target
         .agent
         .as_deref()
         .and_then(Provider::from_agent)
         .or_else(|| agent.agent.as_deref().and_then(Provider::from_agent))
+}
+
+/// Why a session can't be steered from here, for one outside herdr.
+fn out_of_reach(lane: &Lane) -> Option<String> {
+    lane.outside.as_ref().map(|terminal| {
+        format!(
+            "{} is in {terminal}, outside herdr. Go to it there.",
+            lane.desk_name()
+        )
+    })
 }
 
 /// Terminal titles carry spinners and status glyphs before the words.

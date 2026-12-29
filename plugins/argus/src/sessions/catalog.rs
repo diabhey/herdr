@@ -170,6 +170,7 @@ fn summarise(
     let mut last_prompt = None;
     let mut last_reply = None;
     let mut evidence = Evidence::default();
+    let mut at_work = None;
     // Long tool output can bury the last prompt, so look further back until
     // one turns up. The title only needs the first, nearest window.
     for (step, window) in PROMPT_WINDOWS.into_iter().enumerate() {
@@ -181,6 +182,9 @@ fn summarise(
         evidence = Evidence::default();
         last_reply = None;
         for line in lines(path, len.saturating_sub(window), window) {
+            if provider == Provider::Codex {
+                at_work = turn_open(&line).or(at_work);
+            }
             let mut events = Vec::new();
             parser.line(&line, &mut meta, &mut events);
             for event in &events {
@@ -228,7 +232,25 @@ fn summarise(
         project,
         size: 0,
         profile: String::new(),
+        at_work,
         evidence,
+    }
+}
+
+/// Whether a line of a Codex transcript opens a turn or ends one.
+fn turn_open(line: &str) -> Option<bool> {
+    // Most lines are neither, and some are megabytes long.
+    if !line.contains("\"task_") && !line.contains("\"turn_aborted\"") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value["type"] != "event_msg" {
+        return None;
+    }
+    match value["payload"]["type"].as_str()? {
+        "task_started" => Some(true),
+        "task_complete" | "turn_aborted" => Some(false),
+        _ => None,
     }
 }
 
@@ -316,6 +338,24 @@ fn lines(path: &Path, start: u64, max: u64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_codex_turn_is_open_until_it_completes_or_is_stopped() {
+        let event = |kind: &str| {
+            turn_open(&format!(
+                r#"{{"type":"event_msg","payload":{{"type":"{kind}"}}}}"#
+            ))
+        };
+        assert_eq!(event("task_started"), Some(true));
+        assert_eq!(event("task_complete"), Some(false));
+        assert_eq!(event("turn_aborted"), Some(false));
+        assert_eq!(event("token_count"), None);
+        // A session that talks about the events doesn't make one.
+        assert_eq!(
+            turn_open(r#"{"type":"response_item","payload":{"type":"task_started"}}"#),
+            None
+        );
+    }
 
     #[test]
     fn the_latest_prompt_skips_commands_and_one_word_replies() {

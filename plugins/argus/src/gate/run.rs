@@ -4,7 +4,10 @@
 
 use super::classify::classify;
 use super::{Door, Entry, Request, Standing, Verdict, command_line, verdict};
-use crate::building::{self, Access};
+use crate::accounts::{self, Home};
+use crate::building::{self, Access, Building};
+use crate::process;
+use crate::sessions::Provider;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +18,83 @@ const NO_ANSWER: i32 = 75;
 const POLL: Duration = Duration::from_millis(250);
 /// A session that keeps asking is announced again this often, not every time.
 const ANNOUNCE_EVERY: i64 = 5 * 60;
+
+/// The harness that made the call. The office says which one it started. One
+/// you started yourself is the nearest harness this program runs under.
+fn caller(building: &Building) -> Option<Provider> {
+    let started = std::env::var("ARGUS_HARNESS").ok().and_then(|id| {
+        let harness = building.harnesses.iter().find(|harness| harness.id == id)?;
+        Provider::from_agent(&harness.kind)
+    });
+    started.or_else(|| {
+        let all = process::all();
+        let above = process::above(&all, std::process::id());
+        nearest(
+            above.iter().map(|up| up.name()),
+            marked(|name| std::env::var_os(name).is_some()),
+        )
+    })
+}
+
+/// The harness that marked the environment. Claude Code and Codex do that for
+/// the commands they run.
+fn marked(has: impl Fn(&str) -> bool) -> Option<Provider> {
+    [
+        ("CODEX_THREAD_ID", Provider::Codex),
+        ("CODEX_SANDBOX", Provider::Codex),
+        ("CLAUDECODE", Provider::Claude),
+    ]
+    .into_iter()
+    .find(|(name, _)| has(name))
+    .map(|(_, provider)| provider)
+}
+
+/// A mark finds a harness under any program name, and in a sandbox where the
+/// programs above can't be listed. Everything started from there has it too,
+/// another harness in a herdr that Claude started among them, so the names
+/// come first.
+fn nearest<'a>(
+    above: impl IntoIterator<Item = &'a str>,
+    marked: Option<Provider>,
+) -> Option<Provider> {
+    above
+        .into_iter()
+        .find_map(|name| {
+            [Provider::Claude, Provider::Codex, Provider::Cursor]
+                .into_iter()
+                .find(|provider| name == provider.program())
+        })
+        .or(marked)
+}
+
+/// The floor whose rule holds, that rule, and the floor the session sits on.
+struct Rule {
+    access: Access,
+    floor: usize,
+    seat: usize,
+}
+
+/// A session has the rule of the floor it sits on, which its subscription
+/// decides. A folder keeps its own floor's rule when that lets less through:
+/// a floor that refuses the server room means whoever works in its folders.
+fn rule_of_caller(building: &Building, cwd: &str, persona: Option<&str>) -> Rule {
+    let user = accounts::user();
+    let home = caller(building)
+        .map(|provider| Home::with(provider, |name| std::env::var(name).ok(), &user));
+    let account = home.as_ref().and_then(|home| home.signed_in(&user));
+    let seat = building.floor_for(home.as_ref(), account.as_deref(), Some(cwd));
+    let folder = building.floor_of(Some(cwd));
+    let (own, there) = (
+        building.door_rule(seat, persona),
+        building.door_rule(folder, persona),
+    );
+    let access = own.stricter(there);
+    Rule {
+        access,
+        floor: if access == own { seat } else { folder },
+        seat,
+    }
+}
 
 struct Call {
     door: Door,
@@ -121,9 +201,12 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
         eprintln!("argus: unable to check server-room permissions. {error}");
         return REFUSED;
     }
-    let floor = building.floor_of(Some(&cwd));
     let persona = std::env::var("ARGUS_PERSONA").ok();
-    let rule = building.door_rule(floor, persona.as_deref());
+    let Rule {
+        access: rule,
+        floor,
+        seat,
+    } = rule_of_caller(&building, &cwd, persona.as_deref());
     let gate = &building.server_room;
     let class = classify(&tool, &args);
     let command = command_line(&tool, &args);
@@ -181,7 +264,7 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
                 let who = Path::new(&cwd)
                     .file_name()
                     .map_or_else(|| pane.clone(), |name| name.to_string_lossy().into_owned());
-                announce(&who, &command, building.request_sound(floor));
+                announce(&who, &command, building.request_sound(seat));
             }
             eprintln!(
                 "argus: {tool} is behind the server-room door. Asked the office to let this session in; waiting up to {}s.",
@@ -193,8 +276,7 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
                     Standing::Granted(_) => {
                         // A building reload can revoke access while a request waits.
                         let (latest, error) = building::load(&config_dir);
-                        let current_rule =
-                            latest.door_rule(latest.floor_of(Some(&cwd)), persona.as_deref());
+                        let current_rule = rule_of_caller(&latest, &cwd, persona.as_deref()).access;
                         let grant = door.standing(&socket, &pane, now());
                         if error.is_some()
                             || !latest.server_room.tools.contains(&tool)
@@ -230,6 +312,23 @@ pub fn main(raw: std::vec::IntoIter<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_you_started_is_the_nearest_harness_above() {
+        let codex = ["sh", "codex", "zsh", "herdr", "zsh", "claude"];
+        let claude = marked(|name| name == "CLAUDECODE");
+        assert_eq!(nearest(codex, claude), Some(Provider::Codex));
+        assert_eq!(nearest(["sh", "claude"], None), Some(Provider::Claude));
+        // Installed under a name that is its version.
+        assert_eq!(
+            nearest(["sh", "2.1.0", "zsh"], claude),
+            Some(Provider::Claude)
+        );
+        assert_eq!(nearest(["zsh", "herdr"], None), None);
+        // Codex's sandbox hides the programs above.
+        let sandboxed = marked(|name| ["CLAUDECODE", "CODEX_SANDBOX"].contains(&name));
+        assert_eq!(nearest([], sandboxed), Some(Provider::Codex));
+    }
 
     #[test]
     fn the_real_tool_is_the_first_on_path_that_is_not_a_stand_in() {

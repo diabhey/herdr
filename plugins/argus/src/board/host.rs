@@ -3,6 +3,9 @@
 //! are reached the same way, with `herdr --machine <id>` in front.
 
 use super::model::Status;
+use crate::accounts::Home;
+use crate::process;
+use crate::sessions::Provider;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -35,6 +38,14 @@ pub struct Agent {
     /// SSH connection to it. The poller fills this in; `agent list` doesn't
     /// say.
     pub ssh: Option<String>,
+    /// The folder with the sign-in it runs on. The poller fills this in too.
+    pub home: Option<Home>,
+    /// Whether that was read from the harness itself. When not, it is the one
+    /// of whatever is in front, such as a script or the shell.
+    pub home_is_sure: bool,
+    /// The terminal it is in, for a session outside herdr. Its `pane_id` is
+    /// then its process and names no pane.
+    pub outside: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,19 +185,93 @@ pub fn agents(machine: Option<&str>) -> anyhow::Result<Vec<Agent>> {
                 .filter(|title| !title.is_empty()),
             cwd: raw.cwd.filter(|cwd| !cwd.is_empty()),
             ssh: None,
+            home: None,
+            home_is_sure: false,
+            outside: None,
         })
         .collect())
 }
 
-/// The host a pane's foreground job is an SSH connection to, or None when
-/// it is anything else. An agent herdr sees in such a pane runs on that
-/// host: its folder, its transcript and what it spends are there, and the
-/// pane's own folder says nothing about it. An error when herdr doesn't say
-/// what the job is, which is not the same as a job that isn't ssh.
-pub fn ssh_host(pane_id: &str) -> anyhow::Result<Option<String>> {
+/// What a pane has in front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    /// The process that leads it.
+    pub leader: u32,
+    /// The host it is an SSH connection to, or None when it is anything else.
+    /// An agent herdr sees in such a pane runs on that host: its folder, its
+    /// transcript and what it spends are there, and the pane's own folder
+    /// says nothing about it.
+    pub ssh: Option<String>,
+    /// Every process in it, with its command line.
+    processes: Vec<(u32, Vec<String>)>,
+}
+
+impl Job {
+    /// The sign-in folder the harness in front was started with. A script
+    /// that picks the account and then runs the harness leads the job and
+    /// has the shell's environment, so the harness itself is asked first.
+    /// Says whether it was the harness that answered.
+    pub fn home(&self, provider: Provider, user: &std::path::Path) -> Option<(Home, bool)> {
+        let ask = |pid| process::start(pid)?.home(provider, user);
+        self.candidates(provider)
+            .into_iter()
+            .find_map(ask)
+            .map(|home| (home, true))
+            // Started under another name, or paused with the shell in front.
+            .or_else(|| ask(self.leader).map(|home| (home, false)))
+    }
+
+    /// Its processes that are the harness by name, the likeliest first.
+    fn candidates(&self, provider: Provider) -> Vec<u32> {
+        let mut found: Vec<(usize, bool, u32)> = self
+            .processes
+            .iter()
+            .filter_map(|(pid, args)| {
+                let rank = process::runs(args, provider.program())?;
+                Some((rank, *pid != self.leader, *pid))
+            })
+            .collect();
+        found.sort_unstable();
+        found.into_iter().map(|(_, _, pid)| pid).collect()
+    }
+}
+
+/// A pane's foreground job. An error when herdr doesn't say what it is,
+/// which is not the same as a job that isn't ssh.
+pub fn job(pane_id: &str) -> anyhow::Result<Job> {
     let value = call(None, &["pane", "process-info", "--pane", pane_id])?;
-    ssh_link(&value["result"]["process_info"])
+    let info = &value["result"]["process_info"];
+    let leader = info["foreground_process_group_id"]
+        .as_u64()
+        .and_then(|leader| u32::try_from(leader).ok());
+    leader
+        .zip(ssh_link(info))
+        .map(|(leader, ssh)| Job {
+            leader,
+            ssh,
+            processes: processes(info),
+        })
         .context("herdr did not say what the pane's foreground job is")
+}
+
+fn processes(info: &serde_json::Value) -> Vec<(u32, Vec<String>)> {
+    info["foreground_processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|process| {
+            let pid = u32::try_from(process["pid"].as_u64()?).ok()?;
+            let args = match process["argv"].as_array() {
+                Some(argv) => argv
+                    .iter()
+                    .filter_map(|arg| arg.as_str())
+                    .map(str::to_owned)
+                    .collect(),
+                None => vec![process["name"].as_str()?.to_owned()],
+            };
+            Some((pid, args))
+        })
+        .collect()
 }
 
 /// None when the answer doesn't name the job's leader. `Some(None)` when it
@@ -965,6 +1050,35 @@ pub fn session_label(socket: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_harness_is_asked_for_its_account_before_the_script_that_ran_it() {
+        let job = |leader, info: serde_json::Value| Job {
+            leader,
+            ssh: None,
+            processes: processes(&serde_json::json!({ "foreground_processes": info })),
+        };
+        let wrapped = job(
+            10,
+            serde_json::json!([
+                {"pid": 30, "name": "node", "argv": ["node", "/srv/claude/server.js"]},
+                {"pid": 12, "name": "2.1.0", "argv": ["claude", "--resume"]},
+                {"pid": 10, "name": "bash", "argv": ["/bin/bash", "/home/me/bin/claude"]},
+            ]),
+        );
+        assert_eq!(wrapped.candidates(Provider::Claude), [12, 10]);
+        // A session that runs another one is still itself.
+        let nested = job(
+            20,
+            serde_json::json!([
+                {"pid": 11, "name": "claude", "argv": ["claude", "-p", "x"]},
+                {"pid": 20, "name": "claude", "argv": ["claude"]},
+            ]),
+        );
+        assert_eq!(nested.candidates(Provider::Claude), [20, 11]);
+        let renamed = job(7, serde_json::json!([{"pid": 7, "name": "my-agent"}]));
+        assert!(renamed.candidates(Provider::Codex).is_empty());
+    }
 
     #[test]
     fn resume_requires_a_single_stopped_job_under_the_pane_shell() {

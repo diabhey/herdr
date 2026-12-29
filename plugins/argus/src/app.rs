@@ -1164,15 +1164,20 @@ impl App {
                 // Floors and prices may have moved: put every account on its
                 // floor again and price it with the new list.
                 self.prices = Prices::with(&building.prices);
-                let accounts = std::mem::take(&mut self.placed)
-                    .into_iter()
-                    .map(|placed| placed.account)
-                    .collect();
-                self.placed = report::place(accounts, &building);
                 self.board.set_building(building, None);
-                self.refresh_books();
+                self.replace_accounts();
             }
         }
+    }
+
+    /// Put every account on its floor again.
+    fn replace_accounts(&mut self) {
+        let accounts = std::mem::take(&mut self.placed)
+            .into_iter()
+            .map(|placed| placed.account)
+            .collect();
+        self.placed = report::place(accounts, &self.board.building, self.board.signins());
+        self.refresh_books();
     }
 
     fn install_door(&mut self, building: &Building) {
@@ -1472,7 +1477,12 @@ impl App {
             changed = true;
             match update {
                 Update::Herdr(feed) => {
+                    let signins = feed.signins.is_some();
                     self.board.ingest(feed, now());
+                    // Somebody else signed in: their floor pays from now on.
+                    if signins {
+                        self.replace_accounts();
+                    }
                     // A session just started takes the selection once herdr sees it.
                     if let Some(pane) = &self.arriving
                         && self.board.select_pane(pane)
@@ -1489,7 +1499,8 @@ impl App {
                     }
                 }
                 Update::Spend(accounts) => {
-                    self.placed = report::place(accounts, &self.board.building);
+                    self.placed =
+                        report::place(accounts, &self.board.building, self.board.signins());
                     self.read = true;
                     self.refresh_books();
                 }
@@ -1797,6 +1808,7 @@ pub(super) fn run(
     let keeps_ledger = Arc::new(AtomicBool::new(pin.is_some()));
     let income = boardroom::income::load(&config_dir);
     let ledger_dir = state_dir.clone();
+    let signins_dir = state_dir.clone();
     let mut app = App {
         machines: Vec::new(),
         containers: HashMap::new(),
@@ -1843,7 +1855,7 @@ pub(super) fn run(
     };
     app.refresh_books();
     app.install_door(&building);
-    spawn_herdr_poller(journal, sender.clone());
+    spawn_herdr_poller(journal, signins_dir, keeps_ledger.clone(), sender.clone());
     spawn_machine_pollers(sender.clone());
     spawn_team_poller(sender.clone(), watched);
     spawn_catalog_poller(sender, ledger_dir, keeps_ledger);

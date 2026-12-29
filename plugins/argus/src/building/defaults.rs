@@ -1,6 +1,9 @@
 //! The building without a `building.toml`: one ground floor, every harness
 //! found on this machine, and the built-in personas.
 
+use crate::accounts::Home;
+use crate::sessions::Provider;
+
 use super::{Building, Floor, Gate, Harness, Persona, Prompt, Role, Sounds, Team};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -64,13 +67,27 @@ pub fn on_path(program: &str) -> bool {
     })
 }
 
+/// Where a harness of this kind keeps its sign-in with this environment.
+pub fn sign_in(kind: &str, env: &[(String, String)], user: &Path) -> Option<Home> {
+    let provider = Provider::from_agent(kind)?;
+    let var = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    Some(Home::with(provider, var, user))
+}
+
 fn harness(
+    user: &Path,
     kind: &Kind,
     id: String,
     account: Option<String>,
     env: Vec<(String, String)>,
 ) -> Harness {
     Harness {
+        home: sign_in(kind.kind, &env, user),
+        signed_in: None,
         id,
         name: kind.name.to_owned(),
         kind: kind.kind.to_owned(),
@@ -96,7 +113,7 @@ pub fn harnesses(home: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<Harness> 
             continue;
         }
         if kind.kind != "claude" {
-            found.push(harness(kind, kind.kind.to_owned(), None, Vec::new()));
+            found.push(harness(home, kind, kind.kind.to_owned(), None, Vec::new()));
             continue;
         }
         for (profile, root) in crate::sessions::claude_roots(home) {
@@ -104,9 +121,10 @@ pub fn harnesses(home: &Path, installed: &dyn Fn(&str) -> bool) -> Vec<Harness> 
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
             if profile.is_empty() {
-                found.push(harness(kind, "claude".into(), None, Vec::new()));
+                found.push(harness(home, kind, "claude".into(), None, Vec::new()));
             } else if valid && root.starts_with(home) {
                 found.push(harness(
+                    home,
                     kind,
                     format!("claude-{profile}"),
                     Some(profile),

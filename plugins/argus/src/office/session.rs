@@ -47,6 +47,8 @@ pub struct Occupant {
     pub finished: usize,
     pub door: Door,
     pub evidence: Evidence,
+    /// The terminal it is in, when that is not in herdr.
+    pub outside: Option<String>,
 }
 
 impl Occupant {
@@ -60,7 +62,7 @@ impl Occupant {
             1 => " · 1 agent".into(),
             many => format!(" · {many} agents"),
         };
-        match self.status {
+        let note = match self.status {
             Status::Working => format!("∿ working{agents}"),
             Status::Blocked => "◌ waiting on you".into(),
             Status::Done => match self.evidence.summary() {
@@ -68,6 +70,10 @@ impl Occupant {
                 None => "✓ done".into(),
             },
             Status::Idle => format!("─ idle{agents}"),
+        };
+        match &self.outside {
+            Some(terminal) => format!("{note} · in {terminal}"),
+            None => note,
         }
     }
 
@@ -91,6 +97,7 @@ pub fn occupant(pane: &str, status: Status) -> Occupant {
         finished: 0,
         door: Door::Outside,
         evidence: Evidence::default(),
+        outside: None,
     }
 }
 
@@ -132,5 +139,10 @@ mod tests {
         };
         assert_eq!(session.note(), "▤ wants the server room");
         assert!(session.needs_you());
+        session.door = Door::Outside;
+        session.status = Status::Idle;
+        session.team.clear();
+        session.outside = Some("Ghostty".into());
+        assert_eq!(session.note(), "─ idle · in Ghostty");
     }
 }

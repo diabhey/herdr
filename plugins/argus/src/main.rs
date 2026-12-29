@@ -1,3 +1,4 @@
+mod accounts;
 mod app;
 mod board;
 mod boardroom;
@@ -9,8 +10,10 @@ mod gate;
 mod host;
 mod navigation;
 mod office;
+mod outside;
 mod paths;
 mod pollers;
+mod process;
 mod reviews;
 mod sessions;
 mod sound;
@@ -202,7 +205,15 @@ fn begin_with(
             return Err(error);
         }
     };
-    let mut tokens = vec![("floor", floor.name.as_str())];
+    // The folder picked what it starts under. The account it is signed in to
+    // picks the floor it sits on, and that is the one to say.
+    let seat = building.floor_for(
+        harness.home.as_ref(),
+        harness.signed_in.as_deref(),
+        Some(&folder),
+    );
+    let seat = building.floors.get(seat).unwrap_or(floor);
+    let mut tokens = vec![("floor", seat.name.as_str())];
     if let Some(persona) = persona {
         tokens.push(("persona", persona.name.as_str()));
     }

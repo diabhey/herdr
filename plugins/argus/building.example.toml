@@ -18,7 +18,9 @@ name = "HQ"
 # checks = ["just verify", "pnpm smoke"]
 
 # Floors, bottom to top. The first is the ground floor.
-# A session is on the floor whose root is the deepest folder above it. A
+# A session is on the floor that has the account it is signed in to. The roots
+# say where a new session starts: on the floor whose root is the deepest folder
+# above it. They also decide when no floor has the account, or several do. A
 # folder under no root lands on the first floor without roots, or the ground
 # floor when every floor has them.
 
@@ -47,7 +49,9 @@ harnesses = ["claude-work", "cursor"]
 
 [[harnesses]]
 id = "claude"
-account = "you@example.com" # shown in the launcher, never sent anywhere
+# The address you sign in with. It puts this account's sessions on the floors
+# that list this harness. It is never sent anywhere.
+account = "you@example.com"
 plan = "Max"
 # monthly = 100   # what the plan costs a month in USD, for the board room
 

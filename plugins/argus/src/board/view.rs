@@ -541,6 +541,11 @@ fn row_text(board: &Board, lane: &Lane) -> (String, Option<String>) {
         });
     let name = lane.desk_name();
     let doing = doing.filter(|doing| *doing != name);
+    let doing = match (&lane.outside, doing) {
+        (Some(terminal), Some(doing)) => Some(format!("in {terminal} · {doing}")),
+        (Some(terminal), None) => Some(format!("in {terminal}")),
+        (None, doing) => doing,
+    };
     (name, doing)
 }
 
@@ -788,6 +793,20 @@ fn session_lines(board: &Board, lane: &Lane) -> Vec<Line<'static>> {
         None => harness,
     };
     lines.push(row("harness", plain(harness)));
+    if let Some(account) = &lane.account {
+        lines.push(row("account", plain(account.clone())));
+    }
+    if let Some(terminal) = &lane.outside {
+        lines.push(row("terminal", plain(format!("{terminal}, outside herdr"))));
+        let resume = board.resume_command(lane);
+        if !resume.is_empty() {
+            let how = "end it there, then in a pane in its folder:".to_owned();
+            lines.push(row("move it", vec![Span::styled(how, muted)]));
+        }
+        for part in resume {
+            lines.push(row("", plain(part)));
+        }
+    }
     if let Some(ask) = session.and_then(|session| session.last_prompt.clone()) {
         lines.push(row("asked", plain(ask)));
     }
@@ -1388,7 +1407,12 @@ fn draw_footer(board: &mut Board, frame: &mut Frame, area: Rect) {
         return draw_essentials(board, frame, area);
     }
     let mut x = area.x + 1;
-    let buttons: Vec<(&str, Hit)> = if board.selected_agent().is_some() {
+    let outside = board
+        .selected_lane()
+        .is_some_and(|lane| lane.outside.is_some());
+    let buttons: Vec<(&str, Hit)> = if outside {
+        Vec::new()
+    } else if board.selected_agent().is_some() {
         vec![
             ("⏎ Inspect", Hit::Open),
             ("p Pause", Hit::Key('p')),
@@ -1450,12 +1474,17 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
     let key = Style::new().fg(ACCENT).bold();
     let text = Style::new().fg(MUTED);
     let mut x = area.x + 1;
+    let outside = board
+        .selected_lane()
+        .is_some_and(|lane| lane.outside.is_some());
     // Enter and `d` say what they do to the selection.
     let open = match &board.selected {
         Some(Selected::Floor(floor)) if board.zoom == Some(*floor) => Some("⏎ whole building"),
         Some(Selected::Floor(_)) => Some("⏎ open floor"),
         Some(Selected::ServerRoom) => Some("⏎ server room"),
         Some(Selected::Machine(id)) if board.remotes.contains_key(id) => Some("⏎ ssh terminal"),
+        // Nothing here can go to it, message it or end it.
+        _ if outside => None,
         // A remote desk's terminal opens in a tab of its own, over ssh.
         _ if board
             .selected_lane()
@@ -1466,7 +1495,7 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
         _ if board.selected_agent().is_some() => Some("⏎ inspect"),
         _ => None,
     };
-    let remove = if board.selected_agent().is_some() {
+    let remove = if board.selected_agent().is_some() && !outside {
         Some(("d end", Hit::Key('d')))
     } else if board.selected_past().is_some() {
         Some(("d delete", Hit::Key('d')))
@@ -1476,7 +1505,7 @@ fn draw_essentials(board: &mut Board, frame: &mut Frame, area: Rect) {
     // A local session can be answered from here; one that waits says so.
     let message = board
         .selected_lane()
-        .filter(|lane| !lane.session.starts_with(MACHINE) && lane.live.is_some())
+        .filter(|lane| !lane.session.starts_with(MACHINE) && lane.live.is_some() && !outside)
         .map(|lane| {
             let label = if lane.live.is_some_and(Status::waiting) {
                 "m answer"

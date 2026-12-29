@@ -23,6 +23,9 @@ fn agent(pane: &str, status: Status) -> Agent {
         title: None,
         cwd: None,
         ssh: None,
+        home: None,
+        home_is_sure: false,
+        outside: None,
     }
 }
 
@@ -151,6 +154,7 @@ fn session(provider: Provider, id: &str, cwd: &str, modified: i64) -> Session {
         project: sessions::cursor_key(cwd),
         size: 1024,
         profile: String::new(),
+        at_work: None,
         evidence: Default::default(),
     }
 }
@@ -957,6 +961,247 @@ fn a_session_over_ssh_sits_with_its_machine_and_borrows_nothing_from_the_pane() 
     assert!(board.editing());
 }
 
+/// A session in a terminal herdr doesn't have.
+fn outside(pid: &str, provider: Provider, status: Status, cwd: &str) -> Agent {
+    let mut agent = agent(pid, status);
+    agent.target.agent = Some(provider.label().into());
+    agent.agent = Some(provider.label().into());
+    if provider == Provider::Claude {
+        agent.target.agent_session = Some(serde_json::json!({"kind": "id", "value": "abc"}));
+    }
+    agent.workspace_id = String::new();
+    agent.tab_id = None;
+    agent.cwd = Some(cwd.into());
+    agent.home = Some(crate::accounts::Home::usual(
+        provider,
+        Path::new("/home/me"),
+    ));
+    agent.outside = Some("Ghostty".into());
+    agent
+}
+
+/// Claude's usual folder, signed in to the account the work floor pays with.
+fn signed_in_at_work() -> Signins {
+    let mut signins = Signins::default();
+    signins.note(
+        &Home::usual(Provider::Claude, Path::new("/home/me")),
+        Some("me@work.example".into()),
+        0,
+    );
+    signins
+}
+
+#[test]
+fn the_line_that_moves_a_session_names_that_session_and_its_account() {
+    let card = |home: &str| {
+        let mut board = Board::new(true, SESSION.into(), two_floors());
+        // Its own transcript can't be read. Another session's in the same
+        // folder can, and is no stand-in for it.
+        let mut other = session(Provider::Claude, "other-one", "/code/app", 95);
+        other.last_prompt = Some("another question".into());
+        board.set_catalog(vec![other]);
+        let mut agent = outside("4242", Provider::Claude, Status::Idle, "/code/app");
+        agent.home_is_sure = true;
+        agent.home = Some(Home {
+            provider: Provider::Claude,
+            dir: crate::accounts::user().join(home),
+        });
+        board.ingest(
+            Feed {
+                agents: Some(Vec::new()),
+                outside: Some(vec![agent]),
+                ..Feed::default()
+            },
+            100,
+        );
+        assert!(board.select_pane(&board.occupants()[0].pane_id.clone()));
+        let lane = board.selected_lane().expect("selected").clone();
+        board.show_list = true;
+        let screen = render(&mut board, 260, 30);
+        assert!(!screen.contains("other-one"), "{screen}");
+        assert!(!screen.contains("another question"), "{screen}");
+        board.resume_command(&lane)
+    };
+    assert_eq!(card(".claude"), ["claude --resume abc"]);
+    assert_eq!(
+        card(".claude-work"),
+        [
+            "CLAUDE_CONFIG_DIR=~/.claude-work \\",
+            "command claude --resume abc"
+        ]
+    );
+}
+
+#[test]
+fn accounts_that_share_their_transcripts_keep_their_own_floors() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    // The transcript is in the usual folder. The harness says it signs in
+    // with another.
+    let mut shared = session(Provider::Claude, "abc", "/code/app", 95);
+    shared.path = "/home/me/.claude/projects/app/abc.jsonl".into();
+    board.set_catalog(vec![shared]);
+    let mut agent = outside("4242", Provider::Claude, Status::Idle, "/code/app");
+    let work = Home {
+        provider: Provider::Claude,
+        dir: "/home/me/.claude-work".into(),
+    };
+    agent.home = Some(work.clone());
+    let mut seen = |sure| {
+        agent.home_is_sure = sure;
+        board.ingest(
+            Feed {
+                agents: Some(Vec::new()),
+                outside: Some(vec![agent.clone()]),
+                ..Feed::default()
+            },
+            100,
+        );
+        let desk = board.occupants()[0].pane_id.clone();
+        assert!(board.select_pane(&desk));
+        let lane = board.selected_lane().expect("selected").clone();
+        board.home_of(&lane)
+    };
+    assert_eq!(seen(true), Some(work));
+    // The shell in front of a paused one is no match for its transcript.
+    assert_eq!(
+        seen(false),
+        Some(Home::usual(Provider::Claude, Path::new("/home/me")))
+    );
+}
+
+#[test]
+fn a_session_outside_herdr_has_a_desk_and_is_not_steered_from_here() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    board.set_catalog(vec![session(Provider::Claude, "abc", "/code/app", 95)]);
+    board.ingest(
+        Feed {
+            agents: Some(vec![agent("w1:p1", Status::Working)]),
+            outside: Some(vec![outside(
+                "4242",
+                Provider::Claude,
+                Status::Blocked,
+                "/code/app",
+            )]),
+            signins: Some(signed_in_at_work()),
+            ..Feed::default()
+        },
+        100,
+    );
+    // Its subscription seats it, not the folder it is in.
+    let seated = board.occupants();
+    let desk = seated
+        .iter()
+        .find(|desk| desk.outside.is_some())
+        .expect("a desk");
+    assert_eq!(desk.level, Level::Floor(1));
+    assert_eq!(desk.name, "app");
+    assert_eq!(desk.note(), "◌ waiting on you · in Ghostty");
+    let desk = desk.pane_id.clone();
+
+    // Whatever you press on it, herdr is asked for nothing: its process id
+    // names no pane.
+    assert!(board.select_pane(&desk));
+    for key in ['i', 'm', 'p', 'r', 'd', 'y', 'x'] {
+        assert_eq!(board.key(KeyCode::Char(key)), Outcome::Stay, "{key}");
+        assert!(board.pending.is_none(), "{key}");
+        assert!(board.notice.is_some(), "{key}");
+    }
+    assert_eq!(board.key(KeyCode::Enter), Outcome::Stay);
+    assert_eq!(
+        board.notice.as_deref(),
+        Some("app is in Ghostty, outside herdr. Go to it there.")
+    );
+    // Its question is on the card, without a button that can't work.
+    assert_eq!(board.tray_count(), 1);
+    assert_eq!(board.tray_screen(), None);
+    assert_eq!(board.tray_act(tray::Act::Open), Outcome::Stay);
+    board.show_list = true;
+    let screen = render(&mut board, 160, 30);
+    assert!(screen.contains("Ghostty, outside herdr"), "{screen}");
+    assert!(screen.contains("claude --resume abc"), "{screen}");
+    assert!(screen.contains("me@work.example"), "{screen}");
+    assert!(!screen.contains("d end"), "{screen}");
+    // Its transcript is being written, so cleaning up leaves it alone.
+    assert!(board.linked().contains(Path::new("/t/abc.jsonl")));
+
+    // A poll that didn't look keeps it. One that looked and found nothing
+    // clears its desk.
+    board.ingest(agents(vec![agent("w1:p1", Status::Working)]), 101);
+    assert_eq!(board.occupants().len(), 2);
+    board.ingest(
+        Feed {
+            agents: Some(vec![agent("w1:p1", Status::Working)]),
+            outside: Some(Vec::new()),
+            ..Feed::default()
+        },
+        102,
+    );
+    assert_eq!(board.occupants().len(), 1);
+}
+
+#[test]
+fn a_codex_session_outside_herdr_works_while_its_turn_is_open() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let status = |at_work, written, now| {
+        let mut turn = session(Provider::Codex, "cx", "/work/shop", written);
+        turn.at_work = at_work;
+        board.set_catalog(vec![turn]);
+        board.ingest(
+            Feed {
+                agents: Some(Vec::new()),
+                outside: Some(vec![outside(
+                    "77",
+                    Provider::Codex,
+                    Status::Unknown,
+                    "/work/shop",
+                )]),
+                ..Feed::default()
+            },
+            now,
+        );
+        let desk = &board.occupants()[0];
+        // Codex is only on the ground floor here, whatever the folder.
+        assert_eq!(desk.level, Level::Floor(0));
+        desk.status
+    };
+    let mut status = status;
+    assert_eq!(status(Some(true), 90, 100), DeskStatus::Working);
+    assert_eq!(status(Some(false), 90, 100), DeskStatus::Idle);
+    assert_eq!(status(None, 90, 100), DeskStatus::Idle);
+    // A turn that was cut off never says it ended.
+    assert_eq!(status(Some(true), 90, 90 + TURN_LOST), DeskStatus::Idle);
+}
+
+#[test]
+fn a_session_in_a_pane_moves_floors_when_someone_else_signs_in() {
+    let mut board = Board::new(true, SESSION.into(), two_floors());
+    let mut session = claude("w1:p1", Status::Working, "/code/app");
+    session.home = Some(Home::usual(Provider::Claude, Path::new("/home/me")));
+    let level = |board: &Board| board.occupants()[0].level;
+    // Nobody looked yet: work has the only Claude, and it signs in there.
+    let feed = |signins| Feed {
+        agents: Some(vec![session.clone()]),
+        signins,
+        ..Feed::default()
+    };
+    board.ingest(feed(Some(Signins::default())), 10);
+    assert_eq!(level(&board), Level::Floor(1));
+    // An account no floor has: the folder's floor.
+    let mut other = Signins::default();
+    other.note(
+        &Home::usual(Provider::Claude, Path::new("/home/me")),
+        Some("me@example.com".into()),
+        20,
+    );
+    board.ingest(feed(Some(other)), 20);
+    assert_eq!(level(&board), Level::Floor(0));
+    board.ingest(feed(Some(signed_in_at_work())), 30);
+    assert_eq!(level(&board), Level::Floor(1));
+    // It stays put when a poll has nothing new to say about sign-ins.
+    board.ingest(feed(None), 40);
+    assert_eq!(level(&board), Level::Floor(1));
+}
+
 #[test]
 fn a_host_that_is_no_saved_machine_gets_a_level_of_its_own() {
     let mut board = board();
@@ -1528,7 +1773,7 @@ fn print_board() {
                 change(now - 1500, "w1:p1", Some(Status::Working)),
                 change(now - 41, "w1:p1", Some(Status::Blocked)),
             ],
-            error: None,
+            ..Feed::default()
         },
         now,
     );

@@ -119,6 +119,16 @@ fn rows(board: &Board, item: &Item, inner: usize) -> (Vec<Line<'static>>, Vec<Ro
                 ])],
             )
         }
+        Ask::Choice if item.outside.is_some() => (
+            vec![
+                Line::raw(format!(
+                    "It asks you something in {}, outside herdr.",
+                    item.outside.as_deref().unwrap_or_default()
+                )),
+                muted("Answer it there."),
+            ],
+            Vec::new(),
+        ),
         Ask::Choice if !item.local => (
             vec![
                 Line::raw("It shows a question on its own machine."),
